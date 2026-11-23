@@ -7,8 +7,8 @@
   "platforms": {
     "any": {
       "source_sha256": "94b73dad29521d2841811ed218aab56f118ff319bfc28a85a5ccfe1832809340",
-      "built_at": "2026-11-13T19:22:00Z",
-      "built_on": "linux-x86_64"
+      "built_at": "2026-11-23T00:01:43Z",
+      "built_on": "darwin-arm64"
     }
   }
 }
