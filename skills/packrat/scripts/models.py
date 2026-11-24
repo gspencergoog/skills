@@ -878,12 +878,14 @@ class ItemCommentRecord:
     Attributes:
         comment_id: GraphQL node id of the comment.
         author_type: "User", "Bot", or another actor `__typename`.
+        body: Raw markdown body text, or "" when unavailable.
     """
 
     comment_id: str
     author: str | None = None
     author_type: str | None = None
     created_at: str | None = None
+    body: str = ""
 
 
 @dataclass(frozen=True)
@@ -932,11 +934,13 @@ class ReviewRequestRecord:
         reviewer: User login or `org/team-slug`.
         reviewer_kind: "User", "Team", "Bot", or "Mannequin".
         requested_at: Latest ISO-8601 UTC request timestamp when known.
+        as_code_owner: True when GitHub requested this reviewer as a CODEOWNER.
     """
 
     reviewer: str
     reviewer_kind: str
     requested_at: str | None = None
+    as_code_owner: bool = False
 
 
 @dataclass(frozen=True)

@@ -342,7 +342,7 @@ class TestHygieneAndSecurityHeaders(_HttpServerFixture):
         )
         self.assertEqual(status, 200)
         self.assertEqual(health["owner_id"], "local")
-        self.assertEqual(health["schema_version"], 15)
+        self.assertEqual(health["schema_version"], 16)
 
         # Oversized body (> 1 MiB) returns 413 with security headers.
         big_body = b"x" * (1024 * 1024 + 16)
@@ -1283,12 +1283,12 @@ class TestRoutesVisibilityAndConcurrency(_HttpServerFixture):
             self.assertEqual(hdrs_exp.get("etag"), etag)
             self.assertTrue(data_exp.startswith(b"SQLite format 3\x00"))
 
-        # Validate exported SQLite snapshot is schema v15.
+        # Validate exported SQLite snapshot is schema v16.
         snap_check = self.tmp_path / "downloaded.sqlite"
         snap_check.write_bytes(outcomes[0][2])
         imported_store = PackratStore(snap_check, read_only=True)
         try:
-            self.assertEqual(imported_store.read_schema_and_views_version()[0], 15)
+            self.assertEqual(imported_store.read_schema_and_views_version()[0], 16)
             self.assertEqual(
                 [r.full_name for r in imported_store.list_repos()], ["flutter/flutter"]
             )

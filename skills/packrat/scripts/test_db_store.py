@@ -1212,7 +1212,9 @@ class TestLiveStore(unittest.TestCase):
     def test_replace_review_requests(self) -> None:
         rid = self.repo.repo_id
         reqs = [
-            ReviewRequestRecord("bob", "User", "2027-01-15T07:30:00Z"),
+            ReviewRequestRecord(
+                "bob", "User", "2027-01-15T07:30:00Z", as_code_owner=True
+            ),
             ReviewRequestRecord("org/team", "Team"),
         ]
         self.assertTrue(self.store.replace_review_requests(rid, 7, reqs, now=T0))
@@ -1220,7 +1222,7 @@ class TestLiveStore(unittest.TestCase):
             self.store.replace_review_requests(rid, 7, list(reversed(reqs)), now=T0)
         )
         sql = (
-            "SELECT item_key, reviewer, reviewer_kind, requested_at "
+            "SELECT item_key, reviewer, reviewer_kind, requested_at, as_code_owner "
             "FROM v_pr_review_requests ORDER BY reviewer"
         )
         rows = self._view(sql)
@@ -1232,18 +1234,22 @@ class TestLiveStore(unittest.TestCase):
                     "reviewer": "bob",
                     "reviewer_kind": "User",
                     "requested_at": "2027-01-15T07:30:00Z",
+                    "as_code_owner": 1,
                 },
                 {
                     "item_key": self.key,
                     "reviewer": "org/team",
                     "reviewer_kind": "Team",
                     "requested_at": None,
+                    "as_code_owner": 0,
                 },
             ],
         )
 
         re_requested = [
-            ReviewRequestRecord("bob", "User", "2027-01-15T08:00:00Z"),
+            ReviewRequestRecord(
+                "bob", "User", "2027-01-15T08:00:00Z", as_code_owner=False
+            ),
             ReviewRequestRecord("org/team", "Team"),
         ]
         self.assertTrue(
@@ -1669,6 +1675,58 @@ class TestLiveStore(unittest.TestCase):
         self.assertEqual(
             [r["comment_id"] for r in rows], [f"IC_{i:02d}" for i in range(2, 12)]
         )
+
+    def test_v_item_comments_flags_slash_commands(self) -> None:
+        self.store.upsert_pr_live(self._pr(), now=T0)
+        comments = [
+            ItemCommentRecord(
+                "IC_cmd", "alice", "User", "2027-01-15T07:00:00Z", "\n  /gemini review"
+            ),
+            ItemCommentRecord(
+                "IC_msg",
+                "alice",
+                "User",
+                "2027-01-15T07:05:00Z",
+                "Fixed the review comments.",
+            ),
+        ]
+        self.store.upsert_item_comments(self.repo.repo_id, "pr", 7, comments)
+        rows = self._view(
+            "SELECT comment_id, is_command FROM v_item_comments WHERE item_key = ? "
+            "ORDER BY created_at",
+            self.key,
+        )
+        self.assertEqual(
+            [(r["comment_id"], r["is_command"]) for r in rows],
+            [("IC_cmd", 1), ("IC_msg", 0)],
+        )
+
+    def test_upsert_live_comments_preserves_non_empty_body(self) -> None:
+        self.store.upsert_pr_live(self._pr(), now=T0)
+        first = [ItemCommentRecord("IC_1", "alice", "User", "2027-01-15T07:00:00Z", "")]
+        self.assertTrue(
+            self.store.upsert_item_comments(self.repo.repo_id, "pr", 7, first)
+        )
+        filled = [
+            ItemCommentRecord(
+                "IC_1", "alice", "User", "2027-01-15T07:00:00Z", "/gemini review"
+            )
+        ]
+        self.assertFalse(
+            self.store.upsert_item_comments(self.repo.repo_id, "pr", 7, filled)
+        )
+        body = self.store.conn.execute(
+            "SELECT body FROM comments WHERE comment_id = 'IC_1'"
+        ).fetchone()[0]
+        self.assertEqual(body, "/gemini review")
+        # Subsequent empty body does not clobber stored body.
+        self.assertFalse(
+            self.store.upsert_item_comments(self.repo.repo_id, "pr", 7, first)
+        )
+        body_after = self.store.conn.execute(
+            "SELECT body FROM comments WHERE comment_id = 'IC_1'"
+        ).fetchone()[0]
+        self.assertEqual(body_after, "/gemini review")
 
     def test_pr_body_change_detection(self) -> None:
         self.store.upsert_pr_live(self._pr(body="first"), now=T0)
@@ -3876,7 +3934,9 @@ class TestExportDatabase(unittest.TestCase):
 
         self.store.set_parser_override("treesitter", "disabled", now=T0 + 2)
         self.assertEqual(self.store.get_parser_overrides(), {"treesitter": "disabled"})
-        self.store.set_parser_unavailable_reason("dart-analyzer", "bad-banner", now=T0 + 2)
+        self.store.set_parser_unavailable_reason(
+            "dart-analyzer", "bad-banner", now=T0 + 2
+        )
         self.assertEqual(
             self.store.get_parser_unavailable_reasons(),
             {"dart-analyzer": "bad-banner"},
@@ -3898,13 +3958,24 @@ class TestExportDatabase(unittest.TestCase):
         self.assertEqual(self.store.get_parser_overrides(), {})
 
     def test_v15_git_source_invariants_validation_remove_and_export(self) -> None:
-        r_path = self.store.register_repo("octo-org", "path-repo", local_path="/tmp/checkout", now=T0)
-        r_mgr = self.store.register_repo("octo-org", "managed-repo", git_source="managed", git_url="git@github.com:octo-org/managed-repo.git", now=T0)
+        r_path = self.store.register_repo(
+            "octo-org", "path-repo", local_path="/tmp/checkout", now=T0
+        )
+        r_mgr = self.store.register_repo(
+            "octo-org",
+            "managed-repo",
+            git_source="managed",
+            git_url="git@github.com:octo-org/managed-repo.git",
+            now=T0,
+        )
         r_none = self.store.register_repo("octo-org", "none-repo", now=T0)
         self.assertEqual(r_path.git_source, "path")
         self.assertEqual(self.store.resolve_git_dir(r_path), Path("/tmp/checkout"))
         self.assertEqual(r_mgr.git_source, "managed")
-        self.assertEqual(self.store.resolve_git_dir(r_mgr), self.store.git_root / "octo-org" / "managed-repo.git")  # type: ignore[operator]
+        self.assertEqual(
+            self.store.resolve_git_dir(r_mgr),
+            self.store.git_root / "octo-org" / "managed-repo.git",
+        )  # type: ignore[operator]
         self.assertEqual(r_mgr.clone_url, "git@github.com:octo-org/managed-repo.git")
         self.assertEqual(r_none.git_source, "none")
         self.assertIsNone(self.store.resolve_git_dir(r_none))
@@ -3922,23 +3993,34 @@ class TestExportDatabase(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.register_repo("octo", "widgets", default_branch=".")
         with self.assertRaises(ValueError):
-            self.store.register_repo("octo", "widgets", git_source="managed", git_url="--upload-pack=x")
+            self.store.register_repo(
+                "octo", "widgets", git_source="managed", git_url="--upload-pack=x"
+            )
         with self.assertRaises(ValueError):
             self.store.rename_repo("octo-org/none-repo", "..", "widgets")
 
-        self.store.set_state(f"git_poll:{r_mgr.repo_id}", '{"remote_sha":"abc"}', now=T0)
+        self.store.set_state(
+            f"git_poll:{r_mgr.repo_id}", '{"remote_sha":"abc"}', now=T0
+        )
         dest = self.tmp_dir / "v15_export.sqlite"
         self.store.export_database(dest, now=T0 + 5)
         with contextlib.closing(sqlite3.connect(str(dest))) as exp_conn:
             exp_conn.row_factory = sqlite3.Row
-            rows = {r["full_name"]: r for r in exp_conn.execute("SELECT full_name, git_source, git_url, local_path FROM repos").fetchall()}
+            rows = {
+                r["full_name"]: r
+                for r in exp_conn.execute(
+                    "SELECT full_name, git_source, git_url, local_path FROM repos"
+                ).fetchall()
+            }
             self.assertEqual(rows["octo-org/path-repo"]["git_source"], "managed")
             self.assertIsNone(rows["octo-org/path-repo"]["local_path"])
             self.assertIsNone(rows["octo-org/path-repo"]["git_url"])
             self.assertEqual(rows["octo-org/managed-repo"]["git_source"], "managed")
             self.assertIsNone(rows["octo-org/managed-repo"]["git_url"])
             self.assertEqual(rows["octo-org/none-repo"]["git_source"], "none")
-            poll_rows = exp_conn.execute("SELECT key FROM service_state WHERE key LIKE 'git_poll:%'").fetchall()
+            poll_rows = exp_conn.execute(
+                "SELECT key FROM service_state WHERE key LIKE 'git_poll:%'"
+            ).fetchall()
             self.assertEqual(poll_rows, [])
 
         self.assertTrue(self.store.remove_repo("octo-org/managed-repo"))

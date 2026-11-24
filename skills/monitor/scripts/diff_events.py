@@ -13,9 +13,11 @@ from models import (
     ReviewStep,
     classify_review_turn,
     effective_viewer_review,
+    has_post_review_author_comment,
     has_unanswered_direct_request,
     is_mute_active,
     is_post_review_commit,
+    is_pr_merge_ready,
     parse_iso_seconds,
 )
 from review_overrides import ReviewOverrides
@@ -268,7 +270,11 @@ def _diff_approvals_dismissed(prev: PrSnapshot, cur: PrSnapshot, _ctx: DiffConte
 
 
 def _diff_review_requests(prev: PrSnapshot, cur: PrSnapshot, _ctx: DiffContext) -> list[Event]:
-    if prev.requested_reviewers == cur.requested_reviewers and prev.assignees == cur.assignees:
+    if (
+        prev.requested_reviewers == cur.requested_reviewers
+        and prev.code_owner_reviewers == cur.code_owner_reviewers
+        and prev.assignees == cur.assignees
+    ):
         return []
     return [
         Event(
@@ -611,6 +617,19 @@ def _make_author_thread_reply_event(
     )
 
 
+def _make_author_comment_event(cur: PrSnapshot) -> Event:
+    return Event(
+        pr=cur.key,
+        kind=ReviewerEventKind.AUTHOR_COMMENT.value,
+        from_value=None,
+        to_value=cur.author_last_comment_at,
+        actionable=True,
+        suggested_action="review_pr",
+        summary="author commented after your review",
+        detail={"author": cur.author, "commented_at": cur.author_last_comment_at},
+    )
+
+
 def _diff_reviewer_initial(
     cur: PrSnapshot,
     ctx: DiffContext,
@@ -631,6 +650,8 @@ def _diff_reviewer_initial(
     unread = _unread_reviewer_threads(cur, ctx, viewer_norm)
     if unread:
         return [_make_author_thread_reply_event(cur, unread)]
+    if last is not None and has_post_review_author_comment(cur, last):
+        return [_make_author_comment_event(cur)]
     return []
 
 
@@ -693,6 +714,7 @@ def _diff_reviewer_rework(
     prev: PrSnapshot,
     cur: PrSnapshot,
     ctx: DiffContext,
+    prev_step: ReviewStep,
     cur_step: ReviewStep,
     viewer_norm: str,
 ) -> list[Event]:
@@ -719,6 +741,11 @@ def _diff_reviewer_rework(
     unread = _unread_reviewer_threads(cur, ctx, viewer_norm)
     if unread:
         events.append(_make_author_thread_reply_event(cur, unread, prev))
+    if has_post_review_author_comment(cur, last) and (
+        prev.author_last_comment_at != cur.author_last_comment_at
+        or prev_step != ReviewStep.RE_REVIEW_NEEDED
+    ):
+        events.append(_make_author_comment_event(cur))
     return events
 
 
@@ -758,7 +785,7 @@ def diff_reviewer_snapshots(
         viewer_norm,
         woke_from_mute=woke_from_mute,
     )
-    events.extend(_diff_reviewer_rework(prev, cur, ctx, cur_step, viewer_norm))
+    events.extend(_diff_reviewer_rework(prev, cur, ctx, prev_step, cur_step, viewer_norm))
     return events
 
 
@@ -805,16 +832,13 @@ def is_green(snap: PrSnapshot) -> bool:
     """Returns True when a PR is open, mergeable, approved (if required), and CI-green."""
     if snap.state != "OPEN" or snap.draft:
         return False
-    if snap.merge_state == "CLEAN":
-        return True
-    if snap.mergeable != "MERGEABLE":
+    if snap.merge_state != "CLEAN" and snap.mergeable != "MERGEABLE":
         return False
-    if snap.review_decision not in ("APPROVED", None):
-        return False
-    req_sum = snap.required_summary()
-    if req_sum in ("FAILURE", "PENDING"):
-        return False
-    return req_sum == "SUCCESS" or snap.rollup_state in ("SUCCESS", None)
+    return is_pr_merge_ready(
+        snap,
+        allow_no_ci=True,
+        allow_unprotected_unapproved=True,
+    )
 
 
 def is_terminal(snapshots: Mapping[str, PrSnapshot], until: str | None = None) -> bool:

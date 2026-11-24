@@ -77,7 +77,7 @@ Select the highest available engine and stay on that engine for the full panel:
 
 ### Tier 1: Host With `swarm` Tool (Preferred)
 
-1. Call `swarm{action: "models"}` once before spawning. Spread the 4 read-only workers across top-tier models with available quota (falling back to `auto`), honoring the host's model rules and never selecting lite or coordinator tiers.
+1. Call `swarm{action: "models", all: true}` once before spawning. Spread the 4 read-only workers across top-tier models with available quota (falling back to `auto`), honoring the host's model rules and never selecting lite or coordinator tiers.
 2. Set or keep a descriptive swarm title (`swarm{action: "title", title: "Design Panel: <topic>"}`).
 3. Spawn `panel-<lens1>`, `panel-<lens2>`, and `panel-red` in one turn via `swarm{action: "add", workspace: "inherit", ...}`:
    - Tell each debater to read `<conversation-scratch-dir>/panel_brief.md`, post its Round 1 output ending with `@panel-facts` (and no `@coordinator` mention, so staggered completions do not wake the coordinator early), then park via `swarm_wait` with `since` set to its own post sequence number.

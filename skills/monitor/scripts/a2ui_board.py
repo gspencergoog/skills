@@ -29,9 +29,13 @@ from models import (
     classify_review_turn,
     dormant_age_days,
     effective_viewer_review,
+    has_post_review_author_comment,
     has_unanswered_direct_request,
     is_dormant_review,
     is_mute_active,
+    is_post_review_commit,
+    is_pr_merge_ready,
+    needs_owner_approval,
     parse_iso_seconds,
     viewer_thread_progress,
 )
@@ -134,6 +138,7 @@ STACK_BOARD_COMPONENTS: list[dict[str, Any]] = [
             "stack_row_state",
             "stack_row_ci",
             "stack_row_review",
+            "stack_row_owner",
         ],
         "align": "center",
     },
@@ -167,6 +172,13 @@ STACK_BOARD_COMPONENTS: list[dict[str, Any]] = [
         "catalogId": STATUS_CATALOG,
         "text": {"@path": "review"},
         "tone": {"@path": "reviewTone"},
+    },
+    {
+        "id": "stack_row_owner",
+        "component": "Badge",
+        "catalogId": STATUS_CATALOG,
+        "text": {"@path": "owner"},
+        "tone": {"@path": "ownerTone"},
     },
     {
         "id": "stack_row_link",
@@ -591,16 +603,19 @@ def lifecycle_step(snap: PrSnapshot) -> int:
         return 4
     if snap.state == "CLOSED" or snap.draft:
         return 0
+    if is_pr_merge_ready(snap):
+        return 3
     ci_green = snap.required_summary() == "SUCCESS" or (
         snap.required_summary() == "NONE" and snap.rollup_state == "SUCCESS"
     )
     approved = (
-        (snap.review_decision == "APPROVED" or bool(snap.approvals))
+        (
+            snap.review_decision == "APPROVED"
+            or (snap.review_decision is None and bool(snap.approvals))
+        )
         and snap.review_decision != "CHANGES_REQUESTED"
         and not snap.changes_requested
     )
-    if approved and ci_green:
-        return 3
     if approved or ci_green:
         return 2
     return 1
@@ -619,6 +634,8 @@ def _state_badge(snap: PrSnapshot) -> tuple[str, str]:
         return "Behind", "warning"
     if not snap.mine:
         return "Watching", "neutral"
+    if snap.stack_parent and snap.stack_parent_state not in (None, "MERGED", "CLOSED"):
+        return "Stack blocked", "warning"
     return "Open", "active"
 
 
@@ -648,13 +665,19 @@ def _ci_badge(snap: PrSnapshot, eta_s: int | None) -> tuple[str, str]:
     return "No CI", "neutral"
 
 
+def _owner_badge(snap: PrSnapshot) -> tuple[str, str]:
+    if needs_owner_approval(snap):
+        return "Needs OWNER", "warning"
+    return "", "neutral"
+
+
 def _review_badge(snap: PrSnapshot) -> tuple[str, str]:
     if snap.review_decision == "CHANGES_REQUESTED" or snap.changes_requested:
         return "Changes requested", "danger"
     unresolved = sum(1 for t in snap.threads if not t.resolved)
     if unresolved > 0:
         return f"{unresolved} unresolved", "warning"
-    if snap.review_decision == "APPROVED" or snap.approvals:
+    if snap.review_decision == "APPROVED" or (snap.review_decision is None and snap.approvals):
         return "Approved", "success"
     if snap.review_decision == "REVIEW_REQUIRED" or snap.requested_reviewers:
         return "Review required", "warning"
@@ -689,6 +712,8 @@ def _detail_bullets(snap: PrSnapshot, pr_events: list[Event]) -> str:
     for check in snap.effective_required_checks():
         if check.is_failed():
             add(f"CI failed ({check.name})")
+    if needs_owner_approval(snap):
+        add(f"Needs OWNER approval ({', '.join(snap.code_owner_reviewers)})")
     if not snap.mine and not bullets:
         add("Watch only")
     if not bullets and snap.head_sha:
@@ -712,6 +737,7 @@ def item_for(
     state_text, state_tone = _state_badge(snap)
     ci_text, ci_tone = _ci_badge(snap, eta_s)
     rev_text, rev_tone = _review_badge(snap)
+    owner_text, owner_tone = _owner_badge(snap)
     base_label = f"PR {snap.stack_parent.split('#')[-1]}" if snap.stack_parent else snap.base_ref
     pr_events = (
         list(events) if events is not None else ([latest_event] if latest_event is not None else [])
@@ -729,6 +755,8 @@ def item_for(
         "ciTone": ci_tone,
         "review": rev_text,
         "reviewTone": rev_tone,
+        "owner": owner_text,
+        "ownerTone": owner_tone,
         "detail": detail,
         "step": lifecycle_step(snap),
     }
@@ -833,6 +861,14 @@ def _mine_status_badge(mine: MineBoard, observed_at: str) -> tuple[str, str, boo
     return None
 
 
+def _terminal_board_status_badge(snaps: list[PrSnapshot], suffix: str) -> tuple[str, str, bool]:
+    if all(s.state == "MERGED" for s in snaps):
+        return f"All merged{suffix}", "success", False
+    if all(s.state == "CLOSED" for s in snaps):
+        return f"All closed{suffix}", "neutral", False
+    return f"All finished{suffix}", "neutral", False
+
+
 def _board_status_badge(
     snapshots: dict[str, PrSnapshot],
     eta_map: dict[str, int | None],
@@ -842,7 +878,7 @@ def _board_status_badge(
     suffix = f" · {short_ts}" if short_ts else ""
     snaps = list(snapshots.values())
     if snaps and all(s.state in ("MERGED", "CLOSED") for s in snaps):
-        return f"All merged{suffix}", "success", False
+        return _terminal_board_status_badge(snaps, suffix)
     any_pending = any(
         s.required_summary() == "PENDING"
         or (s.required_summary() == "NONE" and s.rollup_state == "PENDING")
@@ -1087,15 +1123,7 @@ def sort_review_snapshots(
 
 
 def _is_review_ready(snap: PrSnapshot, step: ReviewStep) -> bool:
-    ci_green = snap.required_summary() == "SUCCESS" or (
-        snap.required_summary() == "NONE" and snap.rollup_state == "SUCCESS"
-    )
-    approved = (
-        (step == ReviewStep.APPROVED or snap.review_decision == "APPROVED" or bool(snap.approvals))
-        and snap.review_decision != "CHANGES_REQUESTED"
-        and not snap.changes_requested
-    )
-    return approved and ci_green
+    return is_pr_merge_ready(snap, viewer_approved=(step == ReviewStep.APPROVED))
 
 
 def _review_state_badge(snap: PrSnapshot, step: ReviewStep) -> tuple[str, str]:
@@ -1133,7 +1161,9 @@ def _reviewer_badge(
             return "Approved by you", "success"
         if effective_viewer_review(snap, viewer_norm) is None:
             return "Unreviewed", "neutral"
-        return "Waiting on author", "info"
+        if snap.viewer_opinionated_state == "CHANGES_REQUESTED":
+            return "Changes requested", "neutral"
+        return "Reviewed", "neutral"
     if step == ReviewStep.APPROVED:
         return "Approved by you", "success"
     if step == ReviewStep.RE_REVIEW_NEEDED:
@@ -1219,12 +1249,7 @@ def _thread_progress_bullet(snap: PrSnapshot, viewer: str) -> str:
     if 0 < addressed < total:
         return f"- {addressed}/{total} of your threads updated; {total - addressed} awaiting author"
     last = effective_viewer_review(snap, viewer)
-    has_new_head = (
-        last is not None
-        and bool(last.commit_oid)
-        and bool(snap.head_sha)
-        and snap.head_sha != last.commit_oid
-    )
+    has_new_head = last is not None and is_post_review_commit(snap, last)
     if addressed == 0 and has_new_head:
         return f"- {total} of your threads awaiting author"
     return ""
@@ -1263,18 +1288,30 @@ def _dedup_bullets(candidates: Sequence[str]) -> str:
     return "\n".join(bullets)
 
 
+def _author_comment_bullet(snap: PrSnapshot, step: ReviewStep, viewer_norm: str) -> str:
+    if step not in (ReviewStep.RE_REVIEW_NEEDED, ReviewStep.APPROVED):
+        return ""
+    last = effective_viewer_review(snap, viewer_norm)
+    if last is not None and has_post_review_author_comment(snap, last):
+        return "Author commented after your review"
+    return ""
+
+
 def _review_detail_bullets(
     snap: PrSnapshot,
     viewer_norm: str,
     pr_events: Sequence[Event] | None = None,
     triage: TriageEntry | None = None,
+    step: ReviewStep | None = None,
 ) -> str:
     candidates: list[str] = [ev.summary for ev in (pr_events or ())]
-    last = snap.viewer_last_review
-    if last is not None and last.commit_oid and snap.head_sha and snap.head_sha != last.commit_oid:
+    last = effective_viewer_review(snap, viewer_norm)
+    if last is not None and last.commit_oid and is_post_review_commit(snap, last):
         candidates.append(
             f"New commit `{snap.head_sha[:7]}` since your review (`{last.commit_oid[:7]}`)"
         )
+    resolved_step = step if step is not None else classify_review_turn(snap, viewer_norm)[0]
+    candidates.append(_author_comment_bullet(snap, resolved_step, viewer_norm))
     candidates.append(_thread_progress_bullet(snap, viewer_norm))
     if _has_answered_direct_request(snap, viewer_norm):
         candidates.append("- Replied in PR comments after review request")
@@ -1352,7 +1389,7 @@ def review_item_for(
         "triageLabel": triage_label,
         "triageTone": triage_tone,
         "step": int(step),
-        "detail": _review_detail_bullets(snap, viewer_norm, events, triage=triage),
+        "detail": _review_detail_bullets(snap, viewer_norm, events, triage=triage, step=step),
         "actionLabel": _review_action_label(snap),
         "canReview": snap.state == "OPEN",
     }

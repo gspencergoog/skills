@@ -323,6 +323,8 @@ def _reviewer_node(row: RowLike) -> dict[str, Any]:
     requested_at = _row_get(row, "requested_at")
     if requested_at:
         node["requestedAt"] = str(requested_at)
+    if _bool(_row_get(row, "as_code_owner")):
+        node["asCodeOwner"] = True
     return node
 
 
@@ -389,6 +391,7 @@ def _comment_node(row: RowLike) -> dict[str, Any]:
     return {
         "id": str(_row_get(row, "comment_id") or ""),
         "createdAt": str(_row_get(row, "created_at") or ""),
+        "isCommand": _bool(_row_get(row, "is_command")),
         "author": {
             "login": str(_row_get(row, "author") or ""),
             "is_bot": str(_row_get(row, "author_type") or "") == "Bot",

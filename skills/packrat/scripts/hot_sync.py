@@ -61,6 +61,7 @@ fragment HotPrFields on PullRequest {
   autoMergeRequest { enabledAt }
   reviewRequests(first: 20) {
     nodes {
+      asCodeOwner
       requestedReviewer {
         __typename
         ... on User { login }
@@ -80,7 +81,7 @@ fragment HotPrFields on PullRequest {
     pageInfo { hasNextPage endCursor }
     nodes { ...HotThread }
   }
-  comments(last: 10) { nodes { id createdAt author { login __typename } } }
+  comments(last: 10) { nodes { id createdAt body author { login __typename } } }
   timelineItems(last: 20, itemTypes: [REVIEW_REQUESTED_EVENT]) {
     nodes {
       ... on ReviewRequestedEvent {
@@ -308,6 +309,7 @@ def parse_review_request(
     kind = reviewer.get("__typename")
     raw_at = requested_at if requested_at is not None else node.get("requestedAt")
     ts = str(raw_at) if isinstance(raw_at, str) and raw_at else None
+    as_code_owner = bool(node.get("asCodeOwner", False))
     if kind == "Team" and reviewer.get("slug"):
         org = _login(reviewer.get("organization"))
         slug = str(reviewer["slug"])
@@ -315,11 +317,15 @@ def parse_review_request(
             reviewer=f"{org}/{slug}" if org else slug,
             reviewer_kind="Team",
             requested_at=ts,
+            as_code_owner=as_code_owner,
         )
     login = _login(reviewer)
     if login and kind:
         return ReviewRequestRecord(
-            reviewer=login, reviewer_kind=str(kind), requested_at=ts
+            reviewer=login,
+            reviewer_kind=str(kind),
+            requested_at=ts,
+            as_code_owner=as_code_owner,
         )
     return None
 
@@ -357,7 +363,9 @@ def _parse_review_requests(node: dict[str, Any]) -> list[ReviewRequestRecord]:
             continue
         ts = requested_at.get(_reviewer_request_key(rec)) or rec.requested_at
         out.append(
-            ReviewRequestRecord(rec.reviewer, rec.reviewer_kind, ts) if ts else rec
+            ReviewRequestRecord(rec.reviewer, rec.reviewer_kind, ts, rec.as_code_owner)
+            if ts
+            else rec
         )
     return out
 
@@ -393,7 +401,7 @@ def parse_thread(node: dict[str, Any]) -> ThreadActivityRecord | None:
 
 
 def item_comments_from_graphql(connection: object) -> tuple[ItemCommentRecord, ...]:
-    """Parses a `comments(last: N) { nodes { id createdAt author { login __typename } } }`."""
+    """Parses `comments(last: N) { nodes { id createdAt body author { login __typename } } }`."""
     out: list[ItemCommentRecord] = []
     for node in _nodes(connection):
         if not node.get("id"):
@@ -405,6 +413,7 @@ def item_comments_from_graphql(connection: object) -> tuple[ItemCommentRecord, .
                 author=_login(author),
                 author_type=actor_type(author),
                 created_at=node.get("createdAt"),
+                body=str(node.get("body") or ""),
             )
         )
     return tuple(out)

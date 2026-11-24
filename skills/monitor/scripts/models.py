@@ -76,6 +76,7 @@ class ReviewerEventKind(StrEnum):
     DRAFT_READY = "draft_ready"
     AUTHOR_HEAD_PUSH = "author_head_push"
     AUTHOR_THREAD_REPLY = "author_thread_reply"
+    AUTHOR_COMMENT = "author_comment"
     RE_REQUESTED_REVIEW = "re_requested_review"
     APPROVAL_DISMISSED = "approval_dismissed"
     TERMINAL = "terminal"
@@ -370,6 +371,7 @@ class PrSnapshot:
     merge_state: str
     review_decision: str | None
     requested_reviewers: list[str] = field(default_factory=list)
+    code_owner_reviewers: list[str] = field(default_factory=list)
     assignees: list[str] = field(default_factory=list)
     approvals: list[str] = field(default_factory=list)
     changes_requested: list[str] = field(default_factory=list)
@@ -432,6 +434,7 @@ class PrSnapshot:
             merge_state=str(data.get("merge_state") or "UNKNOWN"),
             review_decision=data.get("review_decision"),
             requested_reviewers=list(data.get("requested_reviewers") or []),
+            code_owner_reviewers=list(data.get("code_owner_reviewers") or []),
             assignees=list(data.get("assignees") or []),
             approvals=list(data.get("approvals") or []),
             changes_requested=list(data.get("changes_requested") or []),
@@ -544,17 +547,71 @@ def _has_post_review_human_reply(thread: Thread, last: ViewerReview, viewer_norm
     return thread.last_comment_at > last.submitted_at
 
 
-def _is_viewer_thread_addressed(
-    thread: Thread, last: ViewerReview, viewer_norm: str, post_review_commit: bool
+def needs_owner_approval(snap: PrSnapshot) -> bool:
+    """Returns whether an open, non-draft PR still needs required CODEOWNERS approval."""
+    return (
+        snap.state == "OPEN"
+        and not snap.draft
+        and bool(snap.code_owner_reviewers)
+        and snap.review_decision not in ("APPROVED", None)
+    )
+
+
+def _is_ci_ready(snap: PrSnapshot, *, allow_no_ci: bool = False) -> bool:
+    req_sum = snap.required_summary()
+    if req_sum == "SUCCESS":
+        return True
+    if req_sum != "NONE":
+        return False
+    return snap.rollup_state == "SUCCESS" or (allow_no_ci and snap.rollup_state is None)
+
+
+def is_pr_merge_ready(
+    snap: PrSnapshot,
+    *,
+    viewer_approved: bool = False,
+    allow_no_ci: bool = False,
+    allow_unprotected_unapproved: bool = False,
 ) -> bool:
+    """Returns whether an open, non-draft PR is mergeable, CI-green, and approved."""
+    if snap.state != "OPEN" or snap.draft:
+        return False
+    if snap.mergeable == "CONFLICTING" or snap.merge_state in {"DIRTY", "BEHIND", "BLOCKED"}:
+        return False
+    if needs_owner_approval(snap):
+        return False
+    if not _is_ci_ready(snap, allow_no_ci=allow_no_ci):
+        return False
+    if snap.review_decision == "CHANGES_REQUESTED" or snap.changes_requested:
+        return False
+    if snap.review_decision == "APPROVED":
+        return True
+    if snap.review_decision is not None:
+        return False
+    return viewer_approved or bool(snap.approvals) or allow_unprotected_unapproved
+
+
+def is_thread_waiting_on_author(thread: Thread, viewer_norm: str, post_review_commit: bool) -> bool:
+    """Returns whether ``thread`` still awaits a response or fix from the PR author."""
     if thread.resolved:
-        return True
+        return False
     if thread.outdated and post_review_commit:
-        return True
-    return _has_post_review_human_reply(thread, last, viewer_norm)
+        return False
+    return not (
+        not thread.last_author_is_bot
+        and thread.last_author
+        and thread.last_author.lower() != viewer_norm
+    )
 
 
-def _has_post_review_author_comment(snap: PrSnapshot, last: ViewerReview) -> bool:
+def _is_viewer_thread_addressed(
+    thread: Thread, _last: ViewerReview, viewer_norm: str, post_review_commit: bool
+) -> bool:
+    return not is_thread_waiting_on_author(thread, viewer_norm, post_review_commit)
+
+
+def has_post_review_author_comment(snap: PrSnapshot, last: ViewerReview) -> bool:
+    """Returns whether the author posted a non-command PR comment after ``last`` (and viewer)."""
     author_ts = parse_iso_seconds(snap.author_last_comment_at)
     review_ts = parse_iso_seconds(last.submitted_at)
     if author_ts is None or review_ts is None:
@@ -562,6 +619,9 @@ def _has_post_review_author_comment(snap: PrSnapshot, last: ViewerReview) -> boo
     viewer_comment_ts = parse_iso_seconds(snap.viewer_last_comment_at)
     anchor_ts = max(review_ts, viewer_comment_ts) if viewer_comment_ts is not None else review_ts
     return author_ts > anchor_ts
+
+
+_has_post_review_author_comment = has_post_review_author_comment
 
 
 def _needs_re_review_unhydrated(
@@ -576,7 +636,23 @@ def _needs_re_review_unhydrated(
         for t in snap.threads
     ):
         return False
-    return post_review_commit or _has_post_review_author_comment(snap, last)
+    return post_review_commit or has_post_review_author_comment(snap, last)
+
+
+def has_author_turn_handoff(snap: PrSnapshot, last: ViewerReview, viewer_norm: str) -> bool:
+    """Returns whether post-review author activity hands the turn back to ``viewer_norm``."""
+    post_review_commit = is_post_review_commit(snap, last)
+    if has_post_review_author_comment(snap, last):
+        return True
+    if snap.threads and all(not t.participants for t in snap.threads):
+        return _needs_re_review_unhydrated(snap, last, viewer_norm, post_review_commit)
+    viewer_threads = [t for t in snap.threads if t.has_participant(viewer_norm)]
+    if not viewer_threads:
+        return post_review_commit
+    if any(is_thread_waiting_on_author(t, viewer_norm, post_review_commit) for t in viewer_threads):
+        return False
+    any_reply = any(_has_post_review_human_reply(t, last, viewer_norm) for t in viewer_threads)
+    return post_review_commit or any_reply
 
 
 def _needs_re_review(
@@ -584,19 +660,7 @@ def _needs_re_review(
 ) -> bool:
     if active_request:
         return True
-    post_review_commit = is_post_review_commit(snap, last)
-    if snap.threads and all(not t.participants for t in snap.threads):
-        return _needs_re_review_unhydrated(snap, last, viewer_norm, post_review_commit)
-    viewer_threads = [t for t in snap.threads if t.has_participant(viewer_norm)]
-    if not viewer_threads:
-        return post_review_commit or _has_post_review_author_comment(snap, last)
-    if any(
-        not _is_viewer_thread_addressed(t, last, viewer_norm, post_review_commit)
-        for t in viewer_threads
-    ):
-        return False
-    any_reply = any(_has_post_review_human_reply(t, last, viewer_norm) for t in viewer_threads)
-    return post_review_commit or any_reply
+    return has_author_turn_handoff(snap, last, viewer_norm)
 
 
 def viewer_thread_progress(snap: PrSnapshot, viewer: str) -> tuple[int, int]:

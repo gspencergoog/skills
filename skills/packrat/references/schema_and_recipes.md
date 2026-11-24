@@ -58,7 +58,7 @@ The `packrat serve` service writes these tables. Migrations are tracked in `sche
 | :--- | :--- | :--- |
 | `pr_rollup` | `(repo_id, pr_number)` | `head_oid`, `state`, `total`, `checks_etag`, `status_etag`, `fetched_at`. A new head clears the state and ETags |
 | `check_runs` | `(repo_id, pr_number, head_oid, run_key)` | `run_key` (`CheckRun:<databaseId>` or `StatusContext:<context>`), `name`, `kind` (`CheckRun` or `StatusContext`), `status`, `conclusion`, `details_url`, `started_at`, `completed_at`, `is_required`, `workflow_run_id` |
-| `review_requests` | `(repo_id, pr_number, reviewer)` | `reviewer_kind` (`User`, `Team`, `Bot`, `Mannequin`), `requested_at` |
+| `review_requests` | `(repo_id, pr_number, reviewer)` | `reviewer_kind` (`User`, `Team`, `Bot`, `Mannequin`), `requested_at`, `as_code_owner` |
 | `latest_opinionated_reviews` | `(repo_id, pr_number, author)` | `author_type`, `state`, `submitted_at` |
 | `latest_reviews` | `(repo_id, pr_number, author)` | `author_type`, `state` (includes `COMMENTED`), `submitted_at`, `commit_oid` |
 | `thread_activity` | `thread_id` | `repo_id`, `pr_number`, `is_resolved`, `is_outdated`, `last_author`, `last_author_type`, `last_at`, `participants_json` |
@@ -77,7 +77,7 @@ The `packrat serve` service writes these tables. Migrations are tracked in `sche
 
 Tools that read live data (`/monitor`, `inflight`, the watchdog) open `repos.sqlite` read-only and query only these views: `v_pr_basic`, `v_issue_basic`, `v_item_comments`, `v_pr_live`, `v_pr_checks`, `v_pr_review_requests`, `v_pr_latest_reviews`, `v_pr_latest_author_reviews`, `v_pr_threads`, `v_viewer_items`, `v_notifications`, `v_service_health`, `v_watches`, `v_changes`, and `v_api_calls`. [reader_contract.md](reader_contract.md) documents every column, along with the lease and change-feed rules. The views are versioned by `views_meta.views_version`; `packrat` recreates them when `views.sql` changes.
 
-`v_pr_checks` has one row per check run or status context on the current head, keyed by `run_key`. Several rows can share a `name` (re-runs, or one job name in two workflows), so judge every row rather than one per name. `v_item_comments` holds the 10 newest conversation comments per PR and issue, with `author_type` (`User` or `Bot`).
+`v_pr_checks` has one row per check run or status context on the current head, keyed by `run_key`. Several rows can share a `name` (re-runs, or one job name in two workflows), so judge every row rather than one per name. `v_item_comments` holds the 10 newest conversation comments per PR and issue, with `author_type` (`User` or `Bot`) and `is_command` (`1` for leading-`/` slash commands).
 
 ### Database Portability (packrat export and packrat import)
 

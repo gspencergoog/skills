@@ -349,11 +349,15 @@ WHERE NOT EXISTS (
 );
 
 CREATE OR REPLACE VIEW v_item_comments AS
-SELECT item_key, kind, comment_id, author, author_type, created_at
+SELECT item_key, kind, comment_id, author, author_type, created_at, is_command
 FROM (
   SELECT
     r.full_name || '#' || c.parent_number AS item_key,
     c.parent_kind AS kind, c.comment_id, c.author, c.author_type, c.created_at,
+    CASE
+      WHEN ltrim(COALESCE(c.body, ''), chr(9) || chr(10) || chr(13) || ' ') LIKE '/%' THEN 1
+      ELSE 0
+    END AS is_command,
     row_number() OVER (
       PARTITION BY c.repo_id, c.parent_kind, c.parent_number
       ORDER BY c.created_at DESC, c.comment_id DESC
@@ -404,7 +408,7 @@ WHERE NOT EXISTS (
 
 CREATE OR REPLACE VIEW v_pr_review_requests AS
 SELECT r.full_name || '#' || q.pr_number AS item_key, q.reviewer, q.reviewer_kind,
-  q.requested_at AS requested_at
+  q.requested_at AS requested_at, q.as_code_owner AS as_code_owner
 FROM kb.review_requests q
 JOIN kb.repos r ON r.repo_id = q.repo_id
 WHERE NOT EXISTS (

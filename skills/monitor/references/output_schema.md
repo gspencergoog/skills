@@ -238,6 +238,7 @@ Under `--mine`, a `terminal` event also removes the row from the board in the sa
 | `draft_ready` | Open pull request transitions from `draft: true` to `draft: false` | `true` when in `REQUESTED` or `RE_REVIEW_NEEDED`, else `false` | `review_pr` when actionable, else `null` |
 | `author_head_push` | `head_sha` advances past `viewer_last_review.commit_oid` on an open non-draft pull request in `RE_REVIEW_NEEDED` | `true` | `review_pr` |
 | `author_thread_reply` | Unresolved review thread receives a newer non-viewer comment after `viewer_last_review.submitted_at` (and watermark) | `true` | `review_pr` |
+| `author_comment` | PR author posts a non-command top-level PR comment after `max(viewer_last_review.submitted_at, viewer_last_comment_at)` while PR is in `RE_REVIEW_NEEDED` | `true` | `review_pr` |
 | `re_requested_review` | Viewer is directly re-requested (`User`, ignoring `"team:..."`) on an open non-draft pull request after a prior review | `true` | `review_pr` |
 | `approval_dismissed` | Viewer's prior approval disappears while `state == "OPEN"` | `true` when non-draft, else `false` | `review_pr` when actionable, else `null` |
 | `terminal` | Watched review pull request transitions from `OPEN` to `MERGED` or `CLOSED` | `false` | `null` |

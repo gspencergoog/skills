@@ -48,6 +48,7 @@ fragment PrFields on PullRequest {
   reviewRequests(first: 20) {
     totalCount
     nodes {
+      asCodeOwner
       requestedReviewer {
         ... on User {
           login
@@ -114,6 +115,7 @@ fragment PrFields on PullRequest {
     nodes {
       id
       createdAt
+      body
       author {
         login
         __typename

@@ -265,8 +265,9 @@ class TestParsing(unittest.TestCase):
 
     def test_parse_hot_node_populates_requested_at_for_user_and_team(self) -> None:
         node = copy.deepcopy(_fixture("hot_nodes_batch.json")["data"]["pr0"])
+        node["reviewRequests"]["nodes"][0]["asCodeOwner"] = True
         node["reviewRequests"]["nodes"].append(
-            {"requestedReviewer": {"__typename": "User", "login": "erin"}}
+            {"asCodeOwner": False, "requestedReviewer": {"__typename": "User", "login": "erin"}}
         )
         node["timelineItems"] = {
             "nodes": [
@@ -294,11 +295,11 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(
             snap.review_requests,
             [
-                ReviewRequestRecord("bob", "User", "2026-11-03T10:30:00Z"),
+                ReviewRequestRecord("bob", "User", "2026-11-03T10:30:00Z", as_code_owner=True),
                 ReviewRequestRecord(
-                    "octo-org/ui-reviewers", "Team", "2026-11-03T08:45:00Z"
+                    "octo-org/ui-reviewers", "Team", "2026-11-03T08:45:00Z", as_code_owner=False
                 ),
-                ReviewRequestRecord("erin", "User", None),
+                ReviewRequestRecord("erin", "User", None, as_code_owner=False),
             ],
         )
 

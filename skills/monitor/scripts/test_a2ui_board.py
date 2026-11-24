@@ -78,6 +78,7 @@ class TestA2uiBoard(unittest.TestCase):
         self.assertEqual(
             lifecycle_step(
                 make_snapshot(
+                    merge_state="CLEAN",
                     review_decision="APPROVED",
                     checks=[make_check(status="COMPLETED", conclusion="SUCCESS")],
                 )
@@ -120,6 +121,43 @@ class TestA2uiBoard(unittest.TestCase):
         )
         rerun_item = item_for(rerun_passed)
         self.assertEqual((rerun_item["ci"], rerun_item["ciTone"]), ("CI passed", "success"))
+
+    def test_stack_blocked_badge(self) -> None:
+        blocked = item_for(
+            make_snapshot(
+                stack_parent="acme/widget#10",
+                stack_parent_state="OPEN",
+            )
+        )
+        self.assertEqual((blocked["state"], blocked["tone"]), ("Stack blocked", "warning"))
+
+        parent_merged = item_for(
+            make_snapshot(
+                stack_parent="acme/widget#10",
+                stack_parent_state="MERGED",
+            )
+        )
+        self.assertEqual((parent_merged["state"], parent_merged["tone"]), ("Open", "active"))
+
+        conflicting = item_for(
+            make_snapshot(
+                mergeable="CONFLICTING",
+                stack_parent="acme/widget#10",
+                stack_parent_state="OPEN",
+            )
+        )
+        self.assertEqual((conflicting["state"], conflicting["tone"]), ("Conflicts", "danger"))
+
+        standalone_blocked = item_for(
+            make_snapshot(
+                merge_state="BLOCKED",
+                stack_parent=None,
+            )
+        )
+        self.assertEqual(
+            (standalone_blocked["state"], standalone_blocked["tone"]),
+            ("Open", "active"),
+        )
 
     def test_board_dsl_escaping_and_stack_wave(self) -> None:
         parent = make_snapshot(number=3338, key="acme/widget#3338", head_ref="feat/base")
@@ -228,6 +266,55 @@ class TestA2uiBoard(unittest.TestCase):
         dm = board_data_model({snap.key: snap}, [ev1, ev2], observed_at="2026-10-27T21:15:00Z")
         self.assertEqual(dm["items"][0]["detail"], "- CI failed (build)\n- CI failed (lint)")
 
+    def test_needs_owner_approval_pill_and_lifecycle(self) -> None:
+        # Non-owner approved, but CODEOWNER is still requested and review_decision is REVIEW_REQUIRED.
+        needs_owner = make_snapshot(
+            review_decision="REVIEW_REQUIRED",
+            approvals=["ditman"],
+            requested_reviewers=["jacobsimionato"],
+            code_owner_reviewers=["jacobsimionato"],
+            checks=[make_check(status="COMPLETED", conclusion="SUCCESS")],
+        )
+        item = item_for(needs_owner)
+        self.assertEqual((item["review"], item["reviewTone"]), ("Review required", "warning"))
+        self.assertEqual((item["owner"], item["ownerTone"]), ("Needs OWNER", "warning"))
+        self.assertEqual(item["step"], 2)
+        self.assertEqual(item["detail"], "- Needs OWNER approval (jacobsimionato)")
+
+        # Already APPROVED overall: pill stays hidden even if another owner request remains.
+        already_approved = make_snapshot(
+            merge_state="CLEAN",
+            review_decision="APPROVED",
+            approvals=["ditman", "jacobsimionato"],
+            requested_reviewers=["second-owner"],
+            code_owner_reviewers=["second-owner"],
+            checks=[make_check(status="COMPLETED", conclusion="SUCCESS")],
+        )
+        approved_item = item_for(already_approved)
+        self.assertEqual((approved_item["owner"], approved_item["ownerTone"]), ("", "neutral"))
+        self.assertEqual(approved_item["step"], 3)
+
+        # Draft, merged, or non-code-owner requests keep the pill hidden.
+        for snap in (
+            make_snapshot(
+                draft=True,
+                review_decision="REVIEW_REQUIRED",
+                code_owner_reviewers=["jacobsimionato"],
+            ),
+            make_snapshot(
+                state="MERGED",
+                review_decision="REVIEW_REQUIRED",
+                code_owner_reviewers=["jacobsimionato"],
+            ),
+            make_snapshot(
+                review_decision="REVIEW_REQUIRED",
+                requested_reviewers=["jacobsimionato"],
+                code_owner_reviewers=[],
+            ),
+        ):
+            hidden = item_for(snap)
+            self.assertEqual((hidden["owner"], hidden["ownerTone"]), ("", "neutral"))
+
 
 _STATIC_BOARD_LINES = (
     '$/title = "### PR Monitor"',
@@ -246,17 +333,20 @@ _STATIC_BOARD_LINES = (
         '$/items = [{"id": "PR 3338", "title": "feat: add decision planner format", '
         '"url": "https://github.com/acme/widget/pull/3338", "wave": "1", "base": "main", '
         '"state": "Open", "tone": "active", "ci": "CI passed", "ciTone": "success", '
-        '"review": "Review required", "reviewTone": "warning", "detail": "- Head `aaa1111`", '
+        '"review": "Review required", "reviewTone": "warning", '
+        '"owner": "", "ownerTone": "neutral", "detail": "- Head `aaa1111`", '
         '"step": 2}, '
         '{"id": "PR 3339", "title": "feat: add decision planner format", '
         '"url": "https://github.com/acme/widget/pull/3339", "wave": "2", "base": "PR 3338", '
         '"state": "Open", "tone": "active", "ci": "CI running, ETA 2m", "ciTone": "active", '
-        '"review": "Review required", "reviewTone": "warning", "detail": "- CI started (build)", '
+        '"review": "Review required", "reviewTone": "warning", '
+        '"owner": "", "ownerTone": "neutral", "detail": "- CI started (build)", '
         '"step": 1}, '
         '{"id": "PR 7", "title": "feat: add decision planner format", '
         '"url": "https://github.com/other/repo/pull/7", "wave": "1", "base": "main", '
         '"state": "Draft", "tone": "neutral", "ci": "CI passed", "ciTone": "success", '
-        '"review": "Review required", "reviewTone": "warning", "detail": "- Head `aaa1111`", '
+        '"review": "Review required", "reviewTone": "warning", '
+        '"owner": "", "ownerTone": "neutral", "detail": "- Head `aaa1111`", '
         '"step": 0}]'
     ),
     '$/ackLabel = "Acknowledge"',
@@ -1244,6 +1334,7 @@ class TestReviewBoard(unittest.TestCase):
             author="carol",
             base_ref="release",
             head_sha="7777777abcdef",
+            merge_state="CLEAN",
             approvals=["alice"],
             review_decision="APPROVED",
             viewer_opinionated_state="APPROVED",
@@ -1873,6 +1964,115 @@ class TestReviewBoard(unittest.TestCase):
                 "written",
             )
             self.assertEqual(_read_seq(store_dir, "conv-drawer"), 2)
+
+    def test_aligned_board_readiness_and_detail_bullets(self) -> None:
+        # BLOCKED + APPROVED stays Open on review board and step 2 on author board (#3615).
+        blocked_approved = make_snapshot(
+            mine=False,
+            mergeable="MERGEABLE",
+            merge_state="BLOCKED",
+            review_decision="APPROVED",
+            approvals=["alice"],
+            viewer_opinionated_state="APPROVED",
+            viewer_last_review=make_viewer_review(
+                state="APPROVED",
+                submitted_at="2026-11-20T01:00:00Z",
+                commit_oid="aaa1111",
+            ),
+            checks=[make_check(status="COMPLETED", conclusion="SUCCESS")],
+        )
+        self.assertEqual(lifecycle_step(blocked_approved), 2)
+        rev_item = review_item_for(blocked_approved, viewer="alice")
+        self.assertEqual((rev_item["state"], rev_item["tone"]), ("Open", "active"))
+
+        # All closed vs mixed terminal board status badges.
+        closed_pr = make_snapshot(number=1, key="acme/widget#1", state="CLOSED")
+        merged_pr = make_snapshot(number=2, key="acme/widget#2", state="MERGED")
+        dm_closed = board_data_model(
+            {closed_pr.key: closed_pr}, [], observed_at="2026-11-20T10:00:00Z"
+        )
+        self.assertEqual(
+            (dm_closed["status"], dm_closed["statusTone"]), ("All closed · 10:00 UTC", "neutral")
+        )
+        dm_mixed = board_data_model(
+            {closed_pr.key: closed_pr, merged_pr.key: merged_pr},
+            [],
+            observed_at="2026-11-20T10:00:00Z",
+        )
+        self.assertEqual(
+            (dm_mixed["status"], dm_mixed["statusTone"]), ("All finished · 10:00 UTC", "neutral")
+        )
+
+        # Pre-review commit_oid from older inline thread does not show "New commit".
+        pre_review = make_snapshot(
+            mine=False,
+            head_sha="bbb2222",
+            head_committed_date="2026-11-20T01:00:00Z",
+            viewer_last_review=make_viewer_review(
+                state="COMMENTED",
+                submitted_at="2026-11-20T02:00:00Z",
+                commit_oid="aaa1111",
+            ),
+        )
+        pre_item = review_item_for(pre_review, viewer="alice")
+        self.assertNotIn("New commit", pre_item["detail"])
+
+        # Author comment bullet shows on RE_REVIEW_NEEDED and APPROVED, omitted on Draft/Closed.
+        re_rev = make_snapshot(
+            mine=False,
+            author="bob",
+            author_last_comment_at="2026-11-20T03:00:00Z",
+            viewer_last_review=make_viewer_review(
+                state="CHANGES_REQUESTED",
+                submitted_at="2026-11-20T02:00:00Z",
+                commit_oid="aaa1111",
+            ),
+        )
+        self.assertIn(
+            "Author commented after your review", review_item_for(re_rev, viewer="alice")["detail"]
+        )
+        draft_rev = make_snapshot(
+            mine=False,
+            draft=True,
+            author="bob",
+            author_last_comment_at="2026-11-20T03:00:00Z",
+            viewer_last_review=make_viewer_review(
+                state="CHANGES_REQUESTED",
+                submitted_at="2026-11-20T02:00:00Z",
+                commit_oid="aaa1111",
+            ),
+        )
+        self.assertNotIn(
+            "Author commented after your review",
+            review_item_for(draft_rev, viewer="alice")["detail"],
+        )
+
+        # Terminal reviewed row shows Changes requested / Reviewed instead of Waiting on author.
+        closed_cr = make_snapshot(
+            mine=False,
+            state="CLOSED",
+            viewer_opinionated_state="CHANGES_REQUESTED",
+            viewer_last_review=make_viewer_review(state="CHANGES_REQUESTED"),
+        )
+        self.assertEqual(
+            (
+                review_item_for(closed_cr, viewer="alice")["review"],
+                review_item_for(closed_cr, viewer="alice")["reviewTone"],
+            ),
+            ("Changes requested", "neutral"),
+        )
+        closed_commented = make_snapshot(
+            mine=False,
+            state="CLOSED",
+            viewer_last_review=make_viewer_review(state="COMMENTED"),
+        )
+        self.assertEqual(
+            (
+                review_item_for(closed_commented, viewer="alice")["review"],
+                review_item_for(closed_commented, viewer="alice")["reviewTone"],
+            ),
+            ("Reviewed", "neutral"),
+        )
 
 
 if __name__ == "__main__":

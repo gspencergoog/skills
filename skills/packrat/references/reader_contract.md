@@ -147,6 +147,7 @@ comments are in `v_pr_threads` instead.
 | `author` | text | login |
 | `author_type` | text | `User` or `Bot`; `NULL` for older rows stored only by the mirror |
 | `created_at` | text | |
+| `is_command` | int | `1` when the trimmed comment body starts with `/` (for example `/gemini review`), else `0` |
 
 Live refreshes (leased PRs, viewer issues) store the latest 10 comments with
 `author_type`. A new comment adds a change-feed row of kind `comments`.
@@ -199,7 +200,9 @@ force-push the old head's rows disappear from this view.
 
 Pending review requests: `item_key`, `reviewer` (login or `org/team-slug`),
 `reviewer_kind` (`User`, `Team`, `Bot`, `Mannequin`), `requested_at` (latest
-`ReviewRequestedEvent` timestamp for that reviewer, or `NULL` when unknown).
+`ReviewRequestedEvent` timestamp for that reviewer, or `NULL` when unknown),
+`as_code_owner` (`1` when requested as a CODEOWNER, `0` otherwise, or `NULL`
+before the first v16 refresh).
 
 ### `v_pr_latest_reviews`
 

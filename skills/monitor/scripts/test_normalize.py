@@ -28,6 +28,67 @@ class TestNormalize(unittest.TestCase):
             checks = normalize_checks(rollup)
             self.assertEqual([(c.status, c.conclusion) for c in checks], [expected])
 
+    def test_same_named_checks_prefer_newer_run_over_stale_failure(self) -> None:
+        def run(
+            conclusion: str | None,
+            status: str = "COMPLETED",
+            *,
+            started_at: str | None = None,
+            completed_at: str | None = None,
+            run_id: int | None = None,
+        ) -> dict[str, object]:
+            node: dict[str, object] = {
+                "__typename": "CheckRun",
+                "name": "health / comment",
+                "status": status,
+                "conclusion": conclusion,
+                "startedAt": started_at,
+                "completedAt": completed_at,
+            }
+            if run_id is not None:
+                node["checkSuite"] = {"workflowRun": {"databaseId": run_id}}
+            return node
+
+        t1 = "2026-10-27T20:00:00Z"
+        t2 = "2026-10-27T20:05:00Z"
+        cases = [
+            # Newer started_at SUCCESS beats older FAILURE.
+            (
+                run("FAILURE", started_at=t1, completed_at=t1, run_id=100),
+                run("SUCCESS", started_at=t2, completed_at=t2, run_id=101),
+                ("COMPLETED", "SUCCESS"),
+            ),
+            # Newer started_at IN_PROGRESS beats older FAILURE.
+            (
+                run("FAILURE", started_at=t1, completed_at=t1, run_id=100),
+                run(None, "IN_PROGRESS", started_at=t2, run_id=101),
+                ("IN_PROGRESS", None),
+            ),
+            # Same started_at: newer run_id SUCCESS beats older FAILURE.
+            (
+                run("FAILURE", started_at=t1, completed_at=t1, run_id=100),
+                run("SUCCESS", started_at=t1, completed_at=t1, run_id=101),
+                ("COMPLETED", "SUCCESS"),
+            ),
+            # Absent started_at: newer completed_at SUCCESS beats older FAILURE.
+            (
+                run("FAILURE", completed_at=t1),
+                run("SUCCESS", completed_at=t2),
+                ("COMPLETED", "SUCCESS"),
+            ),
+            # Timestamped SUCCESS beats untimestamped FAILURE.
+            (
+                run("FAILURE"),
+                run("SUCCESS", started_at=t1),
+                ("COMPLETED", "SUCCESS"),
+            ),
+        ]
+        for older, newer, expected in cases:
+            for nodes in ([older, newer], [newer, older]):
+                rollup = {"contexts": {"totalCount": 2, "nodes": nodes}}
+                checks = normalize_checks(rollup)
+                self.assertEqual([(c.status, c.conclusion) for c in checks], [expected])
+
     def test_normalize_pr_open_ci_running_fixture(self) -> None:
         payload = json.loads(load_fixture("pr_open_ci_running.json"))
         raw = payload["data"]["pr0"]["pullRequest"]
@@ -332,6 +393,7 @@ class TestNormalize(unittest.TestCase):
                 "totalCount": 1,
                 "nodes": [
                     {
+                        "asCodeOwner": True,
                         "requestedReviewer": {"login": "bob"},
                         "requestedAt": "2026-10-27T20:15:00Z",
                     }
@@ -389,6 +451,7 @@ class TestNormalize(unittest.TestCase):
             },
         }
         snap = normalize_pr(raw_reviewed, viewer="bob")
+        self.assertEqual(snap.code_owner_reviewers, ["bob"])
         self.assertEqual(snap.viewer_requested_at, "2026-10-27T20:45:00Z")
         self.assertEqual(snap.viewer_last_comment_at, "2026-10-27T21:10:00Z")
         self.assertEqual(snap.author_last_comment_at, "2026-10-27T20:50:00Z")
@@ -443,6 +506,48 @@ class TestNormalize(unittest.TestCase):
         self.assertEqual(snap_self.viewer_last_comment_at, "2026-10-27T20:50:00Z")
         self.assertIsNone(snap_self.author_last_comment_at)
         self.assertIsNone(snap_self.discussion_watermark)
+
+    def test_human_issue_comments_skips_slash_commands(self) -> None:
+        base_raw = json.loads(load_fixture("pr_open_ci_running.json"))["data"]["pr0"]["pullRequest"]
+        raw = {
+            **copy.deepcopy(base_raw),
+            "author": {"login": "alice", "__typename": "User"},
+            "reviews": {
+                "nodes": [
+                    {
+                        "state": "CHANGES_REQUESTED",
+                        "submittedAt": "2026-10-27T20:00:00Z",
+                        "commit": {"oid": "aaa1111"},
+                        "author": {"login": "bob", "__typename": "User"},
+                    }
+                ]
+            },
+            "comments": {
+                "nodes": [
+                    {
+                        "id": "IC_prose",
+                        "createdAt": "2026-10-27T20:10:00Z",
+                        "body": "Addressed comments.",
+                        "author": {"login": "alice", "__typename": "User"},
+                    },
+                    {
+                        "id": "IC_cmd_body",
+                        "createdAt": "2026-10-27T20:20:00Z",
+                        "body": "  /gemini review",
+                        "author": {"login": "alice", "__typename": "User"},
+                    },
+                    {
+                        "id": "IC_cmd_flag",
+                        "createdAt": "2026-10-27T20:30:00Z",
+                        "isCommand": True,
+                        "author": {"login": "alice", "__typename": "User"},
+                    },
+                ]
+            },
+        }
+        snap = normalize_pr(raw, viewer="bob")
+        self.assertEqual(snap.author_last_comment_at, "2026-10-27T20:10:00Z")
+        self.assertEqual(snap.discussion_watermark, "IC_prose:2026-10-27T20:10:00Z")
 
 
 if __name__ == "__main__":

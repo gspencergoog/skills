@@ -847,11 +847,14 @@ class LiveStoreMixin:
     ) -> bool:
         """Replaces a PR's pending review requests; True (plus a change row) when changed."""
         deduped = {r.reviewer: r for r in requests}
-        rows = [(r.reviewer, r.reviewer_kind, r.requested_at) for r in deduped.values()]
+        rows = [
+            (r.reviewer, r.reviewer_kind, r.requested_at, int(bool(r.as_code_owner)))
+            for r in deduped.values()
+        ]
         spec = (
             "review_requests",
             "review_requests",
-            ("reviewer", "reviewer_kind", "requested_at"),
+            ("reviewer", "reviewer_kind", "requested_at", "as_code_owner"),
         )
         return self._replace_pr_rows(repo_id, pr_number, spec, rows, now)
 
@@ -959,16 +962,22 @@ class LiveStoreMixin:
         # Rows the mirror stored (author_type NULL) haven't been seen by a live
         # refresh yet, so they still count as new for the change feed (M2).
         existing_rows = self.conn.execute(
-            f"SELECT comment_id, author_type FROM comments WHERE repo_id = ? AND comment_id IN ({marks})",
+            f"SELECT comment_id, author_type, body FROM comments "
+            f"WHERE repo_id = ? AND comment_id IN ({marks})",
             (repo_id, *ids),
         ).fetchall()
         existing_types = {str(r["comment_id"]): r["author_type"] for r in existing_rows}
+        existing_bodies = {
+            str(r["comment_id"]): str(r["body"] or "") for r in existing_rows
+        }
         existing_seen = {
             cid for cid, atype in existing_types.items() if atype is not None
         }
         added = set(ids) - existing_seen
         needs_write = bool(added) or any(
-            existing_types.get(c.comment_id) != c.author_type for c in comments
+            existing_types.get(c.comment_id) != c.author_type
+            or (bool(c.body) and not existing_bodies.get(c.comment_id))
+            for c in comments
         )
         if not needs_write:
             return False
@@ -979,6 +988,7 @@ class LiveStoreMixin:
                 parent_kind,
                 number,
                 c.author,
+                c.body,
                 c.created_at,
                 c.author_type,
             )
@@ -990,8 +1000,10 @@ class LiveStoreMixin:
                 """
                 INSERT INTO comments (repo_id, comment_id, parent_kind, parent_number, author,
                   body, created_at, updated_at, author_type)
-                VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?6, ?7)
-                ON CONFLICT(repo_id, comment_id) DO UPDATE SET author_type = excluded.author_type
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)
+                ON CONFLICT(repo_id, comment_id) DO UPDATE SET
+                  author_type = excluded.author_type,
+                  body = CASE WHEN excluded.body != '' THEN excluded.body ELSE comments.body END
                 """,
                 rows,
             )
@@ -1606,6 +1618,12 @@ class LiveStoreMixin:
               ON ro.repo_id = p.repo_id AND ro.pr_number = p.number AND ro.head_oid = p.head_sha
             WHERE p.live_fetched_at IS NOT NULL
               AND (p.repo_id, p.number) IN (VALUES {values_sql})
+              AND NOT EXISTS (
+                SELECT 1 FROM review_requests rr
+                WHERE rr.repo_id = p.repo_id
+                  AND rr.pr_number = p.number
+                  AND rr.as_code_owner IS NULL
+              )
             """,
             params,
         ).fetchall()

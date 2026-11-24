@@ -1,4 +1,4 @@
--- packrat-views-version: 4
+-- packrat-views-version: 6
 -- Read-only reader views for packrat's live GitHub data.
 --
 -- Readers (/monitor, inflight, the watchdog) query only these views, never the
@@ -61,7 +61,7 @@ WHERE NOT EXISTS (
 
 DROP VIEW IF EXISTS v_item_comments;
 CREATE VIEW v_item_comments AS
-SELECT item_key, kind, comment_id, author, author_type, created_at
+SELECT item_key, kind, comment_id, author, author_type, created_at, is_command
 FROM (
   SELECT
     r.full_name || '#' || c.parent_number AS item_key,
@@ -70,6 +70,10 @@ FROM (
     c.author AS author,
     c.author_type AS author_type,
     c.created_at AS created_at,
+    CASE
+      WHEN ltrim(COALESCE(c.body, ''), char(9, 10, 13, 32)) LIKE '/%' THEN 1
+      ELSE 0
+    END AS is_command,
     -- Partitioning by the item_key expression lets SQLite push a reader's
     -- `WHERE item_key IN (...)` into this subquery instead of sorting every comment.
     ROW_NUMBER() OVER (
@@ -155,7 +159,8 @@ SELECT
   r.full_name || '#' || q.pr_number AS item_key,
   q.reviewer AS reviewer,
   q.reviewer_kind AS reviewer_kind,
-  q.requested_at AS requested_at
+  q.requested_at AS requested_at,
+  q.as_code_owner AS as_code_owner
 FROM review_requests q
 JOIN repos r ON r.repo_id = q.repo_id
 WHERE NOT EXISTS (

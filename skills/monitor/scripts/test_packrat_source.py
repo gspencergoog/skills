@@ -709,6 +709,22 @@ class TestSnapshots(PackratDbCase):
         self.assertTrue(snap_pre_v9.threads[0].outdated)
         self.assertEqual(snap_pre_v9.threads[0].participants, ())
 
+    def test_packrat_source_ignores_slash_command_author_comments(self) -> None:
+        pr = json.loads(load_fixture("pr_open_ci_running.json"))["data"]["pr0"]["pullRequest"]
+        pr["author"] = {"login": "alice", "__typename": "User"}
+        pr["comments"] = {"nodes": []}
+        key = store_graphql_pr(self.db, pr)
+        with _db(self.db) as conn:
+            conn.execute(
+                "INSERT INTO v_item_comments "
+                "(item_key, kind, comment_id, author, author_type, created_at, is_command) "
+                "VALUES (?, 'pr', 'IC_cmd', 'alice', 'User', '2026-10-27T21:10:00Z', 1)",
+                (key,),
+            )
+        raw = self.source.snapshots([key])[key]
+        snap = normalize_pr(raw, viewer="bob")
+        self.assertIsNone(snap.author_last_comment_at)
+
     def test_discover_review_keys_orders_by_updated_at_and_filters_repo(self) -> None:
         pr_base = json.loads(load_fixture("pr_open_ci_running.json"))["data"]["pr0"][
             "pullRequest"
@@ -1168,6 +1184,7 @@ class TestReaderCliMode(unittest.TestCase):
                     "item_key": "acme/widget#3339",
                     "reviewer": "bob",
                     "reviewer_kind": "User",
+                    "as_code_owner": 1,
                 }
             ],
             "latest_reviews": [],
@@ -1193,6 +1210,7 @@ class TestReaderCliMode(unittest.TestCase):
                 snaps["acme/widget#3339"], viewer="alice", repo="acme/widget"
             )
             self.assertEqual(snap.requested_reviewers, ["bob"])
+            self.assertEqual(snap.code_owner_reviewers, ["bob"])
             self.assertEqual(len(runner.calls), 1)
 
             # Cached age_s avoids a redundant reader subprocess call!

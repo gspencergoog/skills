@@ -786,6 +786,117 @@ class TestDiffEvents(unittest.TestCase):
             ["pr_removed"],
         )
 
+    def test_reviewer_author_comment_event_emits_once_and_dedups(self) -> None:
+        review = make_viewer_review(
+            state="CHANGES_REQUESTED",
+            submitted_at="2026-11-20T02:00:00Z",
+            commit_oid="aaa1111",
+        )
+        base = make_snapshot(
+            mine=False,
+            author="alice",
+            head_sha="aaa1111",
+            head_committed_date="2026-11-20T01:00:00Z",
+            requested_reviewers=[],
+            viewer_last_review=review,
+            threads=[
+                make_thread(
+                    thread_id="t1",
+                    resolved=False,
+                    outdated=False,
+                    last_author="bob",
+                    last_comment_at="2026-11-20T02:00:00Z",
+                    participants=("bob",),
+                )
+            ],
+        )
+        commented = make_snapshot(
+            **{
+                **base.to_dict(),
+                "author_last_comment_at": "2026-11-20T03:00:00Z",
+                "checks": [make_check()],
+                "threads": list(base.threads),
+                "viewer_last_review": review,
+            }
+        )
+        ctx = DiffContext(viewer="bob")
+        # Initial observation emits author_comment.
+        init_evs = diff_reviewer_snapshots(None, commented, ctx)
+        self.assertEqual([e.kind for e in init_evs], ["author_comment"])
+        # Transition from WAITING_ON_AUTHOR emits author_comment.
+        trans_evs = diff_reviewer_snapshots(base, commented, ctx)
+        self.assertEqual([e.kind for e in trans_evs], ["author_comment"])
+        # Repeat poll with same timestamp emits nothing.
+        self.assertEqual(diff_reviewer_snapshots(commented, commented, ctx), [])
+
+    def test_is_green_returns_false_for_blocked_pr(self) -> None:
+        blocked = make_snapshot(
+            mergeable="MERGEABLE",
+            merge_state="BLOCKED",
+            review_decision="APPROVED",
+            checks=[make_check(status="COMPLETED", conclusion="SUCCESS")],
+        )
+        self.assertFalse(is_green(blocked))
+
+    def test_wip_push_plus_slash_command_stays_waiting_and_silent(self) -> None:
+        import json
+
+        from models import ReviewSortTier, ReviewStep, classify_review_turn
+        from normalize import normalize_pr
+        from testing import load_fixture
+
+        raw = json.loads(load_fixture("pr_open_ci_running.json"))["data"]["pr0"]["pullRequest"]
+        raw["author"] = {"login": "alice", "__typename": "User"}
+        raw["headRefOid"] = "bbb2222"
+        raw["commits"]["nodes"][0]["commit"]["committedDate"] = "2026-11-20T03:00:00Z"
+        raw["reviewRequests"] = {"nodes": []}
+        raw["reviews"] = {
+            "nodes": [
+                {
+                    "state": "CHANGES_REQUESTED",
+                    "submittedAt": "2026-11-20T02:00:00Z",
+                    "commit": {"oid": "aaa1111"},
+                    "author": {"login": "bob", "__typename": "User"},
+                }
+            ]
+        }
+        raw["reviewThreads"] = {
+            "totalCount": 1,
+            "nodes": [
+                {
+                    "id": "t_open",
+                    "isResolved": False,
+                    "isOutdated": False,
+                    "firstComment": {"nodes": [{"author": {"login": "bob"}}]},
+                    "comments": {
+                        "nodes": [
+                            {
+                                "createdAt": "2026-11-20T02:00:00Z",
+                                "author": {"login": "bob", "__typename": "User"},
+                            }
+                        ]
+                    },
+                }
+            ],
+        }
+        raw["comments"] = {
+            "nodes": [
+                {
+                    "id": "IC_cmd",
+                    "createdAt": "2026-11-20T03:05:00Z",
+                    "body": "/gemini review",
+                    "author": {"login": "alice", "__typename": "User"},
+                }
+            ]
+        }
+        snap = normalize_pr(raw, viewer="bob")
+        self.assertIsNone(snap.author_last_comment_at)
+        self.assertEqual(
+            classify_review_turn(snap, "bob"),
+            (ReviewStep.WAITING_ON_AUTHOR, ReviewSortTier.WAITING_ON_AUTHOR),
+        )
+        self.assertEqual(diff_reviewer_snapshots(None, snap, DiffContext(viewer="bob")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

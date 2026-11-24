@@ -91,8 +91,8 @@ def normalize_checks(
 ) -> list[CheckRun]:
     """Converts a ``statusCheckRollup`` object into ``CheckRun`` items, one per check name.
 
-    Several contexts can share a name (the same job in two workflows). The worst one
-    is kept (failed, then pending, then passed), so a failing duplicate is never hidden.
+    When multiple runs share a name (for example, a re-run or duplicate workflow job), the
+    newer run wins by timestamp or run ID, falling back to the worst status on ties.
     """
     if not isinstance(rollup, dict):
         return []
@@ -104,9 +104,22 @@ def normalize_checks(
         if run is None:
             continue
         kept = by_name.get(run.name)
-        if kept is None or _check_rank(run) >= _check_rank(kept):
+        if kept is None or _check_sort_key(run) >= _check_sort_key(kept):
             by_name[run.name] = run
     return list(by_name.values())
+
+
+def _check_sort_key(run: CheckRun) -> tuple[float, float, int, int]:
+    """Orders same-named checks by recency, falling back to worst status on ties."""
+    started = parse_iso_seconds(run.started_at)
+    completed = parse_iso_seconds(run.completed_at)
+    primary_ts = started if started is not None else completed
+    return (
+        primary_ts if primary_ts is not None else -1.0,
+        completed if completed is not None else -1.0,
+        run.run_id if run.run_id is not None else -1,
+        _check_rank(run),
+    )
 
 
 def _check_rank(run: CheckRun) -> int:
@@ -116,18 +129,24 @@ def _check_rank(run: CheckRun) -> int:
     return 1 if run.status != "COMPLETED" else 0
 
 
-def _extract_reviewers(raw: dict[str, Any], truncated: list[str]) -> list[str]:
+def _extract_reviewers(raw: dict[str, Any], truncated: list[str]) -> tuple[list[str], list[str]]:
     nodes = _check_truncation(raw.get("reviewRequests"), "reviewRequests", truncated)
     reviewers: list[str] = []
+    code_owners: list[str] = []
     for node in nodes:
         req = node.get("requestedReviewer")
         if not isinstance(req, dict):
             continue
         if req.get("login"):
-            reviewers.append(str(req["login"]))
+            name = str(req["login"])
         elif req.get("slug"):
-            reviewers.append(f"team:{req['slug']}")
-    return sorted(set(reviewers))
+            name = f"team:{req['slug']}"
+        else:
+            continue
+        reviewers.append(name)
+        if bool(node.get("asCodeOwner")):
+            code_owners.append(name)
+    return sorted(set(reviewers)), sorted(set(code_owners))
 
 
 def _extract_reviews(raw: dict[str, Any]) -> tuple[list[str], list[str]]:
@@ -340,11 +359,18 @@ def _is_viewer_directly_requested(raw: dict[str, Any], viewer_norm: str) -> bool
     )
 
 
+def _is_slash_command(node: dict[str, Any]) -> bool:
+    if bool(node.get("isCommand")):
+        return True
+    body = node.get("body")
+    return isinstance(body, str) and body.lstrip().startswith("/")
+
+
 def _human_issue_comments(raw: dict[str, Any]) -> list[tuple[str, str, str]]:
     out: list[tuple[str, str, str]] = []
     for node in _conn_nodes(raw.get("comments")):
         author_obj = node.get("author") if isinstance(node.get("author"), dict) else None
-        if is_bot(author_obj):
+        if is_bot(author_obj) or _is_slash_command(node):
             continue
         created_at = str(node.get("createdAt") or "").strip()
         if not created_at:
@@ -449,7 +475,7 @@ def normalize_pr(raw: dict[str, Any], viewer: str, repo: str | None = None) -> P
     author = str(author_obj.get("login") or "")
 
     truncated: list[str] = []
-    reviewers = _extract_reviewers(raw, truncated)
+    reviewers, code_owner_reviewers = _extract_reviewers(raw, truncated)
     approvals, changes_req = _extract_reviews(raw)
     threads = _extract_threads(raw, truncated)
     last_committer, committed_date, rollup_state, checks = _extract_commit(raw, truncated)
@@ -477,6 +503,7 @@ def normalize_pr(raw: dict[str, Any], viewer: str, repo: str | None = None) -> P
         merge_state=str(raw.get("mergeStateStatus") or "UNKNOWN"),
         review_decision=raw.get("reviewDecision"),
         requested_reviewers=reviewers,
+        code_owner_reviewers=code_owner_reviewers,
         assignees=_extract_assignees(raw),
         approvals=approvals,
         changes_requested=changes_req,

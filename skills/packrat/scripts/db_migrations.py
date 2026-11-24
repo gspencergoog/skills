@@ -1044,6 +1044,16 @@ def migrate_0015_managed_git(conn: sqlite3.Connection) -> None:
     )
 
 
+V16_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("review_requests", "as_code_owner", "INTEGER"),
+)
+
+
+def migrate_0016_review_request_code_owner(conn: sqlite3.Connection) -> None:
+    """Adds `review_requests.as_code_owner` to track CODEOWNERS review requests."""
+    _add_missing_columns(conn, V16_COLUMNS)
+
+
 Migration = Callable[[sqlite3.Connection], None]
 
 MIGRATIONS: tuple[tuple[int, Migration], ...] = (
@@ -1062,6 +1072,7 @@ MIGRATIONS: tuple[tuple[int, Migration], ...] = (
     (13, migrate_0013_normalize_live_state_keys),
     (14, migrate_0014_symbol_parsers),
     (15, migrate_0015_managed_git),
+    (16, migrate_0016_review_request_code_owner),
 )
 
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1][0]
@@ -1076,6 +1087,7 @@ IMPORT_ROW_FIXUPS: dict[int, RowFixup | None] = {
     13: None,
     14: apply_v14_symbol_fixups,
     15: None,
+    16: None,
 }
 """Per-migration row rewrites that `packrat import` replays on rows copied from older sources.
 

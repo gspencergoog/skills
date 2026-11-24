@@ -400,7 +400,7 @@ def _query_live_bundle(
         conn,
         """
         SELECT r.full_name || '#' || q.pr_number AS item_key,
-               q.reviewer, q.reviewer_kind, q.requested_at
+               q.reviewer, q.reviewer_kind, q.requested_at, q.as_code_owner
         FROM review_requests q
         JOIN repos r ON r.repo_id = q.repo_id
         WHERE (q.repo_id, q.pr_number) IN (VALUES {vals})

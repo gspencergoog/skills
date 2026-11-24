@@ -212,9 +212,7 @@ class TestModels(unittest.TestCase):
         self.assertEqual(MonitorState.from_dict(junk).recent_retired, [retired[0]])
 
     def test_membership_values_and_mine_event_kinds(self) -> None:
-        self.assertEqual(
-            [m.value for m in Membership], ["static", "review_queue", "mine"]
-        )
+        self.assertEqual([m.value for m in Membership], ["static", "review_queue", "mine"])
         self.assertEqual(
             parse_event_list("pr_added,pr_removed", ReviewRole.AUTHOR),
             {"pr_added", "pr_removed"},
@@ -709,6 +707,149 @@ class TestModels(unittest.TestCase):
                 pinned_at="2026-11-08T12:00:00Z",
             )
         )
+
+    def test_multi_round_author_last_threads_promote_a2ui_4296(self) -> None:
+        review = make_viewer_review(
+            state="COMMENTED",
+            submitted_at="2026-11-20T02:00:55Z",
+            commit_oid="b35c65a",
+        )
+        snap = make_snapshot(
+            mine=False,
+            author="wrenj",
+            head_sha="8a60793",
+            head_committed_date="2026-11-20T23:49:02Z",
+            requested_reviewers=[],
+            viewer_last_review=review,
+            threads=[
+                # Earlier-round thread where author already spoke last (unresolved, non-outdated).
+                make_thread(
+                    thread_id="t_earlier",
+                    resolved=False,
+                    outdated=False,
+                    last_author="wrenj",
+                    last_comment_at="2026-11-20T01:15:35Z",
+                    participants=("bob", "wrenj"),
+                ),
+                # Post-review reply thread.
+                make_thread(
+                    thread_id="t_new",
+                    resolved=False,
+                    outdated=False,
+                    last_author="wrenj",
+                    last_comment_at="2026-11-20T03:55:26Z",
+                    participants=("bob", "wrenj"),
+                ),
+            ],
+        )
+        self.assertEqual(viewer_thread_progress(snap, "bob"), (2, 2))
+        self.assertEqual(
+            classify_review_turn(snap, "bob"),
+            (ReviewStep.RE_REVIEW_NEEDED, ReviewSortTier.RE_REVIEW_NEEDED),
+        )
+
+    def test_post_review_author_comment_promotes_with_open_threads_a2ui_4286(self) -> None:
+        review = make_viewer_review(
+            state="CHANGES_REQUESTED",
+            submitted_at="2026-11-19T03:31:09Z",
+            commit_oid="548237a",
+        )
+        snap = make_snapshot(
+            mine=False,
+            author="alice",
+            head_sha="b5ddce1",
+            head_committed_date="2026-11-20T18:34:00Z",
+            author_last_comment_at="2026-11-20T18:34:31Z",
+            requested_reviewers=[],
+            viewer_last_review=review,
+            threads=[
+                make_thread(
+                    thread_id="t_open",
+                    resolved=False,
+                    outdated=False,
+                    last_author="bob",
+                    last_comment_at="2026-11-19T03:31:09Z",
+                    participants=("bob",),
+                ),
+            ],
+        )
+        self.assertEqual(
+            classify_review_turn(snap, "bob"),
+            (ReviewStep.RE_REVIEW_NEEDED, ReviewSortTier.RE_REVIEW_NEEDED),
+        )
+
+    def test_peer_last_thread_counts_as_addressed_per_d2(self) -> None:
+        review = make_viewer_review(
+            state="COMMENTED",
+            submitted_at="2026-11-20T02:00:00Z",
+            commit_oid="aaa1111",
+        )
+        snap = make_snapshot(
+            mine=False,
+            author="alice",
+            head_sha="bbb2222",
+            head_committed_date="2026-11-20T03:00:00Z",
+            requested_reviewers=[],
+            viewer_last_review=review,
+            threads=[
+                make_thread(
+                    thread_id="t_peer_last",
+                    resolved=False,
+                    outdated=False,
+                    last_author="carol",
+                    last_comment_at="2026-11-20T01:30:00Z",
+                    participants=("bob", "carol"),
+                ),
+            ],
+        )
+        self.assertEqual(viewer_thread_progress(snap, "bob"), (1, 1))
+        self.assertEqual(
+            classify_review_turn(snap, "bob"),
+            (ReviewStep.RE_REVIEW_NEEDED, ReviewSortTier.RE_REVIEW_NEEDED),
+        )
+
+    def test_is_pr_merge_ready_and_needs_owner_approval(self) -> None:
+        from models import is_pr_merge_ready, needs_owner_approval
+
+        clean_approved = make_snapshot(
+            mergeable="MERGEABLE",
+            merge_state="CLEAN",
+            review_decision="APPROVED",
+            checks=[make_check(status="COMPLETED", conclusion="SUCCESS")],
+        )
+        self.assertTrue(is_pr_merge_ready(clean_approved))
+
+        for bad_state in ("BLOCKED", "DIRTY", "BEHIND"):
+            bad = make_snapshot(
+                mergeable="MERGEABLE",
+                merge_state=bad_state,
+                review_decision="APPROVED",
+                checks=[make_check(status="COMPLETED", conclusion="SUCCESS")],
+            )
+            self.assertFalse(is_pr_merge_ready(bad), msg=bad_state)
+
+        owner_req = make_snapshot(
+            mergeable="MERGEABLE",
+            merge_state="CLEAN",
+            review_decision="REVIEW_REQUIRED",
+            approvals=["peer"],
+            code_owner_reviewers=["owner"],
+            checks=[make_check(status="COMPLETED", conclusion="SUCCESS")],
+        )
+        self.assertTrue(needs_owner_approval(owner_req))
+        self.assertFalse(is_pr_merge_ready(owner_req))
+
+        # Advisory CODEOWNERS on unprotected repo (review_decision=None) does not block Ready.
+        unprotected = make_snapshot(
+            mergeable="MERGEABLE",
+            merge_state="CLEAN",
+            review_decision=None,
+            approvals=["peer"],
+            code_owner_reviewers=["owner"],
+            checks=[make_check(status="COMPLETED", conclusion="SUCCESS")],
+        )
+        self.assertFalse(needs_owner_approval(unprotected))
+        self.assertTrue(is_pr_merge_ready(unprotected))
 
 
 if __name__ == "__main__":

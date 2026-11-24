@@ -143,7 +143,7 @@ fragment IssueFields on Issue {
   authorAssociation
   labels(first: 20) { nodes { name } }
   assignees(first: 10) { nodes { login } }
-  comments(last: 10) { nodes { id createdAt author { login __typename } } }
+  comments(last: 10) { nodes { id createdAt body author { login __typename } } }
 }
 """
 """Paged search over authored PRs, review requests, and issues.

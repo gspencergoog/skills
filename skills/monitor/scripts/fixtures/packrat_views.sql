@@ -25,7 +25,8 @@ CREATE TABLE v_pr_checks (
 );
 
 CREATE TABLE v_pr_review_requests (
-  item_key TEXT, reviewer TEXT, reviewer_kind TEXT, requested_at TEXT
+  item_key TEXT, reviewer TEXT, reviewer_kind TEXT, requested_at TEXT,
+  as_code_owner INTEGER DEFAULT 0
 );
 
 CREATE TABLE v_pr_latest_reviews (
@@ -81,7 +82,8 @@ CREATE TABLE v_pr_threads (
 );
 
 CREATE TABLE v_item_comments (
-  item_key TEXT, kind TEXT, comment_id TEXT, author TEXT, author_type TEXT, created_at TEXT
+  item_key TEXT, kind TEXT, comment_id TEXT, author TEXT, author_type TEXT, created_at TEXT,
+  is_command INTEGER DEFAULT 0
 );
 
 CREATE TABLE v_viewer_items (
