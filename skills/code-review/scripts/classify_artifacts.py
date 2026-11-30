@@ -288,7 +288,6 @@ _SCRATCH_DIRS = frozenset(
         "scratch",
         "tmp",
         "temp",
-        "sandbox",
         "experiments",
         "playground",
         "drafts",
@@ -403,7 +402,11 @@ _RISK_CODE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|bcrypt|scrypt|argon2|pbkdf2|hashlib\.pbkdf2_hmac"
             r"|ssl\.create_default_context|CERT_NONE|check_hostname\s*=\s*False"
             r"|Access-Control-Allow-Origin|Content-Security-Policy"
-            r"|Set-Cookie|HttpOnly|SameSite|csrf_token|xsrf)\b"
+            r"|Set-Cookie|HttpOnly|SameSite|csrf_token|xsrf"
+            r"|allowedCallers|allowed_callers"
+            r"|requiresUserActivation|requires_user_activation"
+            r"|allow-same-origin|allow-scripts"
+            r"|postMessage|event\.origin|check_caller|trust_boundary)\b"
         ),
     ),
     (
@@ -451,6 +454,8 @@ _CI_PERMISSION_LINE_RE = re.compile(
 def _is_ring0_private(parts_lower: list[str], name_lower: str) -> str | None:
     """Returns a Ring 0 rule name if the path is private, scratch, or a dotfile."""
     dir_parts = parts_lower[:-1]
+    if dir_parts and dir_parts[0] == "sandbox":
+        return "scratch-or-sandbox"
     if any(part in _SCRATCH_DIRS for part in dir_parts):
         return "scratch-or-sandbox"
     if any(tag in name_lower for tag in (".scratch.", ".local.", ".private.")):
@@ -555,7 +560,9 @@ def _scan_block_path_risks(file_path: str, found: set[str]) -> bool:
     parts_lower = [part.lower() for part in pure.parts]
     dir_parts = parts_lower[:-1]
     name_lower = pure.name.lower()
-    if any(part in _AUTH_PATH_SEGMENTS for part in dir_parts):
+    if any(part in _AUTH_PATH_SEGMENTS for part in dir_parts) or (
+        dir_parts and dir_parts[0] != "sandbox" and "sandbox" in dir_parts[1:]
+    ):
         found.add("auth-or-trust-boundary")
     if any(part in _SCHEMA_PATH_SEGMENTS for part in dir_parts) or name_lower.endswith(
         _SCHEMA_FILE_SUFFIXES
@@ -595,6 +602,8 @@ def _is_risk_scan_candidate(file_path: str) -> bool:
     if diff_weight.classify_low_content_path(file_path) is not None:
         return False
     if diff_weight.is_test_path(file_path):
+        return False
+    if classify_file_ring(file_path)[0] == 0:
         return False
     suffix = PurePosixPath(file_path.replace("\\", "/")).suffix.lower()
     return suffix not in _PROSE_RISK_SKIP_SUFFIXES

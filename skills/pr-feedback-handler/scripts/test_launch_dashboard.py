@@ -1,5 +1,6 @@
-import http.server
+import http.client
 import importlib
+import io
 import json
 import os
 import re
@@ -8,13 +9,21 @@ import subprocess
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
 import launch_dashboard
-from launch_dashboard import check_git_state
+from dashboard_net import (
+    DashboardHTTPServer,
+    DashboardNetworkConfig,
+    RequestGuard,
+    bind_dashboard_server,
+)
+from launch_dashboard import DashboardHandler, check_git_state
 
 
 class TestLaunchDashboard(unittest.TestCase):
@@ -235,14 +244,19 @@ class TestDashboardServerIntegration(unittest.TestCase):
                 "threads": []
             }, f)
 
-        from launch_dashboard import DashboardHandler
-        DashboardHandler.data_dir = cls.data_dir
-        DashboardHandler.project_dir = os.path.abspath(".")
-        DashboardHandler.git_dir = None
-
-        server_address = ("127.0.0.1", 0)
-        cls.httpd = http.server.ThreadingHTTPServer(server_address, DashboardHandler)
+        cls.token = "test-secret-token"
+        cls.httpd = DashboardHTTPServer("127.0.0.1", 0, DashboardHandler)
         cls.port = cls.httpd.server_port
+        cls.httpd.data_dir = cls.data_dir
+        cls.httpd.project_dir = os.path.abspath(".")
+        cls.httpd.git_dir = None
+        cls.httpd.proposals_file = None
+        cls.httpd.request_guard = RequestGuard(
+            allowed_hosts=frozenset({"127.0.0.1", "localhost", "::1"}),
+            server_port=cls.port,
+            review_token=cls.token,
+            require_session_gate=False,
+        )
 
         cls.server_thread = threading.Thread(target=cls.httpd.serve_forever)
         cls.server_thread.daemon = True
@@ -257,22 +271,39 @@ class TestDashboardServerIntegration(unittest.TestCase):
         shutil.rmtree(cls.data_dir, ignore_errors=True)
 
     def setUp(self):
-        importlib.reload(launch_dashboard)
-        launch_dashboard.server_should_shutdown = False
-        launch_dashboard.exit_status = 0
-        from launch_dashboard import DashboardHandler
-        DashboardHandler.data_dir = self.data_dir
-        DashboardHandler.project_dir = os.path.abspath(".")
+        self.httpd.exit_status = 0
+        self.httpd.shutdown_event.clear()
+        self.httpd.data_dir = self.data_dir
+        self.httpd.project_dir = os.path.abspath(".")
+        self.httpd.git_dir = None
+        self.httpd.proposals_file = None
+        save_path = os.path.join(self.data_dir, "feedback_state.json")
+        if os.path.exists(save_path):
+            os.remove(save_path)
+
+    def _auth_headers(self, extra=None):
+        headers = {"X-Review-Token": self.token}
+        if extra:
+            headers.update(extra)
+        return headers
 
     def test_get_root_html(self):
         url = f"http://127.0.0.1:{self.port}/"
         response = urllib.request.urlopen(url)
         self.assertEqual(response.status, 200)
-        self.assertIn(b"html", response.read().lower())
+        self.assertEqual(response.getheader("Cache-Control"), "no-store")
+        body = response.read()
+        self.assertIn(b"html", body.lower())
+        self.assertIn(json.dumps(self.token).encode("utf-8"), body)
 
     def test_get_api_comments(self):
         url = f"http://127.0.0.1:{self.port}/api/comments"
-        response = urllib.request.urlopen(url)
+        with self.assertRaises(urllib.error.HTTPError) as missing_ctx:
+            urllib.request.urlopen(url)
+        self.assertEqual(missing_ctx.exception.code, 403)
+
+        req = urllib.request.Request(url, headers=self._auth_headers())
+        response = urllib.request.urlopen(req)
         self.assertEqual(response.status, 200)
         data = json.loads(response.read().decode('utf-8'))
         self.assertEqual(data["repo"], "owner/repo")
@@ -300,7 +331,8 @@ class TestDashboardServerIntegration(unittest.TestCase):
                 }, f)
             
             url = f"http://127.0.0.1:{self.port}/api/comments"
-            response = urllib.request.urlopen(url)
+            req = urllib.request.Request(url, headers=self._auth_headers())
+            response = urllib.request.urlopen(req)
             self.assertEqual(response.status, 200)
             data = json.loads(response.read().decode('utf-8'))
             self.assertEqual(len(data["threads"]), 1)
@@ -333,7 +365,8 @@ class TestDashboardServerIntegration(unittest.TestCase):
                 ], f)
             
             url = f"http://127.0.0.1:{self.port}/api/comments"
-            response = urllib.request.urlopen(url)
+            req = urllib.request.Request(url, headers=self._auth_headers())
+            response = urllib.request.urlopen(req)
             self.assertEqual(response.status, 200)
             data = json.loads(response.read().decode('utf-8'))
             self.assertEqual(data["threads"][0]["proposedFix"], "List fix")
@@ -367,7 +400,8 @@ class TestDashboardServerIntegration(unittest.TestCase):
                 }, f)
             
             url = f"http://127.0.0.1:{self.port}/api/comments"
-            response = urllib.request.urlopen(url)
+            req = urllib.request.Request(url, headers=self._auth_headers())
+            response = urllib.request.urlopen(req)
             self.assertEqual(response.status, 200)
             data = json.loads(response.read().decode('utf-8'))
             self.assertEqual(data["threads"][0]["proposedFix"], "Nested fix")
@@ -398,16 +432,17 @@ class TestDashboardServerIntegration(unittest.TestCase):
                     "t1": {"proposedFix": "Custom file fix", "draftReply": "Custom file reply"}
                 }, f)
 
-            self.httpd.RequestHandlerClass.proposals_file = custom_proposals_path
+            self.httpd.proposals_file = custom_proposals_path
 
             url = f"http://127.0.0.1:{self.port}/api/comments"
-            response = urllib.request.urlopen(url)
+            req = urllib.request.Request(url, headers=self._auth_headers())
+            response = urllib.request.urlopen(req)
             self.assertEqual(response.status, 200)
             data = json.loads(response.read().decode('utf-8'))
             self.assertEqual(data["threads"][0]["proposedFix"], "Custom file fix")
             self.assertEqual(data["threads"][0]["draftReply"], "Custom file reply")
         finally:
-            self.httpd.RequestHandlerClass.proposals_file = None
+            self.httpd.proposals_file = None
             if os.path.exists(custom_proposals_path):
                 os.remove(custom_proposals_path)
             with open(self.comments_path, "w") as f:
@@ -439,7 +474,8 @@ class TestDashboardServerIntegration(unittest.TestCase):
                 }, f)
 
             url = f"http://127.0.0.1:{self.port}/api/comments"
-            response = urllib.request.urlopen(url)
+            req = urllib.request.Request(url, headers=self._auth_headers())
+            response = urllib.request.urlopen(req)
             self.assertEqual(response.status, 200)
             data = json.loads(response.read().decode('utf-8'))
             self.assertEqual(data["threads"][0]["proposedFix"], "Decline fix")
@@ -461,24 +497,76 @@ class TestDashboardServerIntegration(unittest.TestCase):
         url = f"http://127.0.0.1:{self.port}/api/save"
         post_data = json.dumps({"decisions": {"thread_1": "resolved"}, "exit_status": 0}).encode('utf-8')
 
-        req = urllib.request.Request(url, data=post_data, headers={'Content-Type': 'application/json'})
+        req_no_token = urllib.request.Request(url, data=post_data, headers={'Content-Type': 'application/json'})
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req_no_token)
+        self.assertEqual(ctx.exception.code, 403)
+
+        req = urllib.request.Request(
+            url,
+            data=post_data,
+            headers=self._auth_headers({'Content-Type': 'application/json'}),
+        )
         response = urllib.request.urlopen(req)
         self.assertEqual(response.status, 200)
 
         save_path = os.path.join(self.data_dir, "feedback_state.json")
+        self.assertTrue(self.httpd.shutdown_event.wait(timeout=2.0))
         self.assertTrue(os.path.exists(save_path))
+        self.assertEqual(self.httpd.exit_status, 0)
 
     def test_post_api_save_invalid_json(self):
         url = f"http://127.0.0.1:{self.port}/api/save"
         post_data = b"invalid-json-content"
-        req = urllib.request.Request(url, data=post_data, headers={'Content-Type': 'application/json'})
+        req = urllib.request.Request(
+            url,
+            data=post_data,
+            headers=self._auth_headers({'Content-Type': 'application/json'}),
+        )
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(req)
         self.assertEqual(ctx.exception.code, 500)
 
+    def test_post_content_length_bounds(self):
+        for bad_len in ("not-an-int", "-5"):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                conn.putrequest("POST", "/api/save")
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("X-Review-Token", self.token)
+                conn.putheader("Content-Length", bad_len)
+                conn.endheaders()
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 400)
+            finally:
+                conn.close()
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.putrequest("POST", "/api/save")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("X-Review-Token", self.token)
+            conn.putheader("Content-Length", str(10_485_760 + 1))
+            conn.endheaders()
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 413)
+        finally:
+            conn.close()
+
     def test_post_invalid_route(self):
         url = f"http://127.0.0.1:{self.port}/api/invalid-route"
-        req = urllib.request.Request(url, data=b"{}", headers={'Content-Type': 'application/json'})
+        req_no_token = urllib.request.Request(url, data=b"{}", headers={'Content-Type': 'application/json'})
+        with self.assertRaises(urllib.error.HTTPError) as missing_ctx:
+            urllib.request.urlopen(req_no_token)
+        self.assertEqual(missing_ctx.exception.code, 403)
+
+        req = urllib.request.Request(
+            url,
+            data=b"{}",
+            headers=self._auth_headers({'Content-Type': 'application/json'}),
+        )
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(req)
         self.assertEqual(ctx.exception.code, 404)
@@ -487,24 +575,49 @@ class TestDashboardServerIntegration(unittest.TestCase):
     def test_get_api_comments_error(self, mock_json_load):
         mock_json_load.side_effect = Exception("JSON parse error")
         url = f"http://127.0.0.1:{self.port}/api/comments"
+        req = urllib.request.Request(url, headers=self._auth_headers())
         with self.assertRaises(urllib.error.HTTPError) as ctx:
-            urllib.request.urlopen(url)
+            urllib.request.urlopen(req)
         self.assertEqual(ctx.exception.code, 500)
 
     def test_options_request(self):
         url = f"http://127.0.0.1:{self.port}/api/save"
         req = urllib.request.Request(url, method="OPTIONS")
         response = urllib.request.urlopen(req)
-        self.assertEqual(response.status, 200)
-        self.assertEqual(response.getheader("Access-Control-Allow-Origin"), "*")
+        self.assertIn(response.status, (200, 204))
+        self.assertIsNone(response.getheader("Access-Control-Allow-Origin"))
+
+        cross_origin_req = urllib.request.Request(
+            url,
+            method="OPTIONS",
+            headers={"Origin": "https://evil.example"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as origin_ctx:
+            urllib.request.urlopen(cross_origin_req)
+        self.assertEqual(origin_ctx.exception.code, 403)
+
+        bad_host_req = urllib.request.Request(
+            url,
+            method="OPTIONS",
+            headers={"Host": f"evil.example:{self.port}"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as host_ctx:
+            urllib.request.urlopen(bad_host_req)
+        self.assertEqual(host_ctx.exception.code, 403)
 
     def test_post_api_abort(self):
         url = f"http://127.0.0.1:{self.port}/api/abort"
-        req = urllib.request.Request(url, data=b"{}", headers={'Content-Type': 'application/json'})
+        req = urllib.request.Request(
+            url,
+            data=b"{}",
+            headers=self._auth_headers({'Content-Type': 'application/json'}),
+        )
         response = urllib.request.urlopen(req)
         self.assertEqual(response.status, 200)
         data = json.loads(response.read().decode('utf-8'))
         self.assertEqual(data["status"], "aborted")
+        self.assertTrue(self.httpd.shutdown_event.wait(timeout=2.0))
+        self.assertEqual(self.httpd.exit_status, 1)
 
     def test_get_invalid_route(self):
         url = f"http://127.0.0.1:{self.port}/api/invalid-route"
@@ -527,30 +640,54 @@ class TestDashboardServerIntegration(unittest.TestCase):
         os.rename(self.comments_path, temp_path)
         try:
             url = f"http://127.0.0.1:{self.port}/api/comments"
+            req = urllib.request.Request(url, headers=self._auth_headers())
             with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(url)
+                urllib.request.urlopen(req)
             self.assertEqual(ctx.exception.code, 404)
         finally:
             os.rename(temp_path, self.comments_path)
 
+
 class TestDashboardMain(unittest.TestCase):
     def setUp(self):
+        self._orig_env = os.environ.copy()
+        for key in list(os.environ.keys()):
+            if key.startswith("REVIEW_DASHBOARD_"):
+                os.environ.pop(key, None)
         os.makedirs('temp_dashboard_test_data', exist_ok=True)
+        self.xdg_config_home = os.path.abspath('temp_dashboard_test_data/xdg_config')
+        os.makedirs(self.xdg_config_home, exist_ok=True)
+        os.environ['XDG_CONFIG_HOME'] = self.xdg_config_home
         with open('temp_dashboard_test_data/pr_comments.json', 'w') as f:
             json.dump({'repo': 'test/repo', 'pr': 123}, f)
 
     def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self._orig_env)
         shutil.rmtree('temp_dashboard_test_data', ignore_errors=True)
 
     def _raise_system_exit(self, code=0):
         raise SystemExit(code)
 
+    def _make_mock_bound(self, port=12345, should_open_browser=True, exit_status=0):
+        mock_bound = MagicMock()
+        mock_bound.__enter__.return_value = mock_bound
+        mock_bound.__exit__.return_value = None
+        mock_bound.server = MagicMock()
+        mock_bound.server.server_port = port
+        mock_bound.primary_url = f"http://127.0.0.1:{port}/"
+        mock_bound.alternate_urls = ()
+        mock_bound.should_open_browser = should_open_browser
+        mock_bound.serve_until_shutdown.return_value = exit_status
+        return mock_bound
+
+    @patch('launch_dashboard.is_remote_or_headless', return_value=False)
     @patch('launch_dashboard.webbrowser.open')
     @patch('launch_dashboard.run_git')
-    @patch('http.server.ThreadingHTTPServer')
+    @patch('launch_dashboard.bind_dashboard_server')
     @patch('sys.argv', ['launch_dashboard.py', '--data-dir', 'temp_dashboard_test_data', '--project-dir', '.'])
     @patch('sys.exit')
-    def test_main_startup(self, mock_exit, mock_http_server, mock_git, mock_webbrowser):
+    def test_main_startup(self, mock_exit, mock_bind, mock_git, mock_webbrowser, _mock_remote):
         mock_exit.side_effect = self._raise_system_exit
         def git_side_effect(args, cwd):
             cmd = " ".join(args)
@@ -560,24 +697,21 @@ class TestDashboardMain(unittest.TestCase):
                 return ".git"
             return ""
         mock_git.side_effect = git_side_effect
-        mock_server_inst = MagicMock()
-        mock_server_inst.server_port = 12345
-        mock_http_server.return_value = mock_server_inst
+        mock_bind.return_value = self._make_mock_bound(port=12345, should_open_browser=True, exit_status=0)
 
-        with patch('launch_dashboard.server_should_shutdown', True):
-            from launch_dashboard import main
-            with self.assertRaises(SystemExit) as cm:
-                main()
-            self.assertEqual(cm.exception.code, 0)
+        from launch_dashboard import main
+        with self.assertRaises(SystemExit) as cm:
+            main()
+        self.assertEqual(cm.exception.code, 0)
 
-        mock_webbrowser.assert_called_once_with("http://localhost:12345/")
+        mock_webbrowser.assert_called_once_with("http://127.0.0.1:12345/")
 
     @patch('launch_dashboard.webbrowser.open')
     @patch('launch_dashboard.run_git')
-    @patch('http.server.ThreadingHTTPServer')
+    @patch('launch_dashboard.bind_dashboard_server')
     @patch('sys.argv', ['launch_dashboard.py', '--data-dir', 'temp_dashboard_test_data', '--project-dir', '.', '--url-file', 'temp_dashboard_test_data/my_url.txt'])
     @patch('sys.exit')
-    def test_main_url_file_emission(self, mock_exit, mock_http_server, mock_git, mock_webbrowser):
+    def test_main_url_file_emission(self, mock_exit, mock_bind, mock_git, mock_webbrowser):
         mock_exit.side_effect = self._raise_system_exit
         def git_side_effect(args, cwd):
             cmd = " ".join(args)
@@ -587,28 +721,23 @@ class TestDashboardMain(unittest.TestCase):
                 return ".git"
             return ""
         mock_git.side_effect = git_side_effect
-        mock_server_inst = MagicMock()
-        mock_server_inst.server_port = 54321
-        mock_http_server.return_value = mock_server_inst
+        mock_bind.return_value = self._make_mock_bound(port=54321, should_open_browser=False, exit_status=0)
 
         url_file_path = os.path.abspath('temp_dashboard_test_data/my_url.txt')
-        # Ensure cleanup on shutdown removes the file, but during run it was written
-        with patch('launch_dashboard.server_should_shutdown', True):
-            from launch_dashboard import main
-            with self.assertRaises(SystemExit) as cm:
-                main()
-            self.assertEqual(cm.exception.code, 0)
+        from launch_dashboard import main
+        with self.assertRaises(SystemExit) as cm:
+            main()
+        self.assertEqual(cm.exception.code, 0)
 
-        # After clean shutdown, url_file is removed
+        self.assertEqual(mock_bind.call_args.kwargs['url_file'], Path(url_file_path))
         self.assertFalse(os.path.exists(url_file_path))
 
     @patch('launch_dashboard.webbrowser.open')
     @patch('launch_dashboard.run_git')
-    @patch('http.server.ThreadingHTTPServer')
+    @patch('launch_dashboard.bind_dashboard_server')
     @patch('sys.argv', ['launch_dashboard.py', '--data-dir', 'temp_dashboard_test_data', '--project-dir', '.'])
     @patch('sys.exit')
-    @patch('time.sleep')
-    def test_main_keyboard_interrupt(self, mock_sleep, mock_exit, mock_http_server, mock_git, mock_webbrowser):
+    def test_main_keyboard_interrupt(self, mock_exit, mock_bind, mock_git, mock_webbrowser):
         mock_exit.side_effect = self._raise_system_exit
         def git_side_effect(args, cwd):
             cmd = " ".join(args)
@@ -618,26 +747,23 @@ class TestDashboardMain(unittest.TestCase):
                 return ".git"
             return ""
         mock_git.side_effect = git_side_effect
-        mock_server_inst = MagicMock()
-        mock_server_inst.server_port = 12345
-        mock_http_server.return_value = mock_server_inst
-        
-        # Raise KeyboardInterrupt when sleeping
-        mock_sleep.side_effect = KeyboardInterrupt()
-        
+        mock_bound = self._make_mock_bound(port=12345, should_open_browser=False)
+        mock_bound.serve_until_shutdown.side_effect = KeyboardInterrupt()
+        mock_bind.return_value = mock_bound
+
         from launch_dashboard import main
         with self.assertRaises(SystemExit) as cm:
             main()
-        
+
         self.assertEqual(cm.exception.code, 1)
-        mock_server_inst.shutdown.assert_called_once()
+        mock_bound.__exit__.assert_called_once()
 
     @patch('launch_dashboard.webbrowser.open')
     @patch('launch_dashboard.run_git')
-    @patch('http.server.ThreadingHTTPServer')
+    @patch('launch_dashboard.bind_dashboard_server')
     @patch('sys.argv', ['launch_dashboard.py', '--data-dir', 'temp_dashboard_test_data', '--project-dir', '.'])
     @patch('sys.exit')
-    def test_main_aborted_exit(self, mock_exit, mock_http_server, mock_git, mock_webbrowser):
+    def test_main_aborted_exit(self, mock_exit, mock_bind, mock_git, mock_webbrowser):
         mock_exit.side_effect = self._raise_system_exit
         def git_side_effect(args, cwd):
             cmd = " ".join(args)
@@ -647,15 +773,12 @@ class TestDashboardMain(unittest.TestCase):
                 return ".git"
             return ""
         mock_git.side_effect = git_side_effect
-        mock_server_inst = MagicMock()
-        mock_server_inst.server_port = 12345
-        mock_http_server.return_value = mock_server_inst
-        
-        with patch('launch_dashboard.exit_status', 1), patch('launch_dashboard.server_should_shutdown', True):
-            from launch_dashboard import main
-            with self.assertRaises(SystemExit) as cm:
-                main()
-            self.assertEqual(cm.exception.code, 1)
+        mock_bind.return_value = self._make_mock_bound(port=12345, should_open_browser=False, exit_status=1)
+
+        from launch_dashboard import main
+        with self.assertRaises(SystemExit) as cm:
+            main()
+        self.assertEqual(cm.exception.code, 1)
 
     @patch('sys.argv', ['launch_dashboard.py', '--data-dir', 'temp_dashboard_test_data', '--project-dir', '.'])
     @patch('sys.exit')
@@ -698,10 +821,10 @@ class TestDashboardMain(unittest.TestCase):
 
     @patch('launch_dashboard.webbrowser.open')
     @patch('launch_dashboard.run_git')
-    @patch('http.server.ThreadingHTTPServer')
+    @patch('launch_dashboard.bind_dashboard_server')
     @patch('sys.argv', ['launch_dashboard.py', '--data-dir', 'temp_dashboard_test_data', '--project-dir', '.', '--allow-dirty'])
     @patch('sys.exit')
-    def test_main_allow_dirty_bypass(self, mock_exit, mock_http_server, mock_git, mock_webbrowser):
+    def test_main_allow_dirty_bypass(self, mock_exit, mock_bind, mock_git, mock_webbrowser):
         mock_exit.side_effect = self._raise_system_exit
         def git_side_effect(args, cwd):
             cmd = " ".join(args)
@@ -711,15 +834,215 @@ class TestDashboardMain(unittest.TestCase):
                 return ".git"
             return ""
         mock_git.side_effect = git_side_effect
-        mock_server_inst = MagicMock()
-        mock_server_inst.server_port = 12345
-        mock_http_server.return_value = mock_server_inst
+        mock_bind.return_value = self._make_mock_bound(port=12345, should_open_browser=False, exit_status=0)
 
-        with patch('launch_dashboard.server_should_shutdown', True):
-            from launch_dashboard import main
+        from launch_dashboard import main
+        with self.assertRaises(SystemExit) as cm:
+            main()
+        self.assertEqual(cm.exception.code, 0)
+
+    def test_non_serving_modes_ignore_malformed_config(self):
+        cfg_dir = os.path.join(self.xdg_config_home, "review-dashboards")
+        os.makedirs(cfg_dir, exist_ok=True)
+        with open(os.path.join(cfg_dir, "config.json"), "w", encoding="utf-8") as f:
+            f.write("{invalid json")
+        os.environ["REVIEW_DASHBOARD_PORT"] = "not-a-port"
+
+        from launch_dashboard import main
+
+        for mode_args in (
+            ["--dump-json"],
+            ["--git-state-json"],
+            ["--mode", "artifact"],
+            ["--auto-approve", "--allow-dirty"],
+        ):
+            argv = ["launch_dashboard.py", "--data-dir", "temp_dashboard_test_data", "--project-dir", ".", *mode_args]
+            with patch("sys.argv", argv), \
+                 patch("sys.exit", side_effect=self._raise_system_exit), \
+                 redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    main()
+                self.assertEqual(cm.exception.code, 0, f"failed for {mode_args}")
+
+        err_buf = io.StringIO()
+        with patch("sys.argv", ["launch_dashboard.py", "--data-dir", "temp_dashboard_test_data", "--project-dir", ".", "--allow-dirty"]), \
+             patch("sys.exit", side_effect=self._raise_system_exit), \
+             redirect_stderr(err_buf):
             with self.assertRaises(SystemExit) as cm:
                 main()
-            self.assertEqual(cm.exception.code, 0)
+            self.assertEqual(cm.exception.code, 1)
+        self.assertIn("Failed to load config file", err_buf.getvalue())
+
+
+class TestDashboardLanSecurity(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.data_dir = self.temp_dir.name
+        with open(os.path.join(self.data_dir, "pr_comments.json"), "w", encoding="utf-8") as f:
+            json.dump({"repo": "owner/repo", "pr": 42, "headRefName": "main", "threads": []}, f)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_non_loopback_capability_url_and_sse_cookie_auth(self):
+        token = "lan-secret-token"
+        cfg = DashboardNetworkConfig(
+            bind_host="0.0.0.0",
+            port=0,
+            advertise_host="127.0.0.1",
+            require_auth=True,
+        )
+        err_buf = io.StringIO()
+        with bind_dashboard_server(cfg, DashboardHandler, token, stderr=err_buf) as bound:
+            bound.server.data_dir = self.data_dir
+            bound.server.project_dir = os.path.abspath(".")
+            bound.server.git_dir = None
+            bound.server.proposals_file = None
+            port = bound.server.server_port
+            thread = threading.Thread(target=bound.server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                self.assertIn(f"?token={token}", bound.primary_url)
+
+                # Unauthenticated GET / returns 403 and leaks neither HTML nor token
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/")
+                resp = conn.getresponse()
+                body = resp.read().decode("utf-8")
+                conn.close()
+                self.assertEqual(resp.status, 403)
+                self.assertNotIn(token, body)
+                self.assertNotIn("<html", body.lower())
+
+                # Wrong token returns 403
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/?token=wrong-token")
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertEqual(resp.status, 403)
+
+                # Valid capability URL redirects 303 with HttpOnly; SameSite=Lax port-scoped cookie
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", f"/?token={token}")
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertEqual(resp.status, 303)
+                self.assertEqual(resp.getheader("Location"), "/")
+                self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+                set_cookie = resp.getheader("Set-Cookie", "")
+                self.assertIn(f"review_dashboard_session_{port}={token}", set_cookie)
+                self.assertIn("HttpOnly", set_cookie)
+                self.assertIn("SameSite=Lax", set_cookie)
+
+                cookie_header = f"review_dashboard_session_{port}={token}"
+
+                # Cookie grants GET /
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/", headers={"Cookie": cookie_header})
+                resp = conn.getresponse()
+                html_body = resp.read().decode("utf-8")
+                conn.close()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+                self.assertIn(json.dumps(token), html_body)
+
+                # SSE /api/git-events requires session cookie, not X-Review-Token
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/api/git-events")
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertEqual(resp.status, 403)
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/api/git-events", headers={"Cookie": cookie_header})
+                resp = conn.getresponse()
+                first_line = resp.readline().decode("utf-8")
+                conn.close()
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(first_line.startswith("data:"))
+
+                # POST /api/save requires both cookie and X-Review-Token
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "POST",
+                    "/api/save",
+                    body=b"{}",
+                    headers={"Content-Type": "application/json", "Cookie": cookie_header},
+                )
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertEqual(resp.status, 403)
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "POST",
+                    "/api/save",
+                    body=json.dumps({"exit_status": 0, "decisions": []}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Cookie": cookie_header,
+                        "X-Review-Token": token,
+                    },
+                )
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(os.path.exists(os.path.join(self.data_dir, "feedback_state.json")))
+            finally:
+                bound.server.shutdown_event.set()
+                bound.server.shutdown()
+                thread.join(timeout=2)
+
+    def test_non_loopback_no_auth_warning(self):
+        token = "no-auth-token"
+        cfg = DashboardNetworkConfig(
+            bind_host="0.0.0.0",
+            port=0,
+            advertise_host="127.0.0.1",
+            require_auth=False,
+        )
+        err_buf = io.StringIO()
+        with bind_dashboard_server(cfg, DashboardHandler, token, stderr=err_buf) as bound:
+            bound.server.data_dir = self.data_dir
+            bound.server.project_dir = os.path.abspath(".")
+            bound.server.git_dir = None
+            bound.server.proposals_file = None
+            port = bound.server.server_port
+            thread = threading.Thread(target=bound.server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                self.assertIn("unauthenticated", err_buf.getvalue().lower())
+                self.assertNotIn("?token=", bound.primary_url)
+
+                # GET / works without cookie, but Host/Origin and X-Review-Token guards stay active
+                resp = urllib.request.urlopen(f"http://127.0.0.1:{port}/")
+                self.assertEqual(resp.status, 200)
+
+                bad_host_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/",
+                    headers={"Host": f"evil.example:{port}"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as host_ctx:
+                    urllib.request.urlopen(bad_host_req)
+                self.assertEqual(host_ctx.exception.code, 403)
+
+                save_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/save",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as token_ctx:
+                    urllib.request.urlopen(save_req)
+                self.assertEqual(token_ctx.exception.code, 403)
+            finally:
+                bound.server.shutdown_event.set()
+                bound.server.shutdown()
+                thread.join(timeout=2)
 
 class TestCanOpenLocalBrowser(unittest.TestCase):
     @patch.dict(os.environ, {}, clear=True)

@@ -578,30 +578,34 @@ def _collect_ai_labels(vdict: dict[str, Any]) -> list[str]:
         labels.append(f"banned phrase '{item['banned_phrase']}'")
     if vdict.get("em_dashes_found"):
         labels.append("em-dash '—'")
-    for item in vdict.get("noun_clusters_found", []):
-        labels.append(f"noun cluster '{item['cluster']}'")
     return labels
 
 
 def _prose_quality_violations(
-    item_id: str, line: int, vdict: dict[str, Any], where: str
+    item_id: str,
+    line: int,
+    vdict: dict[str, Any],
+    where: str,
+    *,
+    is_details: bool = False,
 ) -> list[Violation]:
     out: list[Violation] = []
-    long_sents = [
-        s
-        for s in vdict.get("sentences_exceeding_25_words", [])
-        if int(s.get("word_count", 0)) > MAX_SENTENCE_WORDS
-    ]
-    if long_sents:
-        longest = max(int(s["word_count"]) for s in long_sents)
-        out.append(
-            Violation(
-                "comment-sentence-length",
-                f"'{item_id}' {where} has {len(long_sents)} sentence(s) exceeding "
-                f"{MAX_SENTENCE_WORDS} words (longest: {longest} words).",
-                line,
+    if not is_details:
+        long_sents = [
+            s
+            for s in vdict.get("sentences_exceeding_25_words", [])
+            if int(s.get("word_count", 0)) > MAX_SENTENCE_WORDS
+        ]
+        if long_sents:
+            longest = max(int(s["word_count"]) for s in long_sents)
+            out.append(
+                Violation(
+                    "comment-sentence-length",
+                    f"'{item_id}' {where} has {len(long_sents)} sentence(s) exceeding "
+                    f"{MAX_SENTENCE_WORDS} words (longest: {longest} words).",
+                    line,
+                )
             )
-        )
     complex_sents = vdict.get("complex_sentences_found", [])
     if complex_sents:
         worst = max(int(s["cognitive_complexity"]) for s in complex_sents)
@@ -638,7 +642,11 @@ def _lint_text_prose(
     if not clean:
         return []
     metrics = analyze_fn(
-        "-", complexity_threshold=MAX_SENTENCE_PCC, engine="stdlib", text=clean
+        "-",
+        complexity_threshold=MAX_SENTENCE_PCC,
+        engine="stdlib",
+        text=clean,
+        profile="technical",
     )
     if "error" in metrics:
         return []
@@ -665,7 +673,13 @@ def _lint_text_prose(
             )
         )
     out.extend(
-        _prose_quality_violations(item_id, line, metrics.get("violations", {}), where)
+        _prose_quality_violations(
+            item_id,
+            line,
+            metrics.get("violations", {}),
+            where,
+            is_details=is_details,
+        )
     )
     return out
 

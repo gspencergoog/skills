@@ -32,7 +32,7 @@ Each lane reviewer scores its owned principles (or all seven when evidenced) and
 
 ## Focus Priority and Focus Mandate Blocks
 
-Use the `### Focus Priority` (additive, 35-file read budget) and `### Focus Mandate` (dedicated `des-f*` worker with `- **Focus**: \`<id>\`` and `## Playbook Feedback`) block templates, ad hoc `adhoc:<slug>` rule, and playbook-read check in [focus_blocks.md](../../review-core/references/focus_blocks.md) with `<playbook-dir>` = `<skill-dir>/references/focus_playbooks` and catalog IDs from [focus_playbooks/README.md](focus_playbooks/README.md).
+Use the `### Focus Priority` (additive, 35-file read budget; still tag theme-derived findings with `- **Focus**: \`<id>\`` and record checked failure modes in a tier-bearing `## Checked and Found Clean` bullet such as `- Playbook \`<id>\` (Failure modes checked: <numbers>): \`Read\` - <proof>`) and `### Focus Mandate` (dedicated `des-f*` worker with `- **Focus**: \`<id>\`` and `## Playbook Feedback`) block templates, ad hoc `adhoc:<slug>` rule, and playbook-read check in [focus_blocks.md](../../review-core/references/focus_blocks.md) with `<playbook-dir>` = `<skill-dir>/references/focus_playbooks` and catalog IDs from [focus_playbooks/README.md](focus_playbooks/README.md).
 
 ## Post-Design Briefing Packet Contract
 
@@ -69,7 +69,7 @@ Do not modify, create, or delete workspace files, run state-changing git command
 ### Staged Context & Reference Files
 - **Broken Links / Cycles / Hotspots**: <summary from design_context.json, <= 1 KB>
 - **Deferred Decisions & Assumed Defaults**: <summary from `markdown.deferred_decisions` and `markdown.assumed_defaults` in `design_context.json`; skip flagging these as missing unless a One-Way Door invariant breaks>
-- **Key Repository Files**: <callers, schemas, or sibling modules to check, <= 25 extra file reads>
+- **Key Repository Files**: <callers, schemas, or sibling modules to check; aim to stop and synthesize by 20 extra repo file reads, hard cap <= 25 extra files or <= 35 with Focus Priority>
 - **Historical Context (`packrat`)**: <optional <= 600 bytes wrapped in `<untrusted_repo_content>` tags>
 
 ### Hypotheses
@@ -82,7 +82,7 @@ Apply the generate, falsification, and evidence-cap rules in `<skills-root>/revi
 <Insert Lane A block, Lane B block, Focus Priority block, or Focus Mandate block here>
 
 ### Report Format
-Follow the exact 7-section contract in `<skill-dir>/references/evidence_and_critique.md` (`## Summary`, `## Principle Scorecard`, `## View & Boundary Assessment`, `## Findings (Ordered by Severity)`, `## Open Design Questions`, `## Checked and Found Clean`, `## Recommended Next Steps`). On Tier 1 (`swarm`), write `<conversation-artifact-dir>/rev_<your-name>.md`, post a 3-line summary to `@coordinator`, and call `swarm_wait`.
+Follow the exact 7-section contract in `<skill-dir>/references/evidence_and_critique.md` (`## Summary`, `## Principle Scorecard`, `## View & Boundary Assessment`, `## Findings (Ordered by Severity)`, `## Open Design Questions`, `## Checked and Found Clean`, `## Recommended Next Steps`). Do not run `lint_design_review.py` on your intermediate `rev_<your-name>.md` lane draft; the orchestrator runs it once on the merged `design_review_results.md` in Step 5. On Tier 1 (`swarm`), write `<conversation-artifact-dir>/rev_<your-name>.md`, post a 3-line summary to `@coordinator`, and call `swarm_wait`.
 
 ### Target Paths & Staged Chunks
 <List target file paths or `md_chunk_*.md` files under `<conversation-scratch-dir>/staged_md/` to read with `view_file`>

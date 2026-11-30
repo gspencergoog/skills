@@ -1,22 +1,28 @@
 #!/usr/bin/env python3
+import argparse
 import http.server
 import json
 import os
-import sys
-import webbrowser
-import urllib.parse
-import threading
-import socket
-import time
 import re
-import subprocess
+import secrets
 import select
+import sys
+import time
+import urllib.parse
+import webbrowser
+from pathlib import Path
 
+import dashboard_net
+from dashboard_net import (
+    ConfigError,
+    RequestGuard,
+    add_network_args,
+    atomic_write_json,
+    bind_dashboard_server,
+    read_json_body,
+    resolve_network_config,
+)
 from utils import run_git
-
-# Global flags for shutdown and status
-server_should_shutdown = False
-exit_status = 0
 
 def wait_for_git_changes(head_path, index_path, check_shutdown):
     if hasattr(select, "kqueue"):
@@ -227,6 +233,7 @@ def build_comments_payload(data_dir, proposals_file=None, project_dir="."):
 
 
 class DashboardHandler(http.server.BaseHTTPRequestHandler):
+    timeout = 10.0
     data_dir = os.path.expanduser("~/.gemini/scratch")
     project_dir = "."
     git_dir = None
@@ -237,178 +244,231 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         # Suppress logging to keep stdout clean
         pass
 
-    def do_GET(self):
-        parsed_url = urllib.parse.urlparse(self.path)
-        
-        if parsed_url.path == "/" or parsed_url.path == "/index.html":
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html")
-            self.end_headers()
-            html_path = os.path.join(os.path.dirname(__file__), "../assets/pr_feedback.html")
-            with open(html_path, "rb") as f:
-                self.wfile.write(f.read())
-                
-        elif parsed_url.path == "/api/comments":
-            try:
-                comments_path = os.path.join(self.data_dir, "pr_comments.json")
-                if os.path.exists(comments_path):
-                    report_data = build_comments_payload(
-                        self.data_dir, self.proposals_file, self.project_dir
-                    )
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(json.dumps(report_data).encode("utf-8"))
-                else:
-                    self.send_error_json(404, f"PR comments data not found ({comments_path}).")
-            except Exception as e:
-                self.send_error_json(500, f"Server error: {str(e)}")
-                
-        elif parsed_url.path == "/api/git-events":
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "keep-alive")
-            self.end_headers()
+    def _guard(self) -> RequestGuard | None:
+        return getattr(self.server, "request_guard", None)
 
-            # Read expected state from pr_comments.json
-            expected_branch = ""
-            expected_repo = ""
-            head_ref_oid = ""
-            comments_path = os.path.join(self.data_dir, "pr_comments.json")
-            if os.path.exists(comments_path):
-                try:
-                    with open(comments_path, "r", encoding="utf-8") as f:
-                        report_data = json.load(f)
-                    expected_branch, expected_repo, head_ref_oid = expected_pr_identity(report_data)
-                except Exception:
-                    pass
+    def _data_dir(self) -> str:
+        return getattr(self.server, "data_dir", self.data_dir)
 
-            # Initial state send
-            git_state = check_git_state(self.project_dir, expected_branch, expected_repo, head_ref_oid)
-            try:
-                self.wfile.write(f"data: {json.dumps(git_state)}\n\n".encode("utf-8"))
-                self.wfile.flush()
-            except Exception:
-                return
+    def _project_dir(self) -> str:
+        return getattr(self.server, "project_dir", self.project_dir)
 
-            head_path = None
-            index_path = None
-            
-            if self.git_dir:
-                head_path = os.path.join(self.git_dir, "HEAD")
-                index_path = os.path.join(self.git_dir, "index")
+    def _git_dir(self) -> str | None:
+        return getattr(self.server, "git_dir", self.git_dir)
 
-            try:
-                while not server_should_shutdown:
-                    self.wfile.write(b": heartbeat\n\n")
-                    self.wfile.flush()
-                    
-                    has_changes = wait_for_git_changes(head_path, index_path, lambda: server_should_shutdown)
-                    if has_changes:
-                        # Debounce/settling period for filesystem updates
-                        time.sleep(0.25)
-                        git_state = check_git_state(self.project_dir, expected_branch, expected_repo, head_ref_oid)
-                        self.wfile.write(f"data: {json.dumps(git_state)}\n\n".encode("utf-8"))
-                        self.wfile.flush()
-            except (ConnectionResetError, BrokenPipeError):
-                pass
-            except Exception:
-                pass
-            return
-        else:
-            self.send_response(404)
-            self.end_headers()
+    def _proposals_file(self) -> str | None:
+        return getattr(self.server, "proposals_file", self.proposals_file)
 
-    def do_POST(self):
-        global exit_status, server_should_shutdown
-        parsed_url = urllib.parse.urlparse(self.path)
-        
-        if parsed_url.path == "/api/save":
-            content_length = int(self.headers.get("Content-Length", 0))
-            post_data = self.rfile.read(content_length)
-            
-            try:
-                data = json.loads(post_data.decode("utf-8"))
-                
-                # Write to feedback_state.json in data_dir
-                state_file_path = os.path.join(self.data_dir, "feedback_state.json")
-                with open(state_file_path, "w") as f:
-                    json.dump(data, f, indent=2)
-                    
-                response_bytes = json.dumps({"status": "success"}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(response_bytes)))
-                self.end_headers()
-                self.wfile.write(response_bytes)
-                self.wfile.flush()
-                
-                exit_status = 0
-                server_should_shutdown = True
-                
-            except Exception as e:
-                self.send_error_json(500, f"Failed to save state: {str(e)}")
-                
-        elif parsed_url.path == "/api/abort":
-            response_bytes = json.dumps({"status": "aborted"}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(response_bytes)))
-            self.end_headers()
-            self.wfile.write(response_bytes)
-            self.wfile.flush()
-            
-            exit_status = 1
-            server_should_shutdown = True
-        else:
-            self.send_response(404)
-            self.end_headers()
+    def _validate_host_origin(self) -> RequestGuard | None:
+        guard = self._guard()
+        if guard is None:
+            self.send_error_json(403, "Server security guard not configured")
+            return None
+        err = guard.validate_host_and_origin(
+            self.headers.get("Host", ""),
+            self.headers.get("Origin", ""),
+        )
+        if err is not None:
+            self.send_error_json(err[0], err[1])
+            return None
+        return guard
 
-    def do_OPTIONS(self):
-        self.send_response(200)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
+    def _require_api_auth(self, *, require_header_token: bool) -> RequestGuard | None:
+        guard = self._validate_host_origin()
+        if guard is None:
+            return None
+        err = guard.check_api_request(
+            self.headers.get("X-Review-Token", ""),
+            self.headers.get("Cookie", ""),
+            require_header_token=require_header_token,
+        )
+        if err is not None:
+            self.send_error_json(err[0], err[1])
+            return None
+        return guard
 
-    def send_error_json(self, status, message):
-        response_bytes = json.dumps({"error": message}).encode("utf-8")
+    def _send_json(self, status, data, extra_headers=()):
+        response_bytes = json.dumps(data).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        for key, value in extra_headers:
+            self.send_header(key, value)
         self.send_header("Content-Length", str(len(response_bytes)))
         self.end_headers()
         self.wfile.write(response_bytes)
 
-def is_remote_or_headless():
+    def _serve_html_page(self, guard: RequestGuard) -> None:
+        auth = guard.check_page_request(self.path, self.headers.get("Cookie", ""))
+        if auth.status == 403:
+            self.send_error_json(
+                403,
+                auth.error or "Forbidden",
+                extra_headers=auth.headers,
+            )
+            return
+        if auth.status == 303:
+            self.send_response(303)
+            for key, value in auth.headers:
+                self.send_header(key, value)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        html_path = os.path.join(os.path.dirname(__file__), "../assets/pr_feedback.html")
+        with open(html_path, "r", encoding="utf-8") as f:
+            html_content = f.read()
+        html_content = html_content.replace(
+            '/* __REVIEW_TOKEN__ */ ""',
+            json.dumps(guard.review_token),
+            1,
+        )
+        body = html_content.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        for key, value in auth.headers:
+            self.send_header(key, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_api_comments(self) -> None:
+        try:
+            data_dir = self._data_dir()
+            comments_path = os.path.join(data_dir, "pr_comments.json")
+            if not os.path.exists(comments_path):
+                self.send_error_json(404, f"PR comments data not found ({comments_path}).")
+                return
+            report_data = build_comments_payload(
+                data_dir, self._proposals_file(), self._project_dir()
+            )
+            self._send_json(200, report_data)
+        except Exception as e:
+            self.send_error_json(500, f"Server error: {str(e)}")
+
+    def _load_expected_pr_identity(self):
+        comments_path = os.path.join(self._data_dir(), "pr_comments.json")
+        if not os.path.exists(comments_path):
+            return "", "", ""
+        try:
+            with open(comments_path, "r", encoding="utf-8") as f:
+                return expected_pr_identity(json.load(f))
+        except Exception:
+            return "", "", ""
+
+    def _stream_git_events(self) -> None:
+        if self.connection is not None:
+            self.connection.settimeout(None)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+
+        expected_branch, expected_repo, head_ref_oid = self._load_expected_pr_identity()
+        project_dir = self._project_dir()
+        git_state = check_git_state(project_dir, expected_branch, expected_repo, head_ref_oid)
+        try:
+            self.wfile.write(f"data: {json.dumps(git_state)}\n\n".encode("utf-8"))
+            self.wfile.flush()
+        except Exception:
+            return
+
+        git_dir = self._git_dir()
+        head_path = os.path.join(git_dir, "HEAD") if git_dir else None
+        index_path = os.path.join(git_dir, "index") if git_dir else None
+        shutdown_event = self.server.shutdown_event
+
+        try:
+            while not shutdown_event.is_set():
+                self.wfile.write(b": heartbeat\n\n")
+                self.wfile.flush()
+                has_changes = wait_for_git_changes(
+                    head_path, index_path, shutdown_event.is_set
+                )
+                if has_changes and not shutdown_event.is_set():
+                    time.sleep(0.25)
+                    git_state = check_git_state(
+                        project_dir, expected_branch, expected_repo, head_ref_oid
+                    )
+                    self.wfile.write(f"data: {json.dumps(git_state)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+        except Exception:
+            pass
+
+    def _handle_save(self) -> None:
+        body_text, err = read_json_body(self)
+        if err is not None:
+            self.send_error_json(err[0], err[1])
+            return
+        try:
+            data = json.loads(body_text or "")
+            state_path = Path(self._data_dir()) / "feedback_state.json"
+            with self.server.state_lock:
+                atomic_write_json(state_path, data)
+                self._send_json(200, {"status": "success"})
+                self.wfile.flush()
+                self.server.exit_status = 0
+                self.server.shutdown_event.set()
+        except Exception as e:
+            self.send_error_json(500, f"Failed to save state: {str(e)}")
+
+    def _handle_abort(self) -> None:
+        with self.server.state_lock:
+            self._send_json(200, {"status": "aborted"})
+            self.wfile.flush()
+            self.server.exit_status = 1
+            self.server.shutdown_event.set()
+
+    def do_GET(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path in ("/", "/index.html"):
+            guard = self._validate_host_origin()
+            if guard is not None:
+                self._serve_html_page(guard)
+            return
+        if path == "/api/comments":
+            if self._require_api_auth(require_header_token=True) is not None:
+                self._serve_api_comments()
+            return
+        if path == "/api/git-events":
+            if self._require_api_auth(require_header_token=False) is not None:
+                self._stream_git_events()
+            return
+        if self._validate_host_origin() is None:
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self):
+        if self._require_api_auth(require_header_token=True) is None:
+            return
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/api/save":
+            self._handle_save()
+            return
+        if path == "/api/abort":
+            self._handle_abort()
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_OPTIONS(self):
+        if self._validate_host_origin() is None:
+            return
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Review-Token")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def send_error_json(self, status, message, extra_headers=()):
+        self._send_json(status, {"error": message}, extra_headers=extra_headers)
+
+def is_remote_or_headless(env=None, platform=None):
     """Detects whether execution is in a remote or headless environment."""
-    # 1. SSH session active -> browser will open on remote host, not local client
-    if any(k in os.environ for k in ("SSH_CLIENT", "SSH_TTY", "SSH_CONNECTION")):
-        return True
-
-    # 2. Known remote container / cloud environments
-    remote_keys = (
-        "JETSKI_HUB",
-        "JETSKI_REMOTE",
-        "CLOUDTOP_ENVIRONMENT",
-        "CODESPACES",
-        "GITPOD_WORKSPACE_ID",
-        "REMOTE_CONTAINERS",
-        "DEVPOD",
-    )
-    if any(os.environ.get(k) for k in remote_keys):
-        return True
-
-    # 3. Linux without graphical display server
-    if sys.platform.startswith("linux"):
-        if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
-            return True
-
-    # 4. Explicit non-interactive / CI / headless flags
-    if os.environ.get("CI") == "true" or os.environ.get("HEADLESS") == "true":
-        return True
-
-    return False
+    return dashboard_net.is_remote_or_headless(env=env, platform=platform)
 
 def can_open_local_browser():
     return not is_remote_or_headless()
@@ -435,9 +495,7 @@ def generate_artifact_report(data_dir, project_dir):
             pass
 
     expected_branch = report_data.get("headRefName", "")
-    expected_repo = report_data.get("repo", "")
     head_ref_oid = report_data.get("headRefOid", "")
-    git_state = check_git_state(project_dir, expected_branch, expected_repo, head_ref_oid)
 
     pr_num = report_data.get("pr", "N/A")
     repo = report_data.get("repo", "N/A")
@@ -520,9 +578,6 @@ def generate_artifact_report(data_dir, project_dir):
         f.write(artifact_content)
     return artifact_path
 
-def run_server(server):
-    server.serve_forever()
-
 def synthesize_auto_approved_state(data_dir, proposals_file=None):
     comments_path = os.path.join(data_dir, "pr_comments.json")
     if not os.path.exists(comments_path):
@@ -589,42 +644,180 @@ def synthesize_auto_approved_state(data_dir, proposals_file=None):
 
     return state_file_path, len(decisions)
 
-def main():
-    global server_should_shutdown
-    
-    import argparse
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Launch PR feedback dashboard.")
-    parser.add_argument("--data-dir", default="~/.gemini/scratch", help="Directory to read/write comments and decisions.")
-    parser.add_argument("--project-dir", default=".", help="Path to the target codebase/repository directory.")
-    parser.add_argument("--allow-dirty", action="store_true", help="Allow launching dashboard even if workspace has uncommitted changes to tracked files.")
-    parser.add_argument("--mode", choices=["auto", "web", "artifact", "auto-approve"], default="auto", help="Execution mode: auto (default), web, artifact, or auto-approve.")
-    parser.add_argument("--auto-approve", "--auto", dest="auto_approve", action="store_true", help="Automatically approve all proposed fixes and draft replies, writing feedback_state.json without launching the dashboard server.")
-    parser.add_argument("--proposals-file", default=None, help="Path to proposals.json overlay file (defaults to <data-dir>/proposals.json).")
-    parser.add_argument("--url-file", default=None, help="Path to write active dashboard URL to (defaults to <data-dir>/dashboard_url.txt).")
-    parser.add_argument("--dump-json", action="store_true", help="Print normalized comments + proposals + gitState payload as JSON and exit.")
-    parser.add_argument("--git-state-json", action="store_true", help="Print check_git_state JSON for the PR in data-dir and exit.")
-    args = parser.parse_args()
-    
-    # Resolve path
-    resolved_data_dir = os.path.abspath(os.path.expanduser(args.data_dir))
-    os.makedirs(resolved_data_dir, exist_ok=True)
-    resolved_proposals_file = os.path.abspath(os.path.expanduser(args.proposals_file)) if args.proposals_file else None
-    resolved_url_file = os.path.abspath(os.path.expanduser(args.url_file)) if args.url_file else os.path.join(resolved_data_dir, "dashboard_url.txt")
-    resolved_project_dir = os.path.abspath(os.path.expanduser(args.project_dir))
-    
-    # Pre-flight check: Ensure pr_comments.json exists and is valid JSON
-    comments_path = os.path.join(resolved_data_dir, "pr_comments.json")
+    parser.add_argument(
+        "--data-dir",
+        default="~/.gemini/scratch",
+        help="Directory to read/write comments and decisions.",
+    )
+    parser.add_argument(
+        "--project-dir",
+        default=".",
+        help="Path to the target codebase/repository directory.",
+    )
+    parser.add_argument(
+        "--allow-dirty",
+        action="store_true",
+        help="Allow launching dashboard even if workspace has uncommitted changes to tracked files.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["auto", "web", "artifact", "auto-approve"],
+        default="auto",
+        help="Execution mode: auto (default), web, artifact, or auto-approve.",
+    )
+    parser.add_argument(
+        "--auto-approve",
+        "--auto",
+        dest="auto_approve",
+        action="store_true",
+        help="Automatically approve all proposed fixes and draft replies, writing feedback_state.json without launching the dashboard server.",
+    )
+    parser.add_argument(
+        "--proposals-file",
+        default=None,
+        help="Path to proposals.json overlay file (defaults to <data-dir>/proposals.json).",
+    )
+    parser.add_argument(
+        "--dump-json",
+        action="store_true",
+        help="Print normalized comments + proposals + gitState payload as JSON and exit.",
+    )
+    parser.add_argument(
+        "--git-state-json",
+        action="store_true",
+        help="Print check_git_state JSON for the PR in data-dir and exit.",
+    )
+    add_network_args(parser)
+    return parser
+
+
+def _ensure_clean_workspace(project_dir: str, *, allow_dirty: bool, mode_label: str) -> None:
+    if allow_dirty:
+        return
+    status_porcelain = run_git(["status", "--porcelain", "-uno"], project_dir)
+    if not status_porcelain:
+        return
+    print("Error: Tracked workspace files have uncommitted changes.", file=sys.stderr)
+    if mode_label == "auto-approve":
+        print(
+            "Please commit or revert workspace changes before running in auto-approve mode.",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            "You MUST NOT modify workspace files before reviewing proposed fixes on the dashboard.",
+            file=sys.stderr,
+        )
+        print(
+            "Please revert workspace changes and launch the dashboard first.",
+            file=sys.stderr,
+        )
+    sys.exit(1)
+
+
+def _load_comments_json(data_dir: str) -> dict:
+    comments_path = os.path.join(data_dir, "pr_comments.json")
     if not os.path.exists(comments_path):
         print(f"Error: PR comments data file not found at '{comments_path}'.", file=sys.stderr)
         print("Please generate pr_comments.json before launching the dashboard.", file=sys.stderr)
         sys.exit(1)
-        
     try:
         with open(comments_path, "r", encoding="utf-8") as f:
-            report_data = json.load(f)
+            return json.load(f)
     except Exception as e:
         print(f"Error: Failed to parse '{comments_path}' as valid JSON: {e}", file=sys.stderr)
         sys.exit(1)
+
+
+def _print_bound_urls_and_open_browser(bound) -> None:
+    url = bound.primary_url
+    print(f"Starting dashboard on {url}", flush=True)
+    print(f"DASHBOARD_URL={url}", flush=True)
+    for alt_url in bound.alternate_urls:
+        print(f"Alternate URL: {alt_url}", flush=True)
+
+    if bound.should_open_browser:
+        print("Opening browser...", flush=True)
+        webbrowser.open(url)
+    elif is_remote_or_headless():
+        print("[Remote/SSH session detected] Skipping automatic browser launch.", flush=True)
+        print(f"Please open {url} in your local browser (or via SSH port forwarding).", flush=True)
+    else:
+        print("Automatic browser launch disabled.", flush=True)
+        print(f"Please open {url} in your browser.", flush=True)
+    print("Waiting for user decisions in the browser...", flush=True)
+
+
+def _run_web_dashboard(
+    args: argparse.Namespace,
+    resolved_data_dir: str,
+    resolved_project_dir: str,
+    resolved_proposals_file: str | None,
+    resolved_url_file: Path,
+) -> int:
+    _ensure_clean_workspace(resolved_project_dir, allow_dirty=args.allow_dirty, mode_label="web")
+
+    try:
+        network_config = resolve_network_config(args)
+    except (ConfigError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    raw_git_dir = run_git(["rev-parse", "--git-dir"], resolved_project_dir)
+    resolved_git_dir = (
+        os.path.abspath(os.path.join(resolved_project_dir, raw_git_dir))
+        if raw_git_dir
+        else None
+    )
+    review_token = secrets.token_urlsafe(32)
+
+    try:
+        with bind_dashboard_server(
+            network_config,
+            DashboardHandler,
+            review_token,
+            url_file=resolved_url_file,
+        ) as bound:
+            bound.server.data_dir = resolved_data_dir
+            bound.server.project_dir = resolved_project_dir
+            bound.server.git_dir = resolved_git_dir
+            bound.server.proposals_file = resolved_proposals_file
+            _print_bound_urls_and_open_browser(bound)
+            try:
+                return bound.serve_until_shutdown()
+            except KeyboardInterrupt:
+                print("\nAborted by user (Ctrl+C)", flush=True)
+                return 1
+    except OSError as exc:
+        print(
+            f"Error: Failed to bind dashboard server on "
+            f"{network_config.bind_host}:{network_config.port}: {exc} "
+            "(try --port 0 for an ephemeral port).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
+def main():
+    args = _build_arg_parser().parse_args()
+
+    resolved_data_dir = os.path.abspath(os.path.expanduser(args.data_dir))
+    os.makedirs(resolved_data_dir, exist_ok=True)
+    resolved_proposals_file = (
+        os.path.abspath(os.path.expanduser(args.proposals_file))
+        if args.proposals_file
+        else None
+    )
+    resolved_url_file = Path(
+        os.path.abspath(os.path.expanduser(args.url_file))
+        if args.url_file
+        else os.path.join(resolved_data_dir, "dashboard_url.txt")
+    )
+    resolved_project_dir = os.path.abspath(os.path.expanduser(args.project_dir))
+
+    report_data = _load_comments_json(resolved_data_dir)
 
     if args.dump_json:
         payload = build_comments_payload(resolved_data_dir, resolved_proposals_file, resolved_project_dir)
@@ -636,104 +829,32 @@ def main():
         git_state = check_git_state(resolved_project_dir, expected_branch, expected_repo, head_ref_oid)
         print(json.dumps(git_state), flush=True)
         sys.exit(0)
-    
-    # Artifact Mode Check
+
     if args.mode == "artifact":
         report_file = generate_artifact_report(resolved_data_dir, args.project_dir)
         print(f"Generated PR triage report artifact at: {report_file}", flush=True)
         sys.exit(0)
 
-    # Auto-Approve Mode Check
     if args.auto_approve or args.mode == "auto-approve":
-        # Pre-flight check: Ensure workspace files are clean of premature edits
-        if not args.allow_dirty:
-            status_porcelain = run_git(["status", "--porcelain", "-uno"], os.path.abspath(os.path.expanduser(args.project_dir)))
-            if status_porcelain:
-                print("Error: Tracked workspace files have uncommitted changes.", file=sys.stderr)
-                print("Please commit or revert workspace changes before running in auto-approve mode.", file=sys.stderr)
-                sys.exit(1)
-
+        _ensure_clean_workspace(
+            resolved_project_dir, allow_dirty=args.allow_dirty, mode_label="auto-approve"
+        )
         state_file, count = synthesize_auto_approved_state(resolved_data_dir, resolved_proposals_file)
         print(f"Auto-approved {count} review decision(s) and wrote: {state_file}", flush=True)
         sys.exit(0)
 
-    # Pass to handler
-    DashboardHandler.data_dir = resolved_data_dir
-    DashboardHandler.project_dir = os.path.abspath(os.path.expanduser(args.project_dir))
-    DashboardHandler.proposals_file = resolved_proposals_file
-    DashboardHandler.url_file = resolved_url_file
-    
-    # Pre-flight check: Ensure workspace files are clean of premature edits
-    if not args.allow_dirty:
-        status_porcelain = run_git(["status", "--porcelain", "-uno"], DashboardHandler.project_dir)
-        if status_porcelain:
-            print("Error: Tracked workspace files have uncommitted changes.", file=sys.stderr)
-            print("You MUST NOT modify workspace files before reviewing proposed fixes on the dashboard.", file=sys.stderr)
-            print("Please revert workspace changes and launch the dashboard first.", file=sys.stderr)
-            sys.exit(1)
-    
-    # Resolve git_dir (robust against worktrees)
-    raw_git_dir = run_git(["rev-parse", "--git-dir"], DashboardHandler.project_dir)
-    if raw_git_dir:
-        DashboardHandler.git_dir = os.path.abspath(os.path.join(DashboardHandler.project_dir, raw_git_dir))
-    
-    # Bind directly to port 0 for race-condition-free port assignment
-    server_address = ("127.0.0.1", 0)
-    httpd = http.server.ThreadingHTTPServer(server_address, DashboardHandler)
-    port = httpd.server_port
-    
-    server_thread = threading.Thread(target=run_server, args=(httpd,))
-    server_thread.daemon = True
-    server_thread.start()
-    
-    url = f"http://localhost:{port}/"
-    print(f"Starting dashboard on {url}", flush=True)
-    print(f"DASHBOARD_URL={url}", flush=True)
-    
-    if DashboardHandler.url_file:
-        try:
-            with open(DashboardHandler.url_file, "w", encoding="utf-8") as uf:
-                uf.write(url + "\n")
-        except Exception as e:
-            print(f"Warning: Failed to write URL to {DashboardHandler.url_file}: {e}", file=sys.stderr)
-    
-    # Open browser if running locally and mode != artifact
-    if can_open_local_browser() and args.mode != "artifact":
-        print("Opening browser...", flush=True)
-        webbrowser.open(url)
-    else:
-        print("[Remote/SSH session detected] Skipping automatic browser launch.", flush=True)
-        print(f"Please open {url} in your local browser (or via SSH port forwarding).", flush=True)
-        
-    print("Waiting for user decisions in the browser...", flush=True)
-    
-    # Monitor shutdown flag
-    try:
-        while not server_should_shutdown:
-            time.sleep(0.5)
-    except KeyboardInterrupt:
-        print("\nAborted by user (Ctrl+C)", flush=True)
-        httpd.shutdown()
-        if DashboardHandler.url_file and os.path.exists(DashboardHandler.url_file):
-            try:
-                os.remove(DashboardHandler.url_file)
-            except Exception:
-                pass
-        sys.exit(1)
-        
-    httpd.shutdown()
-    if DashboardHandler.url_file and os.path.exists(DashboardHandler.url_file):
-        try:
-            os.remove(DashboardHandler.url_file)
-        except Exception:
-            pass
-    
-    if exit_status == 0:
+    exit_code = _run_web_dashboard(
+        args,
+        resolved_data_dir,
+        resolved_project_dir,
+        resolved_proposals_file,
+        resolved_url_file,
+    )
+    if exit_code == 0:
         print("Plan saved successfully.", flush=True)
         sys.exit(0)
-    else:
-        print("Review aborted by user.", flush=True)
-        sys.exit(1)
+    print("Review aborted by user.", flush=True)
+    sys.exit(1)
 
 if __name__ == "__main__":
     main()

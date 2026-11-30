@@ -7,6 +7,7 @@ then exits with status 0 (saved), 1 (aborted by user), or 2 (startup/validation 
 """
 
 import argparse
+import contextlib
 import http.server
 import json
 import re
@@ -18,15 +19,21 @@ import webbrowser
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+from dashboard_net import (
+    ConfigError,
+    DashboardNetworkConfig,
+    RequestGuard,
+    add_network_args,
+    atomic_write_json,
+    bind_dashboard_server,
+    read_json_body,
+    resolve_network_config,
+)
 from diff_parser import (
     _clean_overview_text,
     _strip_file_links,
     normalize_findings_payload,
 )
-
-# Global shutdown flags
-server_should_shutdown = False
-exit_status = 0
 
 
 def find_free_port() -> int:
@@ -213,27 +220,8 @@ def script_safe_json(data: dict) -> str:
     return json.dumps(data).replace("</", "<\\/")
 
 
-def _is_allowed_origin(origin: str, server_port: int) -> bool:
-    """Returns True if `origin` is empty or matches http://127.0.0.1:<port> or http://localhost:<port>."""
-    if not origin:
-        return True
-    parsed = urllib.parse.urlparse(origin)
-    return (
-        parsed.scheme == "http"
-        and (parsed.hostname or "").lower() in ("127.0.0.1", "localhost")
-        and parsed.port in (None, server_port)
-    )
-
-
-def _is_allowed_host(host: str) -> bool:
-    """Returns True if `host` is empty or targets 127.0.0.1 or localhost."""
-    if not host:
-        return True
-    hostname = host.split(":", 1)[0].strip().lower()
-    return hostname in ("127.0.0.1", "localhost")
-
-
 class ReviewDashboardHandler(http.server.BaseHTTPRequestHandler):
+    timeout = 10.0
     findings_file: Path
     output_file: Path
     html_template_path: Path
@@ -245,48 +233,130 @@ class ReviewDashboardHandler(http.server.BaseHTTPRequestHandler):
         # Suppress noisy standard request logging to keep agent output clean
         pass
 
-    def send_json(self, status: int, data: dict) -> None:
+    def _server_path(self, name: str) -> Optional[Path]:
+        if hasattr(self.server, name):
+            return getattr(self.server, name)
+        return getattr(self, name, None)
+
+    def _get_request_guard(self) -> RequestGuard:
+        guard = getattr(self.server, "request_guard", None)
+        if guard is not None:
+            return guard
+        token = self.review_token or secrets.token_urlsafe(32)
+        return RequestGuard(
+            allowed_hosts=frozenset({"127.0.0.1", "localhost", "::1"}),
+            server_port=self.server.server_port,
+            review_token=token,
+            require_session_gate=False,
+        )
+
+    def _signal_shutdown(self, status: int) -> None:
+        event = getattr(self.server, "shutdown_event", None)
+        if event is not None and not event.is_set():
+            self.server.exit_status = status
+            event.set()
+
+    def send_json(
+        self,
+        status: int,
+        data: dict,
+        extra_headers: Tuple[Tuple[str, str], ...] = (),
+    ) -> None:
         body = json.dumps(data).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        for header_name, header_value in extra_headers:
+            self.send_header(header_name, header_value)
         self.end_headers()
         self.wfile.write(body)
 
-    def _check_request_security(self, require_token: bool) -> bool:
-        """Validates Host, Origin, and optional X-Review-Token headers against DNS rebinding and CSRF."""
-        if not _is_allowed_host(self.headers.get("Host", "")):
-            self.send_json(403, {"error": "Forbidden Host header"})
+    def _check_api_security(self) -> bool:
+        """Validates Host, Origin, session cookie (when gated), and X-Review-Token."""
+        guard = self._get_request_guard()
+        host_err = guard.validate_host_and_origin(
+            self.headers.get("Host", ""),
+            self.headers.get("Origin", ""),
+        )
+        if host_err is not None:
+            self.send_json(
+                host_err[0],
+                {"error": host_err[1]},
+                extra_headers=(("Cache-Control", "no-store"),),
+            )
             return False
 
-        if not _is_allowed_origin(
-            self.headers.get("Origin", ""), self.server.server_port
-        ):
-            self.send_json(403, {"error": "Cross-origin request rejected"})
+        api_err = guard.check_api_request(
+            self.headers.get("X-Review-Token", ""),
+            self.headers.get("Cookie", ""),
+            require_header_token=True,
+        )
+        if api_err is not None:
+            self.send_json(
+                api_err[0],
+                {"error": api_err[1]},
+                extra_headers=(("Cache-Control", "no-store"),),
+            )
             return False
-
-        if require_token and self.review_token:
-            provided = self.headers.get("X-Review-Token", "")
-            if not secrets.compare_digest(provided, self.review_token):
-                self.send_json(403, {"error": "Missing or invalid X-Review-Token"})
-                return False
 
         return True
 
-    def _serve_dashboard_html(self) -> None:
-        if not self.html_template_path.is_file():
+    def _handle_page_get(self) -> None:
+        guard = self._get_request_guard()
+        host_err = guard.validate_host_and_origin(
+            self.headers.get("Host", ""),
+            self.headers.get("Origin", ""),
+        )
+        if host_err is not None:
+            self.send_json(
+                host_err[0],
+                {"error": host_err[1]},
+                extra_headers=(("Cache-Control", "no-store"),),
+            )
+            return
+
+        auth = guard.check_page_request(
+            self.path,
+            self.headers.get("Cookie", ""),
+        )
+        if auth.status == 303:
+            self.send_response(303)
+            for header_name, header_value in auth.headers:
+                self.send_header(header_name, header_value)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if auth.status == 403:
+            self.send_json(
+                403,
+                {"error": auth.error or "Forbidden"},
+                extra_headers=auth.headers,
+            )
+            return
+
+        self._serve_dashboard_html(guard.review_token, auth.headers)
+
+    def _serve_dashboard_html(
+        self,
+        review_token: str,
+        extra_headers: Tuple[Tuple[str, str], ...] = (),
+    ) -> None:
+        html_template_path = self._server_path("html_template_path")
+        findings_file = self._server_path("findings_file")
+        meta_file = self._server_path("meta_file")
+        description_file = self._server_path("description_file")
+
+        if html_template_path is None or not html_template_path.is_file():
             self.send_error(404, "Dashboard HTML template not found")
             return
         try:
-            html_content = self.html_template_path.read_text(encoding="utf-8")
+            html_content = html_template_path.read_text(encoding="utf-8")
             injected_html = html_content.replace(
                 '/* __REVIEW_TOKEN__ */ ""',
-                json.dumps(self.review_token),
+                json.dumps(review_token),
             )
-            if self.findings_file.is_file():
-                data, _ = load_review_data(
-                    self.findings_file, self.meta_file, self.description_file
-                )
+            if findings_file is not None and findings_file.is_file():
+                data, _ = load_review_data(findings_file, meta_file, description_file)
                 injected_html = injected_html.replace(
                     "/* __INITIAL_DATA__ */ null",
                     script_safe_json(data),
@@ -296,57 +366,84 @@ class ReviewDashboardHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            for header_name, header_value in extra_headers:
+                self.send_header(header_name, header_value)
             self.end_headers()
             self.wfile.write(body)
         except Exception as e:
             self.send_error(500, f"Error rendering dashboard: {e}")
 
     def _serve_findings_json(self) -> None:
-        if not self.findings_file.is_file():
+        findings_file = self._server_path("findings_file")
+        meta_file = self._server_path("meta_file")
+        description_file = self._server_path("description_file")
+        if findings_file is None or not findings_file.is_file():
             self.send_json(404, {"error": "Findings file not found"})
             return
         try:
-            data, _ = load_review_data(
-                self.findings_file, self.meta_file, self.description_file
-            )
-            self.send_json(200, data)
+            data, _ = load_review_data(findings_file, meta_file, description_file)
+            self.send_json(200, data, extra_headers=(("Cache-Control", "no-store"),))
         except Exception as e:
             self.send_json(500, {"error": str(e)})
 
+    def _pin_decision_metadata(self, decisions_data: dict) -> None:
+        findings_file = self._server_path("findings_file")
+        if findings_file is None or not findings_file.is_file():
+            return
+        pinned_data, _ = load_review_data(
+            findings_file,
+            self._server_path("meta_file"),
+            self._server_path("description_file"),
+        )
+        pinned_meta = pinned_data.get("pr_metadata") or {}
+        for field in PINNED_DECISION_FIELDS:
+            if pinned_meta.get(field):
+                decisions_data[field] = pinned_meta[field]
+
     def _handle_save(self, body: str) -> None:
-        global server_should_shutdown, exit_status
         try:
             decisions_data = json.loads(body)
-            if self.findings_file.is_file():
-                pinned_data, _ = load_review_data(
-                    self.findings_file, self.meta_file, self.description_file
-                )
-                pinned_meta = pinned_data.get("pr_metadata") or {}
-                for field in PINNED_DECISION_FIELDS:
-                    if pinned_meta.get(field):
-                        decisions_data[field] = pinned_meta[field]
-
-            self.output_file.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.output_file, "w", encoding="utf-8") as f:
-                json.dump(decisions_data, f, indent=2)
-
-            self.send_json(200, {"status": "ok", "saved_to": str(self.output_file)})
-            exit_status = 0
-            server_should_shutdown = True
-        except Exception as e:
+        except ValueError as e:
             self.send_json(400, {"error": f"Invalid payload: {e}"})
+            return
+        if not isinstance(decisions_data, dict):
+            self.send_json(400, {"error": "Invalid payload: Expected JSON object"})
+            return
+
+        output_file = self._server_path("output_file")
+        if output_file is None:
+            self.send_json(500, {"error": "Output file path is not configured"})
+            return
+
+        lock = getattr(self.server, "state_lock", None) or contextlib.nullcontext()
+        with lock:
+            try:
+                self._pin_decision_metadata(decisions_data)
+                atomic_write_json(output_file, decisions_data)
+            except (OSError, ValueError, TypeError) as e:
+                self.send_json(500, {"error": f"Failed to save decisions: {e}"})
+                return
+
+            self.send_json(200, {"status": "ok", "saved_to": str(output_file)})
+            self.wfile.flush()
+            self._signal_shutdown(0)
+
+    def _handle_abort(self) -> None:
+        lock = getattr(self.server, "state_lock", None) or contextlib.nullcontext()
+        with lock:
+            self.send_json(200, {"status": "aborted"})
+            self.wfile.flush()
+            self._signal_shutdown(1)
 
     def do_GET(self) -> None:
-        path = urllib.parse.urlparse(self.path).path
+        path = urllib.parse.urlsplit(self.path).path
 
         if path in ("/", "/index.html"):
-            if not self._check_request_security(require_token=False):
-                return
-            self._serve_dashboard_html()
+            self._handle_page_get()
             return
 
         if path == "/api/findings":
-            if not self._check_request_security(require_token=True):
+            if not self._check_api_security():
                 return
             self._serve_findings_json()
             return
@@ -354,29 +451,24 @@ class ReviewDashboardHandler(http.server.BaseHTTPRequestHandler):
         self.send_error(404, "Not found")
 
     def do_POST(self) -> None:
-        global server_should_shutdown, exit_status
-        if not self._check_request_security(require_token=True):
+        if not self._check_api_security():
             return
 
-        path = urllib.parse.urlparse(self.path).path
-        content_length = int(self.headers.get("Content-Length", 0))
-        body = (
-            self.rfile.read(content_length).decode("utf-8")
-            if content_length > 0
-            else ""
-        )
+        path = urllib.parse.urlsplit(self.path).path
+        if path not in ("/api/save", "/api/abort"):
+            self.send_error(404, "Not found")
+            return
+
+        body, body_err = read_json_body(self)
+        if body_err is not None:
+            self.send_json(body_err[0], {"error": body_err[1]})
+            return
 
         if path == "/api/save":
-            self._handle_save(body)
+            self._handle_save(body or "")
             return
 
-        if path == "/api/abort":
-            self.send_json(200, {"status": "aborted"})
-            exit_status = 1
-            server_should_shutdown = True
-            return
-
-        self.send_error(404, "Not found")
+        self._handle_abort()
 
 
 def run_dashboard_server(
@@ -387,23 +479,9 @@ def run_dashboard_server(
     open_browser: bool = True,
     meta_file: Optional[Path] = None,
     description_file: Optional[Path] = None,
+    network_config: Optional[DashboardNetworkConfig] = None,
+    url_file: Optional[Path] = None,
 ) -> int:
-    global server_should_shutdown, exit_status
-    server_should_shutdown = False
-    exit_status = 0
-
-    if port <= 0:
-        port = find_free_port()
-
-    # Configure handler class
-    handler = ReviewDashboardHandler
-    handler.findings_file = findings_file
-    handler.output_file = output_file
-    handler.html_template_path = html_template_path
-    handler.meta_file = meta_file
-    handler.description_file = description_file
-    handler.review_token = secrets.token_urlsafe(32)
-
     # Report missing metadata before serving; the page also shows a banner.
     normalized, warnings = load_review_data(findings_file, meta_file, description_file)
     for warning in warnings:
@@ -413,35 +491,85 @@ def run_dashboard_server(
         )
     sys.stderr.flush()
 
-    server = http.server.HTTPServer(("127.0.0.1", port), handler)
-    url = f"http://127.0.0.1:{port}/"
-
-    print(f"PR Review Dashboard running at: {url}")
-    print(
-        f"Loaded {len(normalized.get('findings', []))} findings from: {findings_file}"
+    resolved_config = (
+        network_config
+        if network_config is not None
+        else DashboardNetworkConfig(
+            bind_host="127.0.0.1",
+            port=max(port, 0),
+            open_browser=open_browser,
+        )
     )
-    if meta_file is not None:
-        print(f"Reading PR metadata from: {meta_file}")
-    if description_file is not None:
-        print(f"Reading PR description from: {description_file}")
-    print(f"Decisions will be saved to: {output_file}")
-    sys.stdout.flush()
+    review_token = secrets.token_urlsafe(32)
 
-    if open_browser:
-        webbrowser.open(url)
+    try:
+        bound = bind_dashboard_server(
+            resolved_config,
+            ReviewDashboardHandler,
+            review_token,
+            url_file=url_file,
+        )
+    except ConfigError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 2
+    except OSError as e:
+        hint = (
+            " (try --port 0 for a random free port)"
+            if resolved_config.port != 0
+            else ""
+        )
+        print(
+            f"Error: Could not bind dashboard server on "
+            f"{resolved_config.bind_host}:{resolved_config.port}: {e}{hint}",
+            file=sys.stderr,
+        )
+        return 2
 
-    # Server loop with non-blocking check
-    server.timeout = 0.5
-    while not server_should_shutdown:
-        try:
-            server.handle_request()
-        except KeyboardInterrupt:
-            print("\nDashboard interrupted by user.")
-            exit_status = 1
-            break
+    with bound:
+        bound.server.findings_file = findings_file
+        bound.server.output_file = output_file
+        bound.server.html_template_path = html_template_path
+        bound.server.meta_file = meta_file
+        bound.server.description_file = description_file
+        sys.stderr.flush()
 
-    server.server_close()
-    return exit_status
+        print(f"DASHBOARD_URL={bound.primary_url}")
+        print(f"PR Review Dashboard running at: {bound.primary_url}")
+        for alt_url in bound.alternate_urls:
+            print(f"Alternate URL: {alt_url}")
+        print(
+            f"Loaded {len(normalized.get('findings', []))} findings from: {findings_file}"
+        )
+        if meta_file is not None:
+            print(f"Reading PR metadata from: {meta_file}")
+        if description_file is not None:
+            print(f"Reading PR description from: {description_file}")
+        print(f"Decisions will be saved to: {output_file}")
+        sys.stdout.flush()
+
+        if bound.should_open_browser:
+            webbrowser.open(bound.primary_url)
+
+        return bound.serve_until_shutdown()
+
+
+def _validate_input_files(
+    *,
+    dump_json: bool,
+    html_template_path: Path,
+    findings_file: Path,
+    meta_file: Optional[Path],
+    description_file: Optional[Path],
+) -> Optional[str]:
+    if not dump_json and not html_template_path.is_file():
+        return f"Dashboard HTML template does not exist: {html_template_path}"
+    if not findings_file.is_file():
+        return f"Findings file does not exist: {findings_file}"
+    if meta_file is not None and not meta_file.is_file():
+        return f"Meta file does not exist: {meta_file}"
+    if description_file is not None and not description_file.is_file():
+        return f"Description file does not exist: {description_file}"
+    return None
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -465,12 +593,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Print normalized review payload (plus _warnings) as JSON to stdout and exit.",
     )
-    parser.add_argument(
-        "--port", type=int, default=0, help="Port to bind (default: random free port)."
-    )
-    parser.add_argument(
-        "--no-browser", action="store_true", help="Do not automatically open browser."
-    )
+    add_network_args(parser)
     args = parser.parse_args(argv)
 
     if not args.dump_json and not args.output_file:
@@ -490,24 +613,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     script_dir = Path(__file__).resolve().parent
     html_template_path = script_dir.parent / "assets" / "review_dashboard.html"
 
-    if not args.dump_json and not html_template_path.is_file():
-        print(
-            f"Error: Dashboard HTML template does not exist: {html_template_path}",
-            file=sys.stderr,
-        )
+    missing_err = _validate_input_files(
+        dump_json=args.dump_json,
+        html_template_path=html_template_path,
+        findings_file=findings_file,
+        meta_file=meta_file,
+        description_file=description_file,
+    )
+    if missing_err is not None:
+        print(f"Error: {missing_err}", file=sys.stderr)
         return 2
-    if not findings_file.is_file():
-        print(f"Error: Findings file does not exist: {findings_file}", file=sys.stderr)
-        return 2
-    if meta_file is not None and not meta_file.is_file():
-        print(f"Error: Meta file does not exist: {meta_file}", file=sys.stderr)
-        return 2
-    if description_file is not None and not description_file.is_file():
-        print(
-            f"Error: Description file does not exist: {description_file}",
-            file=sys.stderr,
-        )
-        return 2
+
     try:
         normalized, warnings = load_review_data(
             findings_file, meta_file, description_file
@@ -523,14 +639,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         sys.stdout.flush()
         return 0
 
+    try:
+        network_config = resolve_network_config(args)
+    except ConfigError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 2
+
+    url_file = Path(args.url_file) if args.url_file else None
     return run_dashboard_server(
         findings_file=findings_file,
         output_file=output_file,
         html_template_path=html_template_path,
-        port=args.port,
-        open_browser=not args.no_browser,
         meta_file=meta_file,
         description_file=description_file,
+        network_config=network_config,
+        url_file=url_file,
     )
 
 

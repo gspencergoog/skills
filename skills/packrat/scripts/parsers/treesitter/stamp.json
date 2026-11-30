@@ -17,8 +17,8 @@
   "platforms": {
     "any": {
       "source_sha256": "59cbd2a6f1ed64648431a2d0a7e356cafb509bb83f884219b5ea7d35f86ded69",
-      "built_at": "2026-11-23T00:01:43Z",
-      "built_on": "darwin-arm64"
+      "built_at": "2026-11-13T19:58:28Z",
+      "built_on": "linux-x86_64"
     }
   }
 }

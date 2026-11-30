@@ -1,7 +1,10 @@
 """Unit tests for analyze_prose.py and prose_lexicon.py."""
 
 import io
+import json
 import pathlib
+import subprocess
+import sys
 import tempfile
 import unittest
 from typing import Any
@@ -544,6 +547,79 @@ class AnalyzeProseTests(unittest.TestCase):
         )
         self.assertTrue(is_rare)
         self.assertEqual(zipf_score, 2.1)
+
+    def test_technical_profile_exempts_engineering_words(self):
+        tech_text = (
+            "The dynamic test harness bridge strips a leading underscore from keys.\n"
+        )
+        tech_res = analyze_prose(
+            "-", engine="stdlib", text=tech_text, profile="technical"
+        )
+        self.assertEqual(tech_res["violations"]["banned_ai_words_found"], [])
+
+        gen_res = analyze_prose("-", engine="stdlib", text=tech_text, profile="general")
+        gen_words = {
+            hit["banned_word"] for hit in gen_res["violations"]["banned_ai_words_found"]
+        }
+        self.assertEqual(gen_words, {"dynamic", "harness", "bridge", "underscore"})
+
+        ai_text = "We delve to leverage a robust system — with flair.\n"
+        ai_res = analyze_prose("-", engine="stdlib", text=ai_text, profile="technical")
+        ai_words = {
+            hit["banned_word"] for hit in ai_res["violations"]["banned_ai_words_found"]
+        }
+        self.assertEqual(ai_words, {"delve", "leverage", "robust"})
+        self.assertTrue(ai_res["violations"]["em_dashes_found"])
+
+    def test_invalid_profile_raises_value_error(self):
+        with self.assertRaises(ValueError):
+            analyze_prose("/nonexistent/should_not_be_read.md", profile="unknown")
+
+        parsed = _parse_cli_args(["-", "--profile", "technical"])
+        self.assertEqual(parsed.profile, "technical")
+        self.assertEqual(_parse_cli_args(["-"]).profile, "general")
+
+        script_path = str(pathlib.Path(__file__).resolve().parent / "analyze_prose.py")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                script_path,
+                "-",
+                "--engine",
+                "stdlib",
+                "--profile",
+                "technical",
+            ],
+            input="The dynamic harness bridge removes the underscore prefix.\n",
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        cli_data = json.loads(proc.stdout)
+        self.assertEqual(cli_data["violations"]["banned_ai_words_found"], [])
+
+    def test_stdlib_noun_clusters_break_on_possessives_and_verbs(self):
+        cases = (
+            "Lit's default shadow root blocks external styles.",
+            "Secrets cross trust boundaries on redirect.",
+            "Swift breaks sibling atomicity under retry.",
+            "The client trace payloads despite retries stay intact.",
+        )
+        for sentence in cases:
+            with self.subTest(sentence=sentence):
+                res = analyze_prose("-", engine="stdlib", text=sentence)
+                self.assertEqual(res["violations"]["noun_clusters_found"], [])
+
+    def test_stdlib_noun_clusters_break_on_design_spec_verbs_and_alongside(self):
+        cases = (
+            "ExtractGemma spike repository lives here.",
+            "The Lit header alongside slash commands stays compact.",
+            "Shared backends lowers testing friction.",
+        )
+        for sentence in cases:
+            with self.subTest(sentence=sentence):
+                res = analyze_prose("-", engine="stdlib", text=sentence)
+                self.assertEqual(res["violations"]["noun_clusters_found"], [])
 
 
 if __name__ == "__main__":

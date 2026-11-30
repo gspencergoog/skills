@@ -294,6 +294,211 @@ class PrepareDesignContextTests(unittest.TestCase):
             self.assertEqual(empty["deferred_decisions"], [])
             self.assertEqual(empty["assumed_defaults"], [])
 
+    def test_design_doc_probes_linked_code_files_without_input_cap(self) -> None:
+        """Probes all linked in-repo code files, ignores external links, sorts and caps output."""
+        with (
+            tempfile.TemporaryDirectory() as repo_tmp,
+            tempfile.TemporaryDirectory() as ext_tmp,
+        ):
+            repo_root = Path(repo_tmp)
+            pkg = repo_root / "pkg"
+            pkg.mkdir()
+            skip_dir = repo_root / "node_modules"
+            skip_dir.mkdir()
+            (skip_dir / "ignored.py").write_text("x = 1\n", encoding="utf-8")
+
+            ext_dir = Path(ext_tmp)
+            ext_py = ext_dir / "outside.py"
+            ext_py.write_text("y = 2\n", encoding="utf-8")
+
+            # Create 35 in-repo Python files (exceeding the old 30-file cap), with a cycle.
+            (pkg / "m00.py").write_text("import pkg.m01\n", encoding="utf-8")
+            (pkg / "m01.py").write_text("import pkg.m00\n", encoding="utf-8")
+            for idx in range(2, 35):
+                (pkg / f"m{idx:02d}.py").write_text(
+                    f"def fn_{idx}():\n    return {idx}\n", encoding="utf-8"
+                )
+
+            link_lines = [
+                f"- [m00](file://{pkg / 'm00.py'}#L1-L5)",
+                "- [m00 dup](pkg/m00.py#L2)",
+                "- [skip](node_modules/ignored.py)",
+                f"- [outside file uri](file://{ext_py})",
+                f"- [outside rel](../{ext_dir.name}/outside.py)",
+            ]
+            for idx in range(1, 35):
+                link_lines.append(f"- [m{idx:02d}](pkg/m{idx:02d}.py)")
+
+            spec = ext_dir / "feature_design.md"
+            spec.write_text(
+                "# Feature Spec\n\n" + "\n".join(link_lines) + "\n", encoding="utf-8"
+            )
+
+            # Build 25 synthetic hotspots using cognitive_complexity.py's "line_number" key.
+            fake_cc = {
+                "files": [
+                    {
+                        "path": f"pkg/m{idx:02d}.py",
+                        "functions": [
+                            {
+                                "name": f"fn_{idx}",
+                                "complexity": 16 + idx,
+                                "line_number": 100 + idx,
+                            }
+                        ],
+                    }
+                    for idx in range(25)
+                ]
+            }
+            seen_cc_targets: list[str] = []
+            seen_pk_files: list[Path] = []
+
+            def fake_packrat(
+                files: list[Path], root: Path
+            ) -> tuple[list[dict[str, object]], str, bool]:
+                seen_pk_files.extend(files)
+                return [{"path": "pkg/m00.py", "commits": 12}], "", True
+
+            real_run = subprocess.run
+
+            def selective_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                if any("cognitive_complexity.py" in str(arg) for arg in cmd):
+                    t_idx = cmd.index("15") + 1
+                    seen_cc_targets.extend(cmd[t_idx:])
+                    return subprocess.CompletedProcess(
+                        args=cmd, returncode=1, stdout=json.dumps(fake_cc), stderr=""
+                    )
+                return real_run(cmd, **kwargs)  # type: ignore[arg-type]
+
+            with (
+                mock.patch.object(pdc, "_probe_packrat_hotspots", side_effect=fake_packrat),
+                mock.patch("subprocess.run", side_effect=selective_run),
+            ):
+                ctx = pdc.build_design_context([str(spec)], repo_root, ext_dir / "out")
+
+            cm = ctx["code_metrics"]
+            self.assertEqual(cm["file_count"], 35)
+            self.assertEqual(len(seen_cc_targets), 35)
+            self.assertEqual(len(seen_pk_files), 35)
+            self.assertEqual(len(cm["dependency_cycles"]), 1)
+            self.assertIn("cognitive-complexity", cm["tools_used"])
+            self.assertIn("packrat", cm["tools_used"])
+            hotspots = cm["high_complexity_functions"]
+            self.assertEqual(len(hotspots), pdc.MAX_COMPLEXITY_HOTSPOTS)
+            # Highest score first (16 + 24 = 40) with line populated from line_number.
+            self.assertEqual(hotspots[0]["score"], 40)
+            self.assertEqual(hotspots[0]["line"], 124)
+            self.assertEqual(hotspots[-1]["score"], 21)
+
+    def test_design_doc_with_no_linked_code_omits_skipped_probes(self) -> None:
+        """Prose-only specs with no linked code files report empty tools_used and skipped_probes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = root / "notes.md"
+            spec.write_text("# Internal Notes\n\nSimple refactor.\n", encoding="utf-8")
+            ctx = pdc.build_design_context(["notes.md"], root, root / "out")
+            cm = ctx["code_metrics"]
+            self.assertEqual(cm["file_count"], 0)
+            self.assertEqual(cm["tools_used"], [])
+            self.assertEqual(cm["skipped_probes"], [])
+
+    def test_cognitive_complexity_batch_parse_error_bisect_fallback(self) -> None:
+        """Bisects rc=2 batch parse failures to keep valid hotspots within call budget."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = []
+            for name in ("good_a.py", "broken.py", "good_b.py", "good_c.py"):
+                p = root / name
+                p.write_text("def f():\n    return 1\n", encoding="utf-8")
+                files.append(p)
+
+            call_count = 0
+
+            def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                nonlocal call_count
+                call_count += 1
+                t_idx = cmd.index("15") + 1
+                batch = cmd[t_idx:]
+                if any(path.endswith("broken.py") for path in batch):
+                    return subprocess.CompletedProcess(
+                        args=cmd, returncode=2, stdout="", stderr="Syntax error"
+                    )
+                payload = {
+                    "files": [
+                        {
+                            "path": path,
+                            "functions": [
+                                {
+                                    "name": Path(path).stem,
+                                    "complexity": 20,
+                                    "line_number": 7,
+                                }
+                            ],
+                        }
+                        for path in batch
+                    ]
+                }
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=1, stdout=json.dumps(payload), stderr=""
+                )
+
+            with mock.patch("subprocess.run", side_effect=fake_run):
+                hotspots, ran = pdc._probe_cognitive_complexity(files, root)
+
+            self.assertTrue(ran)
+            self.assertEqual(
+                sorted(h["function"] for h in hotspots),
+                ["good_a", "good_b", "good_c"],
+            )
+            self.assertTrue(all(h["line"] == 7 for h in hotspots))
+            self.assertLessEqual(call_count, pdc.MAX_CC_BISECT_CALLS + 1)
+
+    def test_door_classification_ignores_fences_and_non_goals(self) -> None:
+        """Ignores fences, Non-Goals/Anti-Goals/Deferred sections, and incidental mentions."""
+        doc = (
+            "# Internal Skill Refinement\n\n"
+            "Classify `sandbox/` directory files and render a JSON schema preview.\n\n"
+            "```sql\n"
+            "CREATE TABLE ignored_example (id INT);\n"
+            "```\n\n"
+            "## Explicit Non-Goals\n"
+            "- Changing authentication or protobuf wire format.\n\n"
+            "### Anti-Goals\n"
+            "- Introducing a postgres database.\n\n"
+            "## Deferred Decisions\n"
+            "- Multi-repo package split.\n\n"
+            "## Summary\n"
+            "Keep changes reversible inside one repository.\n"
+        )
+        res = pdc.classify_door_reversibility(doc, 120, False)
+        self.assertEqual(res.overall, "two-way")
+        self.assertEqual(res.signals, [])
+
+        # Heading-level exit re-enables door scanning for subsequent normative sections.
+        doc_with_real_contract = (
+            doc + "\n## Storage Migration\nAdd CREATE TABLE audit_events.\n"
+        )
+        res_contract = pdc.classify_door_reversibility(doc_with_real_contract, 140, False)
+        self.assertEqual(res_contract.overall, "one-way")
+        self.assertIn("persisted-schema", res_contract.signals)
+
+        # Conformance mode: trailing ## Non-Goals in spec must not silence code file signals.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = root / "spec.md"
+            spec.write_text(
+                "# Spec\n\n## Non-Goals\n- Nothing persisted.\n", encoding="utf-8"
+            )
+            code = root / "store.py"
+            code.write_text(
+                'SQL = "CREATE TABLE sessions (id TEXT PRIMARY KEY)"\n',
+                encoding="utf-8",
+            )
+            ctx = pdc.build_design_context(["store.py"], root, root / "out", against_spec=spec)
+            self.assertEqual(ctx["mode"], "conformance")
+            self.assertEqual(ctx["door_classification"]["overall"], "one-way")
+            self.assertIn("persisted-schema", ctx["door_classification"]["signals"])
+
 
 if __name__ == "__main__":
     unittest.main()

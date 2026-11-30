@@ -14,6 +14,9 @@ Each block names exactly one playbook source. For a catalog theme, point to `<pl
 Theme `<theme-id>`: <one-sentence mechanism from triage>.
 Read `<playbook-dir>/<theme-id>.md` before inspecting the target. Test the theme
 hypotheses under `### Hypotheses` first, tracing callers, schemas, and tests across files.
+Add `- **Focus**: `<theme-id>`` to findings derived from this theme, and record the checked
+failure modes in a tier-bearing `## Checked and Found Clean` bullet (for example,
+`- Playbook `<theme-id>` (Failure modes checked: 1, 2, 4): `Read` - <proof>`).
 Then complete the full review: every criterion or principle in the Review Mandate applies
 to the whole target, and the theme never narrows what you report. Your read budget outside
 the staged target and listed context is 35 files for this review instead of 25.

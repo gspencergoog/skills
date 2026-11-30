@@ -172,6 +172,64 @@ class LintDesignReviewTests(unittest.TestCase):
         self.assertIn("finding-id-sequence", rules)
         self.assertIn("clean-format", rules)
 
+    def test_design_review_inherits_technical_prose_and_details_policy(self) -> None:
+        """Confirms design-review inherits technical profile, no noun-cluster fail, and Details sentence rule."""
+        long_details = (
+            "During startup the dynamic test harness bridge copies every configuration "
+            "entry from the primary cluster manifest into the local cache table before "
+            "opening the storage writer pool and binding the worker queue listener."
+        )  # 36 words, technical terms + noun phrase
+        ok_report = VALID_REPORT_WITH_NA.replace(
+            "- **Body**: `StoreWriter.flush` retries `SQLITE_BUSY` forever with no timeout or backoff.",
+            "- **Body**: The dynamic harness bridge parses system configuration validation pipeline keys with a leading underscore.",
+        ).replace(
+            "- **Details**: Callers in `sync_worker.py:88` already catch `StoreBusyError` and requeue work cleanly.",
+            f"- **Details**: {long_details}",
+        )
+        self.assertEqual(
+            ldr.check_design_review(ldr.parse_design_review(ok_report)), []
+        )
+
+        bad_delve = VALID_REPORT_WITH_NA.replace(
+            "- **Body**: `StoreWriter.flush` retries `SQLITE_BUSY` forever with no timeout or backoff.",
+            "- **Body**: We should delve into the retry loop — before shipping.",
+        )
+        bad_rules = {
+            v.rule for v in ldr.check_design_review(ldr.parse_design_review(bad_delve))
+        }
+        self.assertIn("comment-ai-ism", bad_rules)
+
+    def test_missing_overall_score_fails_and_bold_or_all_na_passes(self) -> None:
+        """Requires Overall Score when numeric scores exist, accepts bold, and skips all-N/A."""
+        missing_score = VALID_REPORT_WITH_NA.replace("Overall Score: 49/60\n", "")
+        violations = ldr.check_design_review(ldr.parse_design_review(missing_score))
+        missing_hits = [v for v in violations if v.rule == "missing-overall-score"]
+        self.assertEqual(len(missing_hits), 1)
+        self.assertEqual(
+            missing_hits[0].fix_hint, "Add 'Overall Score: 49/60' to ## Summary."
+        )
+
+        for bold_line in ("**Overall Score**: 49/60", "**Overall Score:** 49/60"):
+            with self.subTest(bold_line=bold_line):
+                bold_report = VALID_REPORT_WITH_NA.replace(
+                    "Overall Score: 49/60", bold_line
+                )
+                parsed = ldr.parse_design_review(bold_report)
+                self.assertEqual(ldr.check_design_review(parsed), [])
+                with tempfile.TemporaryDirectory() as tmp:
+                    payload = ldr.export_design_review_json(
+                        parsed, Path(tmp) / "out.json"
+                    )
+                    self.assertNotIn("Overall Score", payload["summary"]["overview"])
+
+        all_na = VALID_REPORT_WITH_NA.replace("Overall Score: 49/60\n", "")
+        for score_cell in ("| 8/10 |", "| 7/10 |", "| 9/10 |", "| 6/10 |", "| 10/10 |"):
+            all_na = all_na.replace(score_cell, "| N/A |")
+        all_na_rules = {
+            v.rule for v in ldr.check_design_review(ldr.parse_design_review(all_na))
+        }
+        self.assertNotIn("missing-overall-score", all_na_rules)
+
     def test_cli_main_exit_codes(self) -> None:
         """Verifies CLI exit codes 0 (valid), 1 (violations), and 2 (missing file/args)."""
         with tempfile.TemporaryDirectory() as tmp:

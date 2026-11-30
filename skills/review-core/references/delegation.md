@@ -36,6 +36,7 @@ The roster gives each reviewer a model class, never a model ID. Resolve each cla
 
 - `swarm{action: "models", all: true}` lists every served model ID and the quota left in each pool (omitting `all: true` returns only a 2-item host-suggested subset). When the host provides a model-selection command or `$AGENT_MODELS_FILE` is set and readable, resolve ranked IDs and quota pools from it first; otherwise fall back to `swarm{action: "models", all: true}` and host defaults.
 - Top-tier Gemini is the highest-ranked Gemini model. Top-tier third-party is the highest-ranked model in the third-party (Claude) pool.
+- When the host exposes effort tiers, default `Standard`, `--panel`, and `<prefix>f*` workers to `-high` effort. Use `-xhigh` or `-max` effort only when `--max` is explicitly passed.
 - `auto` is the host's built-in alias. It draws on its own quota pool.
 - Never review with a lite model, or with a coordinator model that hands work to lighter models.
 

@@ -35,7 +35,7 @@ These review guidelines ensure feedback is actionable, objective, and respectful
    - Never restate what the diff lines already show; the author can see the diff right above the comment.
    - Keep each comment's visible prose (`Body`, `Why`, and any prose `Suggestion` or lead-in) within 120 words and 6 sentences ($\le 30$ words per sentence, $\text{PCC} \le 5$), with no em-dashes or AI filler words (see [`write-prose`](../../write-prose/references/audiences.md)). Code blocks do not count toward the word cap, and suggestion blocks stay visible outside the fold.
    - Put optional supporting reasoning in `- **Details**:` (up to 150 words, may continue on indented lines, same sentence and prose rules) for root-cause traces, affected callers, or rejected alternatives. Keep `Body` and `Why` self-contained so the comment still reads clearly without opening the fold.
-   - The exporter appends a collapsed `<details>` fold at the end of `draft_comment` containing the `Evidence` detail, optional `Details` prose, the `Repro test` code block, and (for questions) `To settle`. The fold is omitted when all of those are empty.
+   - The exporter appends a collapsed `<details>` fold at the end of `draft_comment` containing `Impact` (from `Why`), the `Evidence` detail, optional `Details` prose, the `Repro test` code block, and (for questions) `To settle`. The fold is omitted when all of those are empty.
    - Keep `description` to one short sentence naming the problem for the dashboard card header; `launch_dashboard.py` does not prepend `**{description}**` onto non-empty `draft_comment` text.
 
 6. **Keep the Review Summary Short**:

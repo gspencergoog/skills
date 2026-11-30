@@ -252,13 +252,15 @@ None.
             )
             self.assertIn("Multibyte diffs exceed", h1["why"])
             self.assertIn("return _byte_len(text) <= max_bytes", h1["suggestion"])
+            h1_visible, _, h1_fold = h1["draft_comment"].partition("\n\n<details>")
             self.assertIn(
                 "`len(text)` counts characters rather than UTF-8 bytes. "
                 "Multibyte diffs exceed `view_file`'s 46,080-byte read cap and truncate.",
-                h1["draft_comment"],
+                h1_visible,
             )
-            self.assertNotIn("**Impact**:", h1["draft_comment"])
-            self.assertIn("```suggestion", h1["draft_comment"])
+            self.assertNotIn("**Impact**:", h1_visible)
+            self.assertIn(f"**Impact**: {h1['why']}", h1_fold)
+            self.assertIn("```suggestion", h1_visible)
 
             self.assertEqual(len(data["questions"]), 1)
             q1 = data["questions"][0]
@@ -276,7 +278,12 @@ None.
                 'If binary diffs contain non-UTF-8 bytes, `encode("utf-8")` raises `UnicodeEncodeError`.',
             )
             self.assertNotIn("**Question**", q1["draft_comment"])
+            self.assertNotIn("**Impact**:", visible)
             self.assertNotIn("**Evidence**", visible)
+            self.assertIn(
+                '**Impact**: If binary diffs contain non-UTF-8 bytes, `encode("utf-8")` raises `UnicodeEncodeError`.',
+                fold,
+            )
             self.assertIn("**Evidence** (`Speculation`)", fold)
             self.assertIn("**To settle**: Check how `git diff`", fold)
             self.assertTrue(q1["draft_comment"].endswith("</details>"))
@@ -542,6 +549,14 @@ Verdict: Minor revisions needed.
             "Flags: none (one Gemini reviewer, tier 1 verification).": "Refactors X.",
             "Refactors Y. Flags in effect: `(none)` (baseline 1-reviewer standard mode). "
             "Overall verdict: **Ready**.": "Refactors Y.",
+            # PR #4396 repro: capitalized Standard, semicolon-separated Focus with parentheticals, Active flags, and lowercase review level.
+            "Refactors Z.\n\n"
+            "Citation audit: 0 checked, 0 dropped.\n"
+            "Flags: Standard (Ring 2: Application / Service Logic); "
+            "`Focus: resource-lifecycle` (folded into `rev-a`).\n"
+            "Verdict: Minor Revisions Needed": "Refactors Z.",
+            "Refactors W. Active flags: `--panel` (Ring 3), `--focus api-surface` (folded into `rev-a`). "
+            "Review level: standard. Verdict: Ready.": "Refactors W.",
         }
         for raw, expected in cases.items():
             with self.subTest(raw=raw):
@@ -693,12 +708,21 @@ Verdict: Minor revisions needed.
         self.assertTrue(comment.endswith("</details>"))
 
     def test_no_fold_without_detail(self):
+        from lint_review import _build_details_block
+
+        self.assertEqual(_build_details_block("Read", "", "", "", "", ""), "")
+
+    def test_fold_includes_impact_even_without_other_details(self):
         text = self._profile_report("Short body.").replace(
             "- **Evidence**: `Read` - example.py:10 returns early",
             "- **Evidence**: `Read`",
         )
         comment = self._export(text)["findings"][0]["draft_comment"]
-        self.assertNotIn("<details>", comment)
+        visible, _, fold = comment.partition("\n\n<details>")
+        self.assertNotIn("**Impact**:", visible)
+        self.assertIn("**Impact**: It breaks.", fold)
+        self.assertNotIn("**Evidence**", fold)
+        self.assertTrue(comment.endswith("</details>"))
 
     def test_summary_keeps_paragraph_breaks(self):
         report_text = """\
@@ -736,8 +760,12 @@ return _byte_len(text) <= max_bytes
 """
         data = self._export(report_text)
         comment = data["findings"][0]["draft_comment"]
-        self.assertEqual(comment.count("46,080-byte read cap"), 1)
-        self.assertNotIn("**Impact**:", comment)
+        visible, _, fold = comment.partition("\n\n<details>")
+        self.assertEqual(visible.count("46,080-byte read cap"), 1)
+        self.assertNotIn("**Impact**:", visible)
+        self.assertIn(
+            "**Impact**: Multibyte diffs exceed the 46,080-byte read cap.", fold
+        )
 
     def test_comment_prose_length_fails(self):
         six_sentences = (
@@ -1011,7 +1039,7 @@ new()
         for body_text in (
             "We should delve into this parser branch.",
             "The parser fails here — and drops the token.",
-            "The system configuration validation pipeline rejects valid input.",
+            "This helper serves as a wrapper around the parser.",
         ):
             with self.subTest(body_text=body_text):
                 bad = f"""\
@@ -1026,6 +1054,46 @@ new()
 """
                 rules = [v.rule for v in check_report(parse_report(bad))]
                 self.assertIn("comment-ai-ism", rules)
+
+    def test_comment_technical_terms_and_noun_phrases_pass(self):
+        report_text = """\
+## Summary
+Verdict: Minor revisions needed.
+
+## Review Comments (Ordered by Severity)
+
+### M1. Technical prose and noun phrases pass
+- **File**: `foo.py`
+- **Line**: `10`
+- **Severity**: `medium`
+- **Evidence**: `Read` - `foo.py:10`
+- **Body**: The dynamic test harness bridge strips leading underscore keys inside the system configuration validation pipeline.
+- **Why**: Callers receive renamed fields.
+"""
+        self.assertEqual(check_report(parse_report(report_text)), [])
+
+    def test_details_long_sentence_allowed(self):
+        long_details = (
+            "During request handling the router copies the incoming tenant header map "
+            "into a fresh dictionary and drops any underscore keys before forwarding "
+            "the payload to the background worker queue for persistence."
+        )  # 34 words, simple structure
+        report_text = f"""\
+## Summary
+Verdict: Minor revisions needed.
+
+## Review Comments (Ordered by Severity)
+
+### M1. Long sentence inside collapsed details
+- **File**: `foo.py`
+- **Line**: `10`
+- **Severity**: `medium`
+- **Evidence**: `Read` - `foo.py:10`
+- **Body**: `route()` drops underscore headers.
+- **Why**: Downstream workers miss metadata.
+- **Details**: {long_details}
+"""
+        self.assertEqual(check_report(parse_report(report_text)), [])
 
     def test_long_suggestion_code_block_ignored_by_prose_length(self):
         long_code = "\n".join(f"    value_{i} = compute_step({i})" for i in range(30))
@@ -1991,6 +2059,35 @@ class TestUsageErrorsAndHelp(unittest.TestCase, _TempWorkspaceMixin):
                     )
                 finally:
                     unreadable.chmod(0o644)
+
+    def test_playbook_slug_resolution(self):
+        worker_report = (
+            CLEAN_REPORT + "\n## Playbook Feedback\nFailure modes checked: 1, 2\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            report = pathlib.Path(tmp) / "worker.md"
+            report.write_text(worker_report, encoding="utf-8")
+
+            code, out, err = self._run_cli(
+                [str(report), "--worker", "--playbook", "trust-boundary-change"]
+            )
+            self.assertEqual(code, 0, msg=f"out={out!r} err={err!r}")
+
+            for bad_slug in ("readme", "unknown-theme-slug"):
+                with self.subTest(bad_slug=bad_slug):
+                    code, _out, err = self._run_cli(
+                        [str(report), "--worker", "--playbook", bad_slug]
+                    )
+                    self.assertEqual(code, 2)
+                    self.assertIn("trust-boundary-change", err)
+
+            for bad_raw in ("README", "../README.md"):
+                with self.subTest(bad_raw=bad_raw):
+                    code, _out, err = self._run_cli(
+                        [str(report), "--worker", "--playbook", bad_raw]
+                    )
+                    self.assertEqual(code, 2)
+                    self.assertIn("not a readable file", err)
 
     def test_help_documents_all_flag_combinations(self):
         code, out, err = self._run_cli(["--help"])

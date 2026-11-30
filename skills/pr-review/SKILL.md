@@ -185,15 +185,17 @@ Follow these steps in order when reviewing a pull request:
      - `output_file`: `<conversation-scratch-dir>/review_decisions.json`
      If the returned `warnings` array lists missing `pr_metadata` fields, fix `pr_meta.json` or the findings file and call `open_pr_review_dashboard` again. If `hosted` is `false`, fall back to Browser Mode below.
    - **Browser Mode (Fallback when MCP tools are unavailable or `hosted: false`)**:
-     Launch `launch_dashboard.py` with `--description-file`:
+     Launch `launch_dashboard.py` with `--description-file` and `--url-file`:
      ```bash
      python3 scripts/launch_dashboard.py \
        --findings-file <conversation-scratch-dir>/review_findings.json \
        --meta-file <conversation-scratch-dir>/pr_meta.json \
        --description-file <conversation-scratch-dir>/pr_description.md \
-       --output-file <conversation-scratch-dir>/review_decisions.json
+       --output-file <conversation-scratch-dir>/review_decisions.json \
+       --url-file <conversation-scratch-dir>/dashboard_url.txt
      ```
      Set `WaitMsBeforeAsync` to `1000` so the server runs in the background.
+     The launcher writes the active URL to `<conversation-scratch-dir>/dashboard_url.txt` (mode `0600`, removed on exit) and prints `DASHBOARD_URL=<url>` (plus any `Alternate URL:` lines) to `stdout`. For persistent LAN access across sessions (such as binding `0.0.0.0`, setting a fixed port, or overriding `--advertise-host`), users can configure `~/.config/review-dashboards/config.json` or `REVIEW_DASHBOARD_*` environment variables (for example `REVIEW_DASHBOARD_HOST=0.0.0.0`). Non-loopback binds protect access with a one-click capability URL (`?token=`) by default unless `--no-auth` is configured.
      If the output shows `Warning: pr_metadata.<field> is missing`, stop the task, fix `pr_meta.json` or the findings file, and relaunch. The dashboard disables Submit until `owner`, `repo`, `pull_number`, and `head_sha` are present.
    - The annotated PR description appears in a formatted Markdown card at the top of the dashboard for reviewer context only (`apply_review.py` never posts it; its text is included only if the user clicks **+ Insert into Review Summary**).
    - Both the Review Summary field and every per-finding comment field provide GitHub-style **Write** and **Preview** tabs (defaulting to **Write**) so the reviewer can switch between editing raw Markdown and previewing rendered Markdown (including GFM pipe tables, LaTeX math, Mermaid diagrams, and ```` ```suggestion ```` blocks).
@@ -201,7 +203,7 @@ Follow these steps in order when reviewing a pull request:
 2. **Emit a Terse Summary in Chat & Wait for Completion**:
    Write a brief summary (about a paragraph) in chat stating what the PR changes, its intent alignment, the overall verdict and finding counts, and that the dashboard is ready, then stop calling tools and go idle. Do **not** paste the full contents of `pr_description.md`, `review_results.md`, or the individual review comments into the chat window, because they are already written to the dashboard files and shown in the dashboard UI.
    - In **Pane Mode**, tell the user the **PR Review** dashboard is open in the side pane (or can be opened from the `open_pr_review_dashboard` tool step's **Open in side pane** button or the AuxPane `+` menu) and wait for a message starting with `Review dashboard submitted` or `Review dashboard aborted`.
-   - In **Browser Mode**, the launcher opens the review UI in the user's browser and waits until they click **"Submit Review to GitHub"** or **"Abort Review"**.
+   - In **Browser Mode**, read `DASHBOARD_URL` from `<conversation-scratch-dir>/dashboard_url.txt` (or the background task's `stdout`). When bound to a non-loopback address or running in a remote or headless session, print the clickable link (and any `Alternate URL` line) in chat so the user can open it from another machine. Otherwise, the launcher opens the review UI in the user's browser and waits until they click **"Submit Review to GitHub"** or **"Abort Review"**.
 3. **Verify Status**:
    - In **Pane Mode**, call `dashboard_status` with the `session` ID: if `status` is `"saved"`, proceed to Step 5; if `status` is `"aborted"`, clean up the temporary workspace and stop without contacting GitHub; if `status` is `"superseded"`, a newer review replaced this session, so stop without contacting GitHub and continue with the newer session.
    - In **Browser Mode**, check the background task exit code: if `0` (saved), proceed to Step 5; if `1` (aborted by user), clean up the temporary workspace and stop without contacting GitHub; if `2` (startup or file validation error), inspect `stderr`, fix the missing or malformed file, and relaunch the dashboard.

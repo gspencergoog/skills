@@ -61,7 +61,7 @@ flowchart LR
    - Map *Competing Paths* where input artifacts pull in incompatible directions.
    - Surface *Blind Spots* omitted across all inputs, such as failure paths or callers.
    - Expose *Implicit Assumptions* that the inputs rely on without proof.
-5. Ask up-front scope questions only when core boundaries, target repositories, or portability rules remain genuinely ambiguous. Render an inline `assumption_ledger` (`genui`) or use your host's question tool to check 2 to 5 inferred facts; otherwise go straight to Phase 2.
+5. Ask up-front scope questions only when core boundaries, target repositories, or portability rules remain genuinely ambiguous. Render an inline `assumption_ledger` (`genui`) or use your host's question tool to check 2 to 5 inferred facts; otherwise go straight to Phase 2. When `--panel` was not passed and an architectural prompt involves a One-Way Door or two genuinely competing paradigms, include a one-line opt-in offer (or `assumption_ledger` item) asking whether to run `--panel` (4-worker unanchored divergence) before Phase 2; never spawn panel workers without explicit approval.
 6. When Phase 1 finds 4 or more baseline metrics sharing one unit (`ms`, `tokens`, `%`, or lines), render a compact inline `Chart` (`height=190`).
 
 ### Phase 2: Diverge and Ask
@@ -85,7 +85,7 @@ Produce a scannable Phase 2 draft (`150` to `250` lines, at most `2,000` words) 
 7. When 2 or more open decisions exist, pair the artifact link with an interactive decision surface instead of trailing prose questions:
    - When `render_a2ui` is available (`a2ui-pane`), read `genui` and call `a2ui_instructions` once per session. Treat named templates (`consequence_cards`, `comparison_matrix`, `decision_batch`) and improvised A2UI Express (`dsl` without `template`, such as axis mixers, `Tabs`, or `Slider` tuners) as co-equal peers.
    - Include a pre-checked review toggle (`runReview` = `true`) on architectural and empirical sessions; omit it for creative ideation.
-   - Add a footer fast-path escape hatch (`Accept remaining defaults and converge now`) kept separate from per-question defaults (see [design_convergence_and_ui.md](references/design_convergence_and_ui.md)).
+   - Add a footer fast-path escape hatch (`Accept remaining defaults and converge now`) on multi-turn `Stepper` decks, custom Express surfaces with unpreselected choices, and Tier 2 or Tier 3 text fallbacks (omit redundant `Convergence pace` items from preselected `decision_batch` forms; see [design_convergence_and_ui.md](references/design_convergence_and_ui.md)).
    - Use `"multipleSelection"` chips or per-axis pickers when options combine into hybrids. For more than 4 deep forks, step through one fork per turn with a `Stepper` Decision Deck (`mode: "pane"`, `replace: true`).
    - When `a2ui-pane` is unavailable, use your host's question tool (`ask_question` or `AskUserQuestion`) or a numbered chat list (`(Recommended)` first), then wait.
 8. Detect premise shifts across turns. When a reply or write-in invalidates an earlier premise, flag affected downstream choices and revisit those forks. Cap resets at 2 strikes before opening a direct tie-breaker surface.
@@ -95,7 +95,7 @@ Produce a scannable Phase 2 draft (`150` to `250` lines, at most `2,000` words) 
 
 Once decisions arrive on an architectural or feature session, update the **same** artifact in place using the Phase 3 skeleton in [design_convergence_and_ui.md](references/design_convergence_and_ui.md):
 
-1. Write directly as the final design without narrating brainstorm history or discarded drafts, and omit empty optional sections instead of writing `"N/A"`.
+1. Write directly as the final design without narrating brainstorm history or discarded drafts, preserve `Goals, Non-Goals & Anti-Goals` from Phase 2, and omit empty optional sections instead of writing `"N/A"`.
 2. Promote the chosen or hybrid design to `Architecture & Component Design` and collapse rejected options into a compact `Alternatives Considered` table (`Option | Summary | Why Not Selected | Revisit If`).
 3. Format `Settled Decisions` with dates and the Rational Decision Formula (*"Because [priority], we chose [design], accepting [downside]"*):
    - Record each answered fork with the priority that drove the choice and the accepted tradeoff.
@@ -112,7 +112,7 @@ Once decisions arrive on an architectural or feature session, update the **same*
    - `Answered in repo` to check in code and fill directly.
    - `Minor (Builder Call)` to settle inline with `[assumed: say otherwise]`.
    - `User Decision` to ask as one focused question.
-7. Run `analyze_prose.py` ([write-prose](../write-prose/SKILL.md)) on the converged artifact and fix any flagged AI-isms, em-dashes, complex sentences, or inline-header list overuse.
+7. Run `analyze_prose.py <artifact> --profile technical` ([write-prose](../write-prose/SKILL.md)) on the converged artifact and fix any flagged AI-isms, em-dashes, complex sentences, or inline-header list overuse.
 8. When `--panel` ran, cancel any backup timer, tear down `panel-*` workers, and delete temporary `<conversation-scratch-dir>/panel_*.md` files upon convergence so `/design-review --post-design` (`des-*`) runs cleanly.
 9. When the review option stays enabled (or the user requests review), invoke [design-review](../design-review/SKILL.md) in `--post-design` mode:
    - Pass a `< 4 KB` `Design Briefing Packet` containing `Spec Path`, `Target Workspace`, `Core Problem & Goal`, `Hard Constraints`, `Explicit Non-Goals`, optional `Anti-Goals`, locked `Settled Decisions`, and optional `Deferred Decisions`.

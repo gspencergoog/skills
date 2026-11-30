@@ -102,7 +102,7 @@ When the user asks to review, audit, or critique an existing document, PR descri
 1. Run the statistical and cognitive complexity analyzer on the target file or stdin (`-`):
 
    ```bash
-   python3 ./scripts/analyze_prose.py <path-to-file | -> [--threshold 5] [--engine auto|stdlib|spacy]
+   python3 ./scripts/analyze_prose.py <path-to-file | -> [--threshold 5] [--engine auto|stdlib|spacy] [--profile general|technical]
    ```
 
 2. Inspect runtime capabilities and output metrics:

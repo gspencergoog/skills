@@ -4,29 +4,53 @@ test_launch_dashboard.py - Unit tests for launch_dashboard.py.
 
 import http.client
 import http.server
+import io
 import json
+import os
 import re
 import shutil
+import socket
+import stat
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
+import urllib.parse
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import ClassVar
+from unittest import mock
 
+from dashboard_net import DashboardNetworkConfig, bind_dashboard_server
 from launch_dashboard import (
     ReviewDashboardHandler,
     find_free_port,
     main,
     normalize_review_data,
     parse_alignment_status,
+    run_dashboard_server,
 )
+
+
+def _isolated_dashboard_env(xdg_dir: Path) -> dict[str, str]:
+    """Return a copy of os.environ without REVIEW_DASHBOARD_* and with an isolated XDG_CONFIG_HOME."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("REVIEW_DASHBOARD_")}
+    env["XDG_CONFIG_HOME"] = str(xdg_dir)
+    return env
 
 
 class TestLaunchDashboard(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.tmp_path = Path(self.temp_dir.name)
+        env_patcher = mock.patch.dict(
+            os.environ,
+            _isolated_dashboard_env(self.tmp_path / "xdg_config"),
+            clear=True,
+        )
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
 
         self.findings_file = self.tmp_path / "findings.json"
         self.output_file = self.tmp_path / "decisions.json"
@@ -307,9 +331,6 @@ class TestLaunchDashboard(unittest.TestCase):
             "## Intent Alignment: Matches Stated Purpose\n\nBody.", encoding="utf-8"
         )
 
-        import io
-        from contextlib import redirect_stdout
-
         buf = io.StringIO()
         with redirect_stdout(buf):
             rc = main(
@@ -341,6 +362,535 @@ class TestLaunchDashboard(unittest.TestCase):
             ]
         )
         self.assertEqual(rc, 2)
+
+
+class TestLaunchDashboardLAN(unittest.TestCase):
+    """Integration tests for LAN binding, capability-URL auth, and hardened HTTP handling."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.temp_dir.name)
+        self.xdg_dir = self.tmp_path / "xdg_config"
+        env_patcher = mock.patch.dict(
+            os.environ,
+            _isolated_dashboard_env(self.xdg_dir),
+            clear=True,
+        )
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        self.addCleanup(self.temp_dir.cleanup)
+
+        self.findings_file = self.tmp_path / "findings.json"
+        self.output_file = self.tmp_path / "decisions.json"
+        self.template_file = self.tmp_path / "dashboard.html"
+
+        self.test_findings = {
+            "pr_metadata": {
+                "owner": "octocat",
+                "repo": "hello-world",
+                "pull_number": 42,
+                "head_sha": "pinned_sha_123",
+                "title": "Add LAN support",
+                "author": "octocat",
+            },
+            "findings": [
+                {
+                    "id": "f1",
+                    "file_path": "lib/net.py",
+                    "line_start": 10,
+                    "line_end": 12,
+                    "description": "Unchecked null",
+                    "approved": True,
+                    "draft_comment": "Check null",
+                }
+            ],
+        }
+        self.findings_file.write_text(json.dumps(self.test_findings), encoding="utf-8")
+        self.template_file.write_text(
+            '<html><body>const REVIEW_TOKEN = /* __REVIEW_TOKEN__ */ ""; /* __INITIAL_DATA__ */ null</body></html>',
+            encoding="utf-8",
+        )
+
+    def _attach_paths(self, server) -> None:
+        server.findings_file = self.findings_file
+        server.output_file = self.output_file
+        server.html_template_path = self.template_file
+        server.meta_file = None
+        server.description_file = None
+
+    def test_dump_json_ignores_malformed_network_config(self):
+        cfg_path = self.xdg_dir / "review-dashboards" / "config.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text("{not valid json", encoding="utf-8")
+        os.environ["REVIEW_DASHBOARD_PORT"] = "not-a-port"
+        os.environ["REVIEW_DASHBOARD_AUTH"] = "bogus"
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            rc = main(
+                [
+                    "--dump-json",
+                    "--findings-file",
+                    str(self.findings_file),
+                    "--output-file",
+                    str(self.output_file),
+                ]
+            )
+        self.assertEqual(rc, 0)
+        dumped = json.loads(out_buf.getvalue())
+        self.assertEqual(dumped["pr_metadata"]["pull_number"], 42)
+
+        # Serving mode must fail fast with exit code 2 on the same malformed config.
+        err_serving = io.StringIO()
+        with redirect_stderr(err_serving):
+            rc_serving = main(
+                [
+                    "--findings-file",
+                    str(self.findings_file),
+                    "--output-file",
+                    str(self.output_file),
+                ]
+            )
+        self.assertEqual(rc_serving, 2)
+        self.assertIn("Error:", err_serving.getvalue())
+
+    def test_non_loopback_get_root_403_without_token_or_cookie(self):
+        config = DashboardNetworkConfig(
+            bind_host="0.0.0.0",
+            port=0,
+            advertise_host="devbox.local",
+            require_auth=True,
+            open_browser=False,
+        )
+        token = "lan-secret-token"
+        with bind_dashboard_server(
+            config, ReviewDashboardHandler, token, stderr=io.StringIO()
+        ) as bound:
+            self._attach_paths(bound.server)
+            port = bound.server.server_port
+            self.assertEqual(
+                bound.primary_url, f"http://devbox.local:{port}/?token={token}"
+            )
+            self.assertNotIn("0.0.0.0", bound.primary_url)
+
+            thread = threading.Thread(target=bound.server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                # 1. GET / without token or cookie returns 403 and leaks nothing
+                conn = http.client.HTTPConnection("127.0.0.1", port)
+                conn.request("GET", "/", headers={"Host": f"devbox.local:{port}"})
+                resp = conn.getresponse()
+                body = resp.read().decode("utf-8")
+                self.assertEqual(resp.status, 403)
+                self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+                self.assertNotIn(token, body)
+                self.assertNotIn("Unchecked null", body)
+                self.assertNotIn("<html>", body)
+                conn.close()
+
+                # 2. GET /?token=wrong returns 403 and leaks nothing
+                conn = http.client.HTTPConnection("127.0.0.1", port)
+                conn.request(
+                    "GET",
+                    "/?token=wrong-token",
+                    headers={"Host": f"devbox.local:{port}"},
+                )
+                resp = conn.getresponse()
+                body = resp.read().decode("utf-8")
+                self.assertEqual(resp.status, 403)
+                self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+                self.assertNotIn(token, body)
+                self.assertNotIn("Unchecked null", body)
+                conn.close()
+
+                # 3. GET /api/findings without session cookie returns 403 even with header token
+                conn = http.client.HTTPConnection("127.0.0.1", port)
+                conn.request(
+                    "GET",
+                    "/api/findings",
+                    headers={
+                        "Host": f"devbox.local:{port}",
+                        "X-Review-Token": token,
+                    },
+                )
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 403)
+                conn.close()
+            finally:
+                bound.server.shutdown()
+                thread.join(timeout=2.0)
+
+    def test_non_loopback_capability_url_303_sets_lax_cookie_and_allows_save(self):
+        url_file = self.tmp_path / "dashboard_url.txt"
+        config = DashboardNetworkConfig(
+            bind_host="0.0.0.0",
+            port=0,
+            advertise_host="devbox.local",
+            require_auth=True,
+            open_browser=False,
+        )
+        result_holder: dict[str, int] = {}
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+
+        def _run() -> None:
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                result_holder["rc"] = run_dashboard_server(
+                    findings_file=self.findings_file,
+                    output_file=self.output_file,
+                    html_template_path=self.template_file,
+                    network_config=config,
+                    url_file=url_file,
+                )
+
+        server_thread = threading.Thread(target=_run, daemon=True)
+        server_thread.start()
+
+        deadline = time.monotonic() + 5.0
+        primary_url = ""
+        while time.monotonic() < deadline:
+            if url_file.is_file():
+                text = url_file.read_text(encoding="utf-8").strip()
+                if text:
+                    primary_url = text
+                    break
+            time.sleep(0.02)
+
+        self.assertTrue(primary_url, "url_file was not populated in time")
+        self.assertEqual(stat.S_IMODE(url_file.stat().st_mode), 0o600)
+
+        parsed = urllib.parse.urlsplit(primary_url)
+        self.assertEqual(parsed.hostname, "devbox.local")
+        port = parsed.port
+        self.assertIsNotNone(port)
+        token = urllib.parse.parse_qs(parsed.query)["token"][0]
+        self.assertTrue(token)
+
+        # 1. Capability URL exchanges ?token= for 303 redirect + HttpOnly SameSite=Lax cookie
+        conn = http.client.HTTPConnection("127.0.0.1", port)
+        conn.request(
+            "GET",
+            f"/?token={token}",
+            headers={"Host": f"devbox.local:{port}"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        self.assertEqual(resp.status, 303)
+        self.assertEqual(resp.getheader("Location"), "/")
+        self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+        set_cookie = resp.getheader("Set-Cookie") or ""
+        self.assertIn(f"review_dashboard_session_{port}={token}", set_cookie)
+        self.assertIn("HttpOnly", set_cookie)
+        self.assertIn("SameSite=Lax", set_cookie)
+        self.assertNotIn("SameSite=Strict", set_cookie)
+        self.assertIn("Path=/", set_cookie)
+        conn.close()
+
+        cookie_pair = set_cookie.split(";", 1)[0]
+
+        # 2. Follow redirect to GET / with cookie -> 200 HTML with injected token
+        conn = http.client.HTTPConnection("127.0.0.1", port)
+        conn.request(
+            "GET",
+            "/",
+            headers={
+                "Host": f"devbox.local:{port}",
+                "Cookie": cookie_pair,
+            },
+        )
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+        self.assertIn(json.dumps(token), body)
+        self.assertIn("Unchecked null", body)
+        conn.close()
+
+        # 3. POST /api/save with cookie + X-Review-Token + matching Origin -> 200 & clean exit 0
+        payload = {
+            "owner": "spoofed",
+            "repo": "spoofed",
+            "pull_number": 999,
+            "head_sha": "spoofed",
+            "verdict": "APPROVE",
+            "summary_comment": "Looks good over LAN",
+            "findings": [],
+        }
+        conn = http.client.HTTPConnection("127.0.0.1", port)
+        conn.request(
+            "POST",
+            "/api/save",
+            json.dumps(payload),
+            headers={
+                "Host": f"devbox.local:{port}",
+                "Origin": f"http://devbox.local:{port}",
+                "Cookie": cookie_pair,
+                "X-Review-Token": token,
+                "Content-Type": "application/json",
+            },
+        )
+        resp = conn.getresponse()
+        save_res = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(save_res["status"], "ok")
+        conn.close()
+
+        server_thread.join(timeout=5.0)
+        self.assertFalse(server_thread.is_alive())
+        self.assertEqual(result_holder.get("rc"), 0)
+        self.assertFalse(url_file.exists())
+        self.assertIn(f"DASHBOARD_URL={primary_url}", out_buf.getvalue())
+
+        saved = json.loads(self.output_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["owner"], "octocat")
+        self.assertEqual(saved["repo"], "hello-world")
+        self.assertEqual(saved["pull_number"], 42)
+        self.assertEqual(saved["head_sha"], "pinned_sha_123")
+        self.assertEqual(saved["verdict"], "APPROVE")
+
+    def test_non_loopback_no_auth_warns_and_keeps_host_origin_guards(self):
+        config = DashboardNetworkConfig(
+            bind_host="0.0.0.0",
+            port=0,
+            advertise_host="devbox.local",
+            require_auth=False,
+            open_browser=False,
+        )
+        token = "no-auth-csrf-token"
+        err_buf = io.StringIO()
+        with bind_dashboard_server(
+            config, ReviewDashboardHandler, token, stderr=err_buf
+        ) as bound:
+            self._attach_paths(bound.server)
+            port = bound.server.server_port
+            self.assertEqual(bound.primary_url, f"http://devbox.local:{port}/")
+            self.assertIn(
+                "Warning: serving unauthenticated over non-loopback address",
+                err_buf.getvalue(),
+            )
+
+            thread = threading.Thread(target=bound.server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                # 1. GET / succeeds without token or cookie when --no-auth is set
+                conn = http.client.HTTPConnection("127.0.0.1", port)
+                conn.request("GET", "/", headers={"Host": f"devbox.local:{port}"})
+                resp = conn.getresponse()
+                body = resp.read().decode("utf-8")
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+                self.assertIn(json.dumps(token), body)
+                conn.close()
+
+                # 2. Bad Host header is still rejected with 403
+                conn = http.client.HTTPConnection("127.0.0.1", port)
+                conn.request("GET", "/", headers={"Host": f"evil.example:{port}"})
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 403)
+                conn.close()
+
+                # 3. Cross-origin Origin header is still rejected with 403
+                conn = http.client.HTTPConnection("127.0.0.1", port)
+                conn.request(
+                    "POST",
+                    "/api/save",
+                    json.dumps({"verdict": "COMMENT", "findings": []}),
+                    headers={
+                        "Host": f"devbox.local:{port}",
+                        "Origin": f"http://evil.example:{port}",
+                        "X-Review-Token": token,
+                    },
+                )
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 403)
+                conn.close()
+
+                # 4. Missing X-Review-Token is still rejected with 403
+                conn = http.client.HTTPConnection("127.0.0.1", port)
+                conn.request(
+                    "POST",
+                    "/api/save",
+                    json.dumps({"verdict": "COMMENT", "findings": []}),
+                    headers={
+                        "Host": f"devbox.local:{port}",
+                        "Origin": f"http://devbox.local:{port}",
+                    },
+                )
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 403)
+                conn.close()
+
+                # 5. Valid Host + Origin + X-Review-Token allows /api/abort without cookie
+                conn = http.client.HTTPConnection("127.0.0.1", port)
+                conn.request(
+                    "POST",
+                    "/api/abort",
+                    headers={
+                        "Host": f"devbox.local:{port}",
+                        "Origin": f"http://devbox.local:{port}",
+                        "X-Review-Token": token,
+                    },
+                )
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(bound.server.shutdown_event.wait(timeout=2.0))
+                self.assertEqual(bound.server.exit_status, 1)
+                conn.close()
+            finally:
+                bound.server.shutdown()
+                thread.join(timeout=2.0)
+
+    def test_post_invalid_and_oversized_content_length(self):
+        config = DashboardNetworkConfig(
+            bind_host="127.0.0.1",
+            port=0,
+            require_auth=True,
+            open_browser=False,
+        )
+        token = "bounds-check-token"
+        with bind_dashboard_server(
+            config, ReviewDashboardHandler, token, stderr=io.StringIO()
+        ) as bound:
+            self._attach_paths(bound.server)
+            port = bound.server.server_port
+            thread = threading.Thread(target=bound.server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                cases = [
+                    ("abc", 400),
+                    ("-5", 400),
+                    ("20000000", 413),
+                ]
+                for raw_len, expected_status in cases:
+                    conn = http.client.HTTPConnection("127.0.0.1", port)
+                    conn.putrequest("POST", "/api/save")
+                    conn.putheader("Host", f"127.0.0.1:{port}")
+                    conn.putheader("X-Review-Token", token)
+                    conn.putheader("Content-Length", raw_len)
+                    conn.endheaders()
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(
+                        resp.status,
+                        expected_status,
+                        f"Content-Length={raw_len!r} should return {expected_status}",
+                    )
+                    conn.close()
+            finally:
+                bound.server.shutdown()
+                thread.join(timeout=2.0)
+
+    def test_concurrent_save_writes_atomically(self):
+        config = DashboardNetworkConfig(
+            bind_host="127.0.0.1",
+            port=0,
+            require_auth=True,
+            open_browser=False,
+        )
+        token = "concurrent-save-token"
+        worker_count = 8
+        barrier = threading.Barrier(worker_count)
+        statuses: list[int] = []
+        status_lock = threading.Lock()
+
+        with bind_dashboard_server(
+            config, ReviewDashboardHandler, token, stderr=io.StringIO()
+        ) as bound:
+            self._attach_paths(bound.server)
+            port = bound.server.server_port
+            server_thread = threading.Thread(
+                target=bound.server.serve_forever, daemon=True
+            )
+            server_thread.start()
+
+            def _post_save(idx: int) -> None:
+                payload = json.dumps(
+                    {
+                        "owner": f"spoof-{idx}",
+                        "verdict": "COMMENT",
+                        "summary_comment": f"batch-{idx}",
+                        "findings": [
+                            {
+                                "id": f"f{idx}",
+                                "approved": True,
+                                "draft_comment": f"body-{idx}-" + ("x" * 2048),
+                            }
+                        ],
+                    }
+                )
+                barrier.wait(timeout=5.0)
+                conn = http.client.HTTPConnection("127.0.0.1", port)
+                conn.request(
+                    "POST",
+                    "/api/save",
+                    payload,
+                    headers={
+                        "Host": f"127.0.0.1:{port}",
+                        "X-Review-Token": token,
+                        "Content-Type": "application/json",
+                    },
+                )
+                resp = conn.getresponse()
+                resp.read()
+                with status_lock:
+                    statuses.append(resp.status)
+                conn.close()
+
+            try:
+                workers = [
+                    threading.Thread(target=_post_save, args=(i,))
+                    for i in range(worker_count)
+                ]
+                for w in workers:
+                    w.start()
+                for w in workers:
+                    w.join(timeout=10.0)
+                    self.assertFalse(w.is_alive())
+            finally:
+                bound.server.shutdown()
+                server_thread.join(timeout=2.0)
+
+            self.assertEqual(statuses, [200] * worker_count)
+            self.assertTrue(bound.server.shutdown_event.wait(timeout=2.0))
+            self.assertEqual(bound.server.exit_status, 0)
+
+        saved = json.loads(self.output_file.read_text(encoding="utf-8"))
+        self.assertIn(
+            saved["summary_comment"], {f"batch-{i}" for i in range(worker_count)}
+        )
+        self.assertEqual(saved["owner"], "octocat")
+        self.assertEqual(saved["repo"], "hello-world")
+        self.assertEqual(saved["pull_number"], 42)
+        self.assertEqual(saved["head_sha"], "pinned_sha_123")
+        leftover_tmps = list(self.output_file.parent.glob("*.tmp"))
+        self.assertEqual(leftover_tmps, [])
+
+    def test_bind_port_conflict_returns_exit_code_2(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as blocker:
+            blocker.bind(("127.0.0.1", 0))
+            blocker.listen(1)
+            busy_port = blocker.getsockname()[1]
+
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = run_dashboard_server(
+                    findings_file=self.findings_file,
+                    output_file=self.output_file,
+                    html_template_path=self.template_file,
+                    network_config=DashboardNetworkConfig(
+                        bind_host="127.0.0.1",
+                        port=busy_port,
+                        open_browser=False,
+                    ),
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("--port 0", err_buf.getvalue())
 
 
 class TestNormalizeReviewData(unittest.TestCase):

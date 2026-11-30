@@ -181,7 +181,7 @@ Audit and combine the refined comments into the final output following [synthesi
   python3 <skill-dir>/scripts/lint_review.py <artifact-dir>/review_results.md \
     --workspace <checkout> [--diff-dir "$diff_dir"] [--export-json <export-path>]
   ```
-  When `--json [<path>]` is active, `<export-path>` defaults to `<artifact-dir>/review_results.json` (`pr-review` passes `<conversation-scratch-dir>/review_results.json`). Visible comment prose caps at 120 words / 6 sentences (`--comment-profile pr` uses the same 120 / 6 cap and folds `Evidence`, `Details`, `Repro test`, and `To settle` into `<details>`). Fix any reported structure, severity-cap, grounding (`anchor-file-missing`, `anchor-line-out-of-bounds`, `anchor-line-unchanged`, `evidence-quote-mismatch`), `comment-*` prose, `suggestion-single-fence` (move regression tests to `- **Repro test**:`), or `playbook-feedback-leaked` errors and rerun until exit `0`. Never print the full review in chat.
+  When `--json [<path>]` is active, `<export-path>` defaults to `<artifact-dir>/review_results.json` (`pr-review` passes `<conversation-scratch-dir>/review_results.json`). Visible comment prose caps at 120 words / 6 sentences (`--comment-profile pr` uses the same 120 / 6 cap and folds `Impact`, `Evidence`, `Details`, `Repro test`, and `To settle` into `<details>`). Fix any reported structure, severity-cap, grounding (`anchor-file-missing`, `anchor-line-out-of-bounds`, `anchor-line-unchanged`, `evidence-quote-mismatch`), `comment-*` prose, `suggestion-single-fence` (move regression tests to `- **Repro test**:`), or `playbook-feedback-leaked` errors and rerun until exit `0`. Never print the full review in chat.
 
 ### Step 5b: Playbook Learning
 

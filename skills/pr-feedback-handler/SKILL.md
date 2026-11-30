@@ -127,7 +127,9 @@ ______________________________________________________________________
        --mode auto
      ```
 
-     The server writes its bound URL to `<conversation-scratch-directory>/dashboard_url.txt` and outputs `DASHBOARD_URL=http://localhost:<port>/`. View `dashboard_url.txt` to find the exact URL to present to the user.
+     The server writes its bound URL to `<conversation-scratch-directory>/dashboard_url.txt` (mode `0600`, or the path passed to `--url-file`) and prints `DASHBOARD_URL=<url>` (plus any `Alternate URL:` lines when bound to a wildcard address) on `stdout`. Read `dashboard_url.txt` or `DASHBOARD_URL=` from `stdout` and print the exact URL as a clickable link in chat when running over LAN or in a remote/headless session (preserving any `?token=` query parameter used for one-click LAN capability-URL authentication).
+
+     By default the server binds `127.0.0.1` on an ephemeral port. Users who want LAN access without repeating flags can pass `--host 0.0.0.0` (with optional `--port`, `--advertise-host`, `--advertise-mode hostname|ip`, `--no-auth`, or `--browser` / `--no-browser`), set `REVIEW_DASHBOARD_*` environment variables (`REVIEW_DASHBOARD_HOST`, `REVIEW_DASHBOARD_PORT`, `REVIEW_DASHBOARD_ADVERTISE_HOST`, `REVIEW_DASHBOARD_ADVERTISE_MODE`, `REVIEW_DASHBOARD_AUTH`, `REVIEW_DASHBOARD_BROWSER`, `REVIEW_DASHBOARD_CONFIG`), or persist defaults in `~/.config/review-dashboards/config.json` (`{"version": 1, "host": "0.0.0.0", "port": 0}`). Non-loopback bindings require capability-URL cookie auth by default (`--no-auth` disables it with a stderr warning while keeping host, origin, and token header checks active).
 
    - **Auto-Approve Mode (Headless)**: When invoked with `--auto` or `--auto-approve` (e.g. `/pr-feedback-handler --auto`), bypass the web server and browser completely:
 

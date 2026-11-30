@@ -78,6 +78,11 @@ BANNED_WORDS = [
     "harness",
 ]
 
+VALID_PROFILES: tuple[str, ...] = ("general", "technical")
+TECHNICAL_EXEMPT_BANNED_WORDS: frozenset[str] = frozenset(
+    {"dynamic", "underscore", "harness", "bridge"}
+)
+
 BANNED_PHRASES = [
     ("serves as", r"\bserves as\b"),
     ("stands as", r"\bstands as\b"),
@@ -712,6 +717,62 @@ _FINITE_VERBS_SET = frozenset(
         "writes",
         "yield",
         "yields",
+        "abort",
+        "aborts",
+        "bound",
+        "bounds",
+        "break",
+        "breaks",
+        "cap",
+        "caps",
+        "clutter",
+        "clutters",
+        "crash",
+        "crashes",
+        "cross",
+        "crosses",
+        "cut",
+        "cuts",
+        "deduplicate",
+        "deduplicates",
+        "degrade",
+        "degrades",
+        "destroy",
+        "destroys",
+        "exit",
+        "exits",
+        "fall",
+        "fell",
+        "fire",
+        "fires",
+        "gate",
+        "gates",
+        "inherit",
+        "inherits",
+        "invite",
+        "invites",
+        "lose",
+        "loses",
+        "mislead",
+        "misleads",
+        "miss",
+        "misses",
+        "overwrite",
+        "overwrites",
+        "risk",
+        "risks",
+        "say",
+        "says",
+        "target",
+        "targets",
+        "teach",
+        "teaches",
+        "transmit",
+        "transmits",
+        "live",
+        "lives",
+        "lower",
+        "lowers",
     }
 )
 
@@ -727,12 +788,14 @@ _NON_NOUN_CLUSTER_WORDS = _FINITE_VERBS_SET | frozenset(
         "almost",
         "alone",
         "along",
+        "alongside",
         "already",
         "also",
         "alter",
         "alters",
         "although",
         "always",
+        "amid",
         "among",
         "an",
         "and",
@@ -787,6 +850,7 @@ _NON_NOUN_CLUSTER_WORDS = _FINITE_VERBS_SET | frozenset(
         "deep",
         "dense",
         "dependent",
+        "despite",
         "different",
         "difficult",
         "direct",
@@ -798,6 +862,7 @@ _NON_NOUN_CLUSTER_WORDS = _FINITE_VERBS_SET | frozenset(
         "dual",
         "due",
         "during",
+        "versus",
         "each",
         "early",
         "easier",
@@ -944,7 +1009,6 @@ _NON_NOUN_CLUSTER_WORDS = _FINITE_VERBS_SET | frozenset(
         "limited",
         "linear",
         "little",
-        "live",
         "local",
         "logical",
         "long",
@@ -953,7 +1017,6 @@ _NON_NOUN_CLUSTER_WORDS = _FINITE_VERBS_SET | frozenset(
         "loose",
         "lost",
         "low",
-        "lower",
         "lowest",
         "main",
         "major",
@@ -1754,6 +1817,8 @@ def _is_likely_noun_token(word: str, prev: str | None = None) -> bool:
     """Heuristically determines whether `word` can act as a noun in a noun cluster."""
     if prose_lexicon.is_code_or_identifier(word):
         return False
+    if word.lower().endswith(("'s", "\u2019s")):
+        return False
     low = word.lower().strip("'-")
     if len(low) <= 2 or low in _NON_NOUN_CLUSTER_WORDS:
         return False
@@ -2501,6 +2566,7 @@ def _scan_line_classic_violations(
     cleaned_line: str,
     stripped: str,
     line_idx: int,
+    active_banned_words: tuple[str, ...],
     compiled_phrases: list[tuple[str, re.Pattern[str]]],
     banned_matches: list[dict[str, Any]],
     banned_phrase_matches: list[dict[str, Any]],
@@ -2511,7 +2577,7 @@ def _scan_line_classic_violations(
     """Scans a line for classic banned words, phrases, punctuation, and bullet headers."""
     snippet = stripped[:90]
     line_words = _WORD_RE.findall(cleaned_line.lower())
-    for bw in BANNED_WORDS:
+    for bw in active_banned_words:
         if bw in line_words:
             banned_matches.append(
                 {
@@ -2630,6 +2696,7 @@ def _scan_document_lines(
     start_idx: int,
     wordfreq_mod: Any,
     spacy_nlp: Any,
+    profile: str = "general",
 ) -> dict[str, Any]:
     """Runs all line-level and document-wide lexical and formatting scanners."""
     banned_matches: list[dict[str, Any]] = []
@@ -2647,6 +2714,11 @@ def _scan_document_lines(
     total_bullets = 0
     in_code_block = False
 
+    active_banned_words = tuple(
+        bw
+        for bw in BANNED_WORDS
+        if profile != "technical" or bw not in TECHNICAL_EXEMPT_BANNED_WORDS
+    )
     compiled_phrases = [
         (label, re.compile(pattern, re.IGNORECASE)) for label, pattern in BANNED_PHRASES
     ]
@@ -2668,6 +2740,7 @@ def _scan_document_lines(
             cleaned_line,
             stripped,
             line_idx,
+            active_banned_words,
             compiled_phrases,
             banned_matches,
             banned_phrase_matches,
@@ -2730,8 +2803,12 @@ def analyze_prose(
     complexity_threshold: int = 5,
     engine: str = "auto",
     text: str | None = None,
+    profile: str = "general",
 ) -> dict[str, Any]:
     """Analyzes a Markdown file, text string, or stdin (`'-'`) for prose quality."""
+    if profile not in VALID_PROFILES:
+        valid = ", ".join(VALID_PROFILES)
+        raise ValueError(f"Unknown profile {profile!r}; expected one of: {valid}")
     lines, err = _read_input_lines(file_path, text)
     if err is not None or lines is None:
         return {"error": err or f"File not found: {file_path}"}
@@ -2751,7 +2828,9 @@ def analyze_prose(
         sentences_with_lines, complexity_threshold, spacy_nlp
     )
     para_s_counts, para_w_counts, long_paragraphs = _compute_paragraph_stats(paragraphs)
-    scan = _scan_document_lines(lines, start_idx, wordfreq_mod, spacy_nlp)
+    scan = _scan_document_lines(
+        lines, start_idx, wordfreq_mod, spacy_nlp, profile=profile
+    )
 
     return {
         "file_path": reported_path,
@@ -2817,6 +2896,12 @@ def _parse_cli_args(argv: list[str]) -> argparse.Namespace:
         default="auto",
         help="NLP parser engine to use (default: auto).",
     )
+    parser.add_argument(
+        "--profile",
+        choices=VALID_PROFILES,
+        default="general",
+        help="Lexicon profile: general (default) or technical.",
+    )
     return parser.parse_args(argv)
 
 
@@ -2835,5 +2920,6 @@ if __name__ == "__main__":
         target_path,
         complexity_threshold=args.threshold,
         engine=args.engine,
+        profile=args.profile,
     )
     print(json.dumps(result, indent=2))

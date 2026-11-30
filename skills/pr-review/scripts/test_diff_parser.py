@@ -471,6 +471,8 @@ await client.send();
             )
             self.assertEqual(len(pass1["findings"]), 2)
             self.assertNotIn("questions", pass1)
+            self.assertIn("**Impact**: Requests finish prematurely.", pass1["findings"][0]["draft_comment"])
+            self.assertIn("**Impact**: May hang on slow network.", pass1["findings"][1]["draft_comment"])
 
             # Pass 2 (as happens in launch_dashboard)
             pass2 = normalize_findings_payload(pass1)
@@ -480,6 +482,18 @@ await client.send();
                 pass2["review_summary"]["overview"],
                 "Reviewed 2 files. Overall structure is solid.",
             )
+
+    def test_clean_overview_strips_complex_flags_lines(self):
+        from diff_parser import _clean_overview_text
+
+        raw = (
+            "Core routing is sound.\n\n"
+            "Citation audit: 0 checked, 0 dropped.\n"
+            "Flags: Standard (Ring 2: Application / Service Logic); "
+            "`Focus: resource-lifecycle` (folded into `rev-a`).\n"
+            "Verdict: Minor Revisions Needed"
+        )
+        self.assertEqual(_clean_overview_text(raw), "Core routing is sound.")
 
     def test_normalize_findings_payload_strips_ring_security_gate_and_file_links(self):
         raw = {

@@ -80,7 +80,7 @@ When the prompt includes a **Focus Priority** block, you are still a general or 
 - Read the named playbook before the diff and test the theme hypotheses first.
 - Then complete your full mandate. The theme sets the order of work; it never narrows what you report.
 - Your read budget outside the diff and listed context is 35 files instead of 25.
-- Do not add `- **Focus**:` fields or a `## Playbook Feedback` section.
+- Tag findings derived from the theme with ``- **Focus**: `<theme-id>` ``, record checked failure modes in a tier-bearing `## Checked and Found Clean` bullet, and do not add a `## Playbook Feedback` section.
 
 ## Fast Mode Micro-Passes
 
@@ -129,7 +129,7 @@ Before returning your findings, run this self-critique and falsification pass:
 - Drop API findings that demand refactoring untouched legacy code outside the diff or adding speculative design patterns (builders, factories) without concrete cognitive complexity. Prefer the module's established local idioms over canonical ideals. File a flaw in existing code outside the diff as a Question only when it settles whether the change is safe; otherwise drop it.
 - Hardcoded strings or numbers, log messages, docstrings, suppressed warnings or TODOs, and typos are usually `low`. Test-file findings are `low` unless they show a real coverage gap; a gap that a mutation run proves (`Executed`) may be `high`.
 - When the same defect pattern appears at 3 or more sites, file one finding at the strongest site and list the other sites in its `Details` as `Other occurrences: path:line, path:line`.
-- Keep each finding's combined comment prose (`Body` + `Why` + unfenced `Suggestion`) to at most 120 words and 6 sentences. Keep every sentence to at most 30 words and cognitive complexity $\text{PCC} \le 5$, with zero banned AI words, em-dashes, or 4-noun clusters.
+- Keep each finding's visible comment prose (`Body` + `Why` + unfenced `Suggestion`) to at most 120 words and 6 sentences, with every sentence at most 30 words. Keep optional `Details` to at most 150 words (the 30-word per-sentence cap does not apply inside `Details`). Keep cognitive complexity $\text{PCC} \le 5$ everywhere, with zero banned AI words/phrases or em-dashes (technical words `dynamic`, `underscore`, `harness`, and `bridge` are allowed).
 
 Drop these findings even when every cited line is real:
 

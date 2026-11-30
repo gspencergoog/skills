@@ -58,6 +58,10 @@ PUBLIC_MANIFEST_NAMES = frozenset(
     }
 )
 
+MAX_COMPLEXITY_HOTSPOTS = 20
+MAX_CC_BISECT_CALLS = 20
+_CC_TIMEOUT_SECONDS = 30
+
 ONE_WAY_DOOR_PATTERNS: tuple[tuple[str, str], ...] = (
     (
         "persisted-schema",
@@ -65,7 +69,7 @@ ONE_WAY_DOOR_PATTERNS: tuple[tuple[str, str], ...] = (
     ),
     (
         "wire-protocol",
-        r"\b(?:protobuf|json-rpc|json\s+schema|wire\s+(?:format|envelope|protocol)|websocket|sse)\b",
+        r"\b(?:protobuf|json-rpc|wire\s+(?:format|envelope|protocol)|websocket|sse|openapi|graphql\s+schema)\b",
     ),
     (
         "public-contract",
@@ -73,7 +77,7 @@ ONE_WAY_DOOR_PATTERNS: tuple[tuple[str, str], ...] = (
     ),
     (
         "trust-boundary",
-        r"\b(?:trust\s+boundary|authentication|authorization|credential|sandbox|csrf|csp)\b",
+        r"\b(?:trust\s+boundary|authentication|authorization|credential|sandbox\s+(?:boundary|escape|isolation|policy)|csrf|csp)\b",
     ),
     (
         "cross-repo-split",
@@ -90,6 +94,10 @@ _DECISION_LINE_RE = re.compile(
 _ASSUMED_TAG_RE = re.compile(r"\[assumed(?::[^\]]*)?\]", re.IGNORECASE)
 _DEFERRED_HEADING_RE = re.compile(
     r"^(?P<hashes>#{2,3})\s+Deferred\s+Decisions\b", re.IGNORECASE
+)
+_EXCLUDED_DOOR_HEADING_RE = re.compile(
+    r"^(?P<hashes>#{2,3})\s+(?:(?:Explicit\s+)?Non-Goals|Anti-Goals|Deferred\s+Decisions)\b",
+    re.IGNORECASE,
 )
 _ATX_HEADING_RE = re.compile(r"^(?P<hashes>#{1,6})\s+")
 _BULLET_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+(?P<text>.+)$")
@@ -228,6 +236,35 @@ def _has_public_surface_file(files: Sequence[Path]) -> bool:
     return False
 
 
+def _next_excluded_door_level(line: str, active_level: int) -> int | None:
+    """Returns updated excluded-section heading level if line is a heading, else None."""
+    heading = _ATX_HEADING_RE.match(line)
+    if not heading:
+        return None
+    excluded = _EXCLUDED_DOOR_HEADING_RE.match(line)
+    if excluded:
+        return len(excluded.group("hashes"))
+    if active_level and len(heading.group("hashes")) <= active_level:
+        return 0
+    return active_level
+
+
+def _strip_non_normative_markdown(text: str) -> str:
+    """Strips fenced code blocks and Non-Goals, Anti-Goals, and Deferred Decisions."""
+    kept: list[str] = []
+    active_level = 0
+    for line in _iter_non_fenced_lines(text.splitlines()):
+        next_level = _next_excluded_door_level(line, active_level)
+        if next_level is not None:
+            active_level = next_level
+            if active_level == 0:
+                kept.append(line)
+            continue
+        if not active_level:
+            kept.append(line)
+    return "\n".join(kept)
+
+
 def classify_door_reversibility(
     text: str,
     substantive_lines: int,
@@ -243,7 +280,10 @@ def classify_door_reversibility(
     Returns:
         A DoorClassification with matched signals and recommended flags.
     """
-    signals = [name for name, regex in _COMPILED_DOOR_PATTERNS if regex.search(text)]
+    normative_text = _strip_non_normative_markdown(text)
+    signals = [
+        name for name, regex in _COMPILED_DOOR_PATTERNS if regex.search(normative_text)
+    ]
     if is_code_public_surface and "public-contract" not in signals:
         signals.append("public-contract")
     if substantive_lines > 400:
@@ -341,6 +381,55 @@ def _resolve_single_link_row(
     if anchor and t_path in slugs_by_file and anchor not in slugs_by_file[t_path]:
         return _broken_entry(row, "broken_anchor")
     return None
+
+
+def _candidate_link_paths(row: dict[str, Any], repo_root: Path) -> list[Path]:
+    """Builds candidate filesystem paths from one staged md_links.jsonl row."""
+    raw_str = str(row.get("raw_target", "")).strip()
+    token = raw_str.split()[0].strip("<>") if raw_str else ""
+    if token.startswith("file://"):
+        parsed = urlparse(token)
+        return [Path(unquote(parsed.path))]
+    if row.get("is_external"):
+        return []
+    candidates: list[Path] = []
+    for raw_part in (
+        str(row.get("target_path", "")).strip(),
+        token.split("#", 1)[0].strip(),
+    ):
+        if not raw_part or raw_part.startswith("#"):
+            continue
+        p = Path(raw_part)
+        candidates.append(p if p.is_absolute() else repo_root / p)
+    return candidates
+
+
+def _resolve_linked_code_path(row: dict[str, Any], repo_root: Path) -> Path | None:
+    """Resolves a staged link row to an existing in-repo code file, or None."""
+    resolved_root = repo_root.resolve()
+    for cand in _candidate_link_paths(row, repo_root):
+        try:
+            resolved = cand.resolve()
+            rel = resolved.relative_to(resolved_root)
+        except (OSError, ValueError):
+            continue
+        if (
+            resolved.is_file()
+            and resolved.suffix.lower() in CODE_SUFFIXES
+            and not any(part in SKIP_DIRS for part in rel.parts)
+        ):
+            return resolved
+    return None
+
+
+def _extract_linked_code_files(md_links_path: Path, repo_root: Path) -> list[Path]:
+    """Extracts deduplicated existing in-repo code files linked in md_links.jsonl."""
+    seen: set[Path] = set()
+    for row in _read_jsonl(md_links_path):
+        resolved = _resolve_linked_code_path(row, repo_root)
+        if resolved is not None:
+            seen.add(resolved)
+    return sorted(seen)
 
 
 def resolve_staged_links(md_links_path: Path, repo_root: Path) -> list[dict[str, Any]]:
@@ -637,10 +726,55 @@ def find_python_import_cycles(
     return _find_graph_cycles(adj)
 
 
+def _sort_and_cap_hotspots(hotspots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sorts complexity hotspots by descending score and caps to top entries."""
+    hotspots.sort(key=lambda h: (-h["score"], h["file"], h["line"], h["function"]))
+    return hotspots[:MAX_COMPLEXITY_HOTSPOTS]
+
+
+def _run_cc_command(
+    script: Path, targets: Sequence[str]
+) -> tuple[list[dict[str, Any]], bool]:
+    """Runs cognitive_complexity.py on targets and returns (hotspots, succeeded)."""
+    try:
+        res = subprocess.run(
+            [sys.executable, str(script), "--format", "json", "-t", "15", *targets],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_CC_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return [], False
+    if res.stdout.strip():
+        try:
+            payload = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            return [], False
+        return _extract_complexity_hotspots(payload), True
+    return [], res.returncode != 2
+
+
+def _probe_cc_bisect(
+    script: Path, targets: Sequence[str], budget: list[int]
+) -> list[dict[str, Any]]:
+    """Recursively bisects targets to isolate parse-failing files within budget."""
+    if not targets or budget[0] <= 0:
+        return []
+    budget[0] -= 1
+    hotspots, ok = _run_cc_command(script, targets)
+    if ok or len(targets) == 1:
+        return hotspots
+    mid = len(targets) // 2
+    left = _probe_cc_bisect(script, targets[:mid], budget)
+    right = _probe_cc_bisect(script, targets[mid:], budget)
+    return left + right
+
+
 def _probe_cognitive_complexity(
     code_files: Sequence[Path], repo_root: Path | None = None
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Runs cognitive_complexity.py when available and returns functions > 15."""
+    """Runs cognitive_complexity.py when available and returns top functions > 15."""
     script = (
         Path(__file__).resolve().parents[2]
         / "cognitive-complexity"
@@ -656,46 +790,50 @@ def _probe_cognitive_complexity(
     ]
     if not script.is_file() or not supported:
         return [], False
-    res = subprocess.run(
-        [sys.executable, str(script), "--format", "json", "-t", "15", *supported[:30]],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if not res.stdout.strip():
-        return [], True
-    try:
-        payload = json.loads(res.stdout)
-    except json.JSONDecodeError:
-        return [], True
-    hotspots = _extract_complexity_hotspots(payload)
+    hotspots, ok = _run_cc_command(script, supported)
+    if not ok and len(supported) > 1:
+        mid = len(supported) // 2
+        budget = [MAX_CC_BISECT_CALLS]
+        hotspots = _sort_and_cap_hotspots(
+            _probe_cc_bisect(script, supported[:mid], budget)
+            + _probe_cc_bisect(script, supported[mid:], budget)
+        )
     return hotspots, True
 
 
+def _hotspot_from_fn(fpath: str, fn: dict[str, Any]) -> dict[str, Any] | None:
+    """Converts a cognitive_complexity function dict into a hotspot if score > 15."""
+    score = int(fn.get("score", fn.get("complexity", 0)))
+    if score <= 15:
+        return None
+    raw_line = fn.get("line")
+    line_num = int(raw_line if raw_line is not None else fn.get("line_number") or 0)
+    return {
+        "file": fpath,
+        "function": fn.get("name", ""),
+        "score": score,
+        "line": line_num,
+    }
+
+
 def _extract_complexity_hotspots(payload: Any) -> list[dict[str, Any]]:
-    """Extracts functions exceeding score 15 from cognitive_complexity JSON output."""
-    items = (
-        payload.get("files", [])
-        if isinstance(payload, dict)
-        else (payload if isinstance(payload, list) else [])
-    )
+    """Extracts top functions exceeding score 15 from cognitive_complexity JSON."""
+    if isinstance(payload, dict):
+        items = payload.get("files", [])
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        items = []
     hotspots: list[dict[str, Any]] = []
     for file_entry in items:
         if not isinstance(file_entry, dict):
             continue
         fpath = file_entry.get("file") or file_entry.get("path", "")
         for fn in file_entry.get("functions", []):
-            score = int(fn.get("score", fn.get("complexity", 0)))
-            if score > 15:
-                hotspots.append(
-                    {
-                        "file": fpath,
-                        "function": fn.get("name", ""),
-                        "score": score,
-                        "line": fn.get("line", 0),
-                    }
-                )
-    return hotspots
+            entry = _hotspot_from_fn(fpath, fn)
+            if entry is not None:
+                hotspots.append(entry)
+    return _sort_and_cap_hotspots(hotspots)
 
 
 def _probe_packrat_hotspots(
@@ -723,7 +861,7 @@ def _probe_packrat_hotspots(
     ctx = packrat_context.query_changed_files_context(
         Path(probe.db_path),
         probe.repo,
-        rel_paths[:40],
+        rel_paths,
         probe=probe,
         root=repo_root,
     )
@@ -734,12 +872,22 @@ def collect_code_metrics(code_files: Sequence[Path], repo_root: Path) -> dict[st
     """Collects architectural metrics for code files with graceful tool fallback.
 
     Args:
-        code_files: Non-prose files belonging to the target module(s).
+        code_files: Non-prose files belonging to the target module(s) or linked by spec.
         repo_root: Repository root directory.
 
     Returns:
         Dictionary of file count, import cycles, complexity hotspots, packrat hotspots, and tool status.
     """
+    if not code_files:
+        return {
+            "file_count": 0,
+            "high_complexity_functions": [],
+            "dependency_cycles": [],
+            "packrat_hotspots": [],
+            "tools_used": [],
+            "skipped_probes": [],
+            "_user_note": "",
+        }
     tools_used: list[str] = []
     skipped_probes: list[str] = []
     if shutil.which("sem"):
@@ -764,15 +912,16 @@ def collect_code_metrics(code_files: Sequence[Path], repo_root: Path) -> dict[st
 
 
 def _read_combined_text(files: Sequence[Path], max_bytes_per_file: int = 32768) -> str:
-    """Reads bounded text snippets from files for door-signal scanning."""
+    """Reads bounded text snippets per file, stripping non-normative Markdown."""
     chunks: list[str] = []
     for path in files[:40]:
         try:
-            chunks.append(
-                path.read_text(encoding="utf-8", errors="ignore")[:max_bytes_per_file]
-            )
+            raw = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
+        if path.suffix.lower() in {".md", ".mdx"}:
+            raw = _strip_non_normative_markdown(raw)
+        chunks.append(raw[:max_bytes_per_file])
     return "\n".join(chunks)
 
 
@@ -841,7 +990,12 @@ def build_design_context(
         combined_text, subst_lines, _has_public_surface_file(all_files)
     )
     md_info = stage_design_markdown(md_files, repo_root, output_dir)
-    code_info = collect_code_metrics(code_files, repo_root)
+    probe_code_files = list(code_files)
+    if not probe_code_files and md_info["staged_dir"]:
+        probe_code_files = _extract_linked_code_files(
+            Path(md_info["staged_dir"]) / "md_links.jsonl", repo_root
+        )
+    code_info = collect_code_metrics(probe_code_files, repo_root)
     user_note = code_info.pop("_user_note", "")
 
     payload: dict[str, Any] = {

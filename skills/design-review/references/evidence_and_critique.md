@@ -34,7 +34,7 @@ Run four checks on every candidate finding before emitting it:
 
 `lint_design_review.py` validates these exact seven `##` sections in order:
 
-1. `## Summary` (ending with `Verdict: <Ready | Minor Revisions Needed | Critical Blockers>`)
+1. `## Summary` (including `Overall Score: <sum>/<max>` whenever numeric principle scores exist, and ending with `Verdict: <Ready | Minor Revisions Needed | Critical Blockers>`)
 2. `## Principle Scorecard` (pipe table with columns `| Principle | Score | Assessment |` covering all 7 `Principle` IDs, scored `0/10`..`10/10` or `N/A`)
 3. `## View & Boundary Assessment` (concise bullets covering Module, Runtime, and State/Allocation coherence, One-Way Doors, and downstream files)
 4. `## Findings (Ordered by Severity)` (`None.` when clean, or sequential `### C1.`, `### H1.`, `### M1.`, `### L1.` blocks)

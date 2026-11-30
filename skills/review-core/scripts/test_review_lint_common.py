@@ -225,6 +225,125 @@ class ReviewLintCommonTests(unittest.TestCase):
         hits = rlc.check_prose([item_long], CODE_PROFILE, analyze_prose)
         self.assertIn("comment-prose-length", {v.rule for v in hits})
 
+    def test_check_prose_technical_profile_and_no_noun_cluster_fail(self) -> None:
+        ok_item = rlc.Item(
+            "M1",
+            "Tech prose",
+            {
+                "Body": (
+                    "The dynamic test harness bridge strips leading underscore prefixes "
+                    "across the client configuration schema validation pipeline."
+                ),
+                "Why": "Callers receive unexpected keys.",
+            },
+            10,
+        )
+        self.assertEqual(rlc.check_prose([ok_item], CODE_PROFILE, analyze_prose), [])
+
+        bad_word_item = rlc.Item(
+            "M2",
+            "AI word",
+            {"Body": "We should delve into the retry branch.", "Why": "Fails."},
+            20,
+        )
+        bad_dash_item = rlc.Item(
+            "M3",
+            "Em-dash",
+            {
+                "Body": "The parser drops tokens — causing silent truncation.",
+                "Why": "Fails.",
+            },
+            30,
+        )
+        self.assertIn(
+            "comment-ai-ism",
+            {
+                v.rule
+                for v in rlc.check_prose([bad_word_item], CODE_PROFILE, analyze_prose)
+            },
+        )
+        self.assertIn(
+            "comment-ai-ism",
+            {
+                v.rule
+                for v in rlc.check_prose([bad_dash_item], CODE_PROFILE, analyze_prose)
+            },
+        )
+
+    def test_check_prose_skips_sentence_length_on_details(self) -> None:
+        long_sentence = (
+            "On every incoming request the router strips the tenant prefix from the "
+            "header map and copies the remaining fields into a fresh dictionary for "
+            "the worker queue before flushing metrics to the collector sink at shutdown."
+        )  # 38 words, simple structure (PCC <= 5)
+        details_ok = rlc.Item(
+            "M1",
+            "Details long sentence",
+            {
+                "Body": "Missing prefix guard.",
+                "Why": "Drops headers.",
+                "Details": long_sentence,
+            },
+            10,
+        )
+        self.assertEqual(rlc.check_prose([details_ok], CODE_PROFILE, analyze_prose), [])
+
+        body_fail = rlc.Item(
+            "M2",
+            "Body long sentence",
+            {"Body": long_sentence, "Why": "Drops headers."},
+            20,
+        )
+        self.assertIn(
+            "comment-sentence-length",
+            {v.rule for v in rlc.check_prose([body_fail], CODE_PROFILE, analyze_prose)},
+        )
+
+        too_many_words = " ".join([long_sentence] * 5)  # 190 words > 150
+        details_len_fail = rlc.Item(
+            "M3",
+            "Details word cap",
+            {
+                "Body": "Missing guard.",
+                "Why": "Drops headers.",
+                "Details": too_many_words,
+            },
+            30,
+        )
+        self.assertIn(
+            "comment-details-length",
+            {
+                v.rule
+                for v in rlc.check_prose(
+                    [details_len_fail], CODE_PROFILE, analyze_prose
+                )
+            },
+        )
+
+        complex_details = (
+            "The parser, which when tokens that are not yet validated arrive "
+            "while the buffer is still locked, fails unless the caller retries."
+        )
+        details_pcc_fail = rlc.Item(
+            "M4",
+            "Details PCC",
+            {
+                "Body": "Missing guard.",
+                "Why": "Drops headers.",
+                "Details": complex_details,
+            },
+            40,
+        )
+        self.assertIn(
+            "comment-sentence-complexity",
+            {
+                v.rule
+                for v in rlc.check_prose(
+                    [details_pcc_fail], CODE_PROFILE, analyze_prose
+                )
+            },
+        )
+
     def test_violation_aliases(self) -> None:
         v = rlc.Violation("some-rule", "Bad", line=14, fix_hint="Do X")
         self.assertEqual(v.lineno, 14)

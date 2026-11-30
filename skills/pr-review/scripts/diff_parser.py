@@ -235,24 +235,27 @@ def extract_source_lines(
 
 _NESTED_PARENS = r"\((?:[^()\n]|\([^()\n]*\))*\)"
 _FLAG_TOKEN = (
-    r"(?:`[^`\n]*`|--[\w-]+|\*\(none\)\*|\(none\)|\b(?:none|default|standard)\b)"
+    r"(?:`[^`\n]*`|--[\w-]+|\*\(none\)\*|\(none\)"
+    r"|\b(?i:none|default|standard|fast|panel|max|verify|claude|opus|challenge|api)\b)"
 )
+_FLAG_ITEM = _FLAG_TOKEN + r"(?:\s*" + _NESTED_PARENS + r")?"
 _SENTENCE_END = r"(?:\.(?=\s|$)|[ \t]*$)"
 INTERNAL_SUMMARY_RE = re.compile(
     r"(?:^|(?<=[.!?;]))[ \t]*(?:"
-    r"(?:🛡️\s*)?(?:Ring Classification|Review Level):[^\n]*?"
+    r"(?:🛡️\s*)?(?:\*\*)?(?i:ring classification|review level)(?:\*\*)?:[^\n]*?"
     + _SENTENCE_END
     + r"|(?i:citation audit):[^\n.]*?(?:dropped|verified|none required)(?:\s*"
     + _NESTED_PARENS
     + r")?\.?"
-    + r"|Flags(?:\s+in\s+effect)?:\s*"
-    + _FLAG_TOKEN
-    + r"(?:(?:\s*,\s*|\s+)(?:and\s+)?"
-    + _FLAG_TOKEN
-    + r")*"
-    + r"(?:\s*"
+    + r"|(?i:packrat context):[^\n().]*(?:\s*"
     + _NESTED_PARENS
-    + r")?(?:\*\*)?"
+    + r")?"
+    + _SENTENCE_END
+    + r"|(?:\*\*)?(?i:(?:active\s+)?flags(?:\s+in\s+effect)?)(?:\*\*)?:\s*"
+    + _FLAG_ITEM
+    + r"(?:(?:\s*[,;]\s*|\s+)(?:and\s+)?"
+    + _FLAG_ITEM
+    + r")*(?:\*\*)?"
     + _SENTENCE_END
     + r"|Pre-Execution Security Gate:[^\n.]*?"
     + _SENTENCE_END

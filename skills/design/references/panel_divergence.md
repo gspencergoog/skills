@@ -14,7 +14,7 @@ This reference defines the opt-in multi-perspective divergence workflow for `/de
 `--panel` is strictly opt-in because it spawns up to 4 parallel read-only workers:
 
 - Passing `/design --panel` explicitly authorizes launching the 4-worker panel immediately after Phase 1 recon.
-- When the user did not pass `--panel` on an open-ended problem, ask for explicit approval before spawning more than two parallel workers.
+- When the user did not pass `--panel` and an architectural prompt involves a One-Way Door or two genuinely competing paradigms, Phase 1 may offer a one-line opt-in prompt (or `assumption_ledger` toggle) to run `--panel` before Phase 2. Never spawn more than two parallel workers without explicit user approval.
 - Prefix all roster names with `panel-` so they never collide with `/design-review`'s `des-*` workers or other session agents:
   - Two opposing domain personas (`panel-<lens1>`, `panel-<lens2>`, such as `panel-pragmatist` and `panel-architect`, or `panel-latency` and `panel-security`) whose priorities pull in different directions.
   - One red-teamer (`panel-red`): runs a pre-mortem on the problem space in Round 1, and attacks premises shared by every proposal if Round 2 runs.

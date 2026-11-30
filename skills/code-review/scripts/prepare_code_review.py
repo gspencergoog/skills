@@ -24,7 +24,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
@@ -51,6 +51,53 @@ import security_prescan
 import stage_diffs
 
 _TEST_FILE_RE = re.compile(r"(^|/)(test_|.*_test\.|.*\.test\.|.*\.spec\.|tests?/)")
+_TEST_SYMBOL_RE = re.compile(r"^(?:test_|Test)|_test$")
+_DUNDER_SYMBOL_RE = re.compile(r"^__.*__$")
+_GENERIC_CALL_SITE_STOPLIST: frozenset[str] = frozenset(
+    {
+        "version",
+        "validate",
+        "weight",
+        "injector",
+        "create",
+        "_create",
+        "build",
+        "parse",
+        "format",
+        "name",
+        "type",
+        "value",
+        "data",
+        "init",
+        "main",
+        "close",
+        "open",
+        "read",
+        "write",
+        "load",
+        "save",
+        "tostring",
+        "equals",
+        "hashcode",
+        "dispose",
+        "reset",
+        "update",
+        "render",
+        "setup",
+        "teardown",
+        "handler",
+        "config",
+        "options",
+        "context",
+        "state",
+        "result",
+        "error",
+        "check",
+        "apply",
+        "start",
+        "stop",
+    }
+)
 _WORD_SYMBOL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _GIT_CONFIG_PREFIX = ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
 
@@ -604,6 +651,34 @@ def compute_staged_entity_summaries(
     }
 
 
+def _is_call_site_candidate(file_path: str, name: str) -> bool:
+    """Returns True when a drifted or deleted symbol is worth querying for 1-hop callers."""
+    if len(name) < 4:
+        return False
+    if _TEST_FILE_RE.search(file_path) or _TEST_SYMBOL_RE.search(name):
+        return False
+    if _DUNDER_SYMBOL_RE.match(name):
+        return False
+    return name.lower() not in _GENERIC_CALL_SITE_STOPLIST
+
+
+def _collect_call_site_candidates(
+    summaries: Mapping[str, Sequence[dict[str, Any]]],
+) -> list[str]:
+    """Returns deduplicated, ordered production symbol names without mutating `summaries`."""
+    seen: set[str] = set()
+    candidates: list[str] = []
+    for table in ("signature_drift", "deleted_symbols"):
+        for row in summaries.get(table, ()):
+            name = _str_field(row, "name").strip()
+            file_path = _str_field(row, "file_path")
+            if name in seen or not _is_call_site_candidate(file_path, name):
+                continue
+            seen.add(name)
+            candidates.append(name)
+    return candidates
+
+
 def _dedupe_symbols(symbols: Sequence[str], max_symbols: int) -> list[str]:
     """Deduplicates valid word symbols while preserving order, capped at `max_symbols`."""
     if max_symbols <= 0:
@@ -620,12 +695,72 @@ def _dedupe_symbols(symbols: Sequence[str], max_symbols: int) -> list[str]:
     return ordered
 
 
+def _call_site_sort_key(match: dict[str, Any]) -> tuple[bool, str, int]:
+    """Sorts non-test callers before test files, then by file path and line number."""
+    return (
+        bool(_TEST_FILE_RE.search(match["file_path"])),
+        match["file_path"],
+        match["line"],
+    )
+
+
+def _record_call_site_match(
+    sym: str,
+    counts: dict[str, int],
+    matches: dict[str, list[dict[str, Any]]],
+    rel_path: str,
+    line_num: int,
+    snippet: str,
+    max_untruncated_matches: int,
+) -> None:
+    """Buffers matches up to `max_untruncated_matches` and clears the buffer past that cap."""
+    counts[sym] += 1
+    if counts[sym] <= max_untruncated_matches:
+        matches[sym].append(
+            {"file_path": rel_path, "line": line_num, "snippet": snippet}
+        )
+    else:
+        matches[sym].clear()
+
+
+def _finalize_call_site_matches(
+    sym: str,
+    count: int,
+    buffered: Sequence[dict[str, Any]],
+    max_matches_per_symbol: int,
+    max_untruncated_matches: int,
+) -> dict[str, Any]:
+    """Sorts buffered matches non-test-first and applies truncation caps for one symbol."""
+    if count > max_untruncated_matches:
+        return {
+            "symbol": sym,
+            "match_count": count,
+            "truncated": True,
+            "matches": [],
+        }
+    ordered = sorted(buffered, key=_call_site_sort_key)[:max_matches_per_symbol]
+    return {
+        "symbol": sym,
+        "match_count": count,
+        "truncated": count > max_matches_per_symbol,
+        "matches": ordered,
+    }
+
+
 def _parse_rg_call_sites(
     stdout: str,
     selected: Sequence[str],
     max_matches_per_symbol: int,
+    max_untruncated_matches: int = 50,
 ) -> list[dict[str, Any]]:
     """Groups `rg -n --no-heading --color=never -w` output lines by matched symbol."""
+    if max_untruncated_matches < max_matches_per_symbol:
+        raise ValueError(
+            f"max_untruncated_matches ({max_untruncated_matches}) must be >= "
+            f"max_matches_per_symbol ({max_matches_per_symbol})"
+        )
+    if not selected:
+        return []
     ordered_by_len = sorted(selected, key=len, reverse=True)
     symbol_re = re.compile(
         r"\b(" + "|".join(re.escape(sym) for sym in ordered_by_len) + r")\b"
@@ -640,21 +775,25 @@ def _parse_rg_call_sites(
         rel_path = parts[0].removeprefix("./")
         line_num = int(parts[1])
         snippet = parts[2].strip()[:160]
-        matched_syms = set(symbol_re.findall(parts[2]))
-        for sym in matched_syms:
-            counts[sym] += 1
-            if len(matches[sym]) < max_matches_per_symbol:
-                matches[sym].append(
-                    {"file_path": rel_path, "line": line_num, "snippet": snippet}
-                )
+        for sym in set(symbol_re.findall(parts[2])):
+            _record_call_site_match(
+                sym,
+                counts,
+                matches,
+                rel_path,
+                line_num,
+                snippet,
+                max_untruncated_matches,
+            )
 
     return [
-        {
-            "symbol": sym,
-            "match_count": counts[sym],
-            "truncated": counts[sym] > max_matches_per_symbol,
-            "matches": matches[sym],
-        }
+        _finalize_call_site_matches(
+            sym,
+            counts[sym],
+            matches[sym],
+            max_matches_per_symbol,
+            max_untruncated_matches,
+        )
         for sym in selected
     ]
 
@@ -665,6 +804,7 @@ def collect_one_hop_call_sites(
     *,
     max_symbols: int = 25,
     max_matches_per_symbol: int = 30,
+    max_untruncated_matches: int = 50,
 ) -> list[dict[str, Any]]:
     """Indexes 1-hop repository call sites for `symbols` in a single batched `rg` call.
 
@@ -674,11 +814,22 @@ def collect_one_hop_call_sites(
             `deleted_symbols`).
         max_symbols: Maximum unique symbols included in the batched query.
         max_matches_per_symbol: Maximum recorded matches per symbol.
+        max_untruncated_matches: Maximum buffered matches per symbol before
+            sorting non-test files first; symbols exceeding this count return
+            `truncated: True` and `matches: []`.
 
     Returns:
         A list of `{symbol, match_count, truncated, matches}` dicts in symbol order,
         or an empty list when no valid symbols exist or `rg` is unavailable.
+
+    Raises:
+        ValueError: When `max_untruncated_matches < max_matches_per_symbol`.
     """
+    if max_untruncated_matches < max_matches_per_symbol:
+        raise ValueError(
+            f"max_untruncated_matches ({max_untruncated_matches}) must be >= "
+            f"max_matches_per_symbol ({max_matches_per_symbol})"
+        )
     selected = _dedupe_symbols(symbols, max_symbols)
     if not selected or not Path(repo_dir).is_dir():
         return []
@@ -705,7 +856,12 @@ def collect_one_hop_call_sites(
         return []
     if proc.returncode not in (0, 1):
         return []
-    return _parse_rg_call_sites(proc.stdout, selected, max_matches_per_symbol)
+    return _parse_rg_call_sites(
+        proc.stdout,
+        selected,
+        max_matches_per_symbol,
+        max_untruncated_matches=max_untruncated_matches,
+    )
 
 
 def query_packrat_bundle(
@@ -810,15 +966,16 @@ def _run_staging_and_entities(
         )
         return diff_file_out, None, none_summaries, []
 
-    summaries = compute_staged_entity_summaries(Path(diff_dir))
-    symbol_targets = [row["name"] for row in summaries["signature_drift"]] + [
-        row["name"] for row in summaries["deleted_symbols"]
-    ]
+    full_summaries = compute_staged_entity_summaries(Path(diff_dir), limit=0)
+    symbol_targets = _collect_call_site_candidates(full_summaries)
     call_sites = collect_one_hop_call_sites(repo_dir, symbol_targets)
+    summaries: dict[str, list[dict[str, Any]] | None] = {
+        key: rows[:25] for key, rows in full_summaries.items()
+    }
     return (
         str(written_diff) if written_diff else str(stage_input),
         diff_dir,
-        dict(summaries),
+        summaries,
         call_sites,
     )
 

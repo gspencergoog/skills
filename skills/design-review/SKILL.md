@@ -84,7 +84,7 @@ Follow [synthesis.md](../review-core/references/synthesis.md) and the scorecard 
 
 1. **Collect & Merge**: Read reviewer reports (`rev_des_*.md` on Tier 1 `swarm`) and merge scorecards, findings, view assessments, and `Checked and Found Clean` items. Strip any `## Playbook Feedback` section (if non-empty, save proposals separately to `<conversation-artifact-dir>/design_playbook_proposals.md` per [focus_blocks.md](../review-core/references/focus_blocks.md)).
 2. **Citation Audit & Optional `--challenge`**: Open the cited `path:line` (±10 lines) on disk for every `critical` and `high` finding (and all findings from a focus reviewer that failed the playbook-read check), record `Citation audit: N checked, M dropped` in `## Summary`, and run one refutation round when `--challenge` is active per [synthesis.md](../review-core/references/synthesis.md).
-3. **Write & Lint Report**: Write `<conversation-artifact-dir>/design_review_results.md` (`UserFacing: true`) following the exact 7-section contract in [evidence_and_critique.md](references/evidence_and_critique.md) (ending `## Summary` with `Verdict: <Ready | Minor Revisions Needed | Critical Blockers>`), then run [lint_design_review.py](scripts/lint_design_review.py):
+3. **Write & Lint Report**: Write `<conversation-artifact-dir>/design_review_results.md` (`UserFacing: true`) following the exact 7-section contract in [evidence_and_critique.md](references/evidence_and_critique.md) (including `Overall Score: <sum>/<max>` when numeric scores exist and ending `## Summary` with `Verdict: <Ready | Minor Revisions Needed | Critical Blockers>`), then run [lint_design_review.py](scripts/lint_design_review.py):
    ```bash
    python3 <skill-dir>/scripts/lint_design_review.py \
      <conversation-artifact-dir>/design_review_results.md \
@@ -95,7 +95,7 @@ Follow [synthesis.md](../review-core/references/synthesis.md) and the scorecard 
 
 ### Step 6: Workspace Cleanup
 
-Remove temporary staging directories (`if [[ -n "${scratch_dir:-}" && -d "$scratch_dir" && "$scratch_dir" == *"/design-review-"* ]]; then rm -rf "$scratch_dir"; fi`) and any scratch files created during the run (retaining `--json` output if requested by a caller) per [handoff_and_cleanup.md](../review-core/references/handoff_and_cleanup.md). Keep `des-*` swarm workers parked (`waiting`).
+Remove temporary staging directories (`if [[ -n "${scratch_dir:-}" && -d "$scratch_dir" && ( "${scratch_dir%/}" == *"/design-review-"* || "${scratch_dir%/}" == *"/scratch/design-review" ) ]]; then rm -rf "$scratch_dir"; fi`) and any scratch files created during the run (retaining `--json` output if requested by a caller) per [handoff_and_cleanup.md](../review-core/references/handoff_and_cleanup.md). Keep `des-*` swarm workers parked (`waiting`).
 
 ### Step 7: Interactive Handoff and Stop
 

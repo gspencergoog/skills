@@ -1042,11 +1042,16 @@
     const decisions = {};
     const replyTabs = {};
 
+    const REVIEW_TOKEN = /* __REVIEW_TOKEN__ */ "";
+
     function httpDashboardHost() {
+      const tokenHeaders = REVIEW_TOKEN ? { 'X-Review-Token': REVIEW_TOKEN } : {};
       return {
         kind: 'http',
         async load() {
-          const response = await fetch('/api/comments');
+          const response = await fetch('/api/comments', {
+            headers: tokenHeaders
+          });
           if (!response.ok) {
             throw new Error('Failed to load comments');
           }
@@ -1056,7 +1061,8 @@
           const response = await fetch('/api/save', {
             method: 'POST',
             headers: {
-              'Content-Type': 'application/json'
+              'Content-Type': 'application/json',
+              ...tokenHeaders
             },
             body: JSON.stringify(payload)
           });
@@ -1067,7 +1073,8 @@
         },
         async abort() {
           const response = await fetch('/api/abort', {
-            method: 'POST'
+            method: 'POST',
+            headers: tokenHeaders
           });
           if (!response.ok) {
             throw new Error('Failed to abort');

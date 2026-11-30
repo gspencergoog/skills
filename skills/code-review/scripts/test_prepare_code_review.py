@@ -19,6 +19,8 @@ if _SCRIPT_DIR not in sys.path:
 
 import prepare_code_review
 from prepare_code_review import (
+    _collect_call_site_candidates,
+    _parse_rg_call_sites,
     collect_one_hop_call_sites,
     compute_staged_entity_summaries,
     main,
@@ -443,6 +445,250 @@ class TestEntitySummariesAndCallSites(unittest.TestCase):
         self.assertFalse(by_sym["beta_fn"]["truncated"])
         self.assertEqual(by_sym["ghost_fn"]["match_count"], 0)
         self.assertEqual(by_sym["ghost_fn"]["matches"], [])
+
+    def test_call_site_candidates_filtered_before_25_row_cap(self) -> None:
+        repo = self.base / "cap_repo"
+        _init_git_repo(repo)
+        test_defs_old = "\n".join(
+            f"def test_case_{idx:02d}(x):\n    return x + {idx}\n"
+            for idx in range(1, 27)
+        )
+        test_defs_new = "\n".join(
+            f"def test_case_{idx:02d}(x, y=0):\n    return x + y + {idx}\n"
+            for idx in range(1, 27)
+        )
+        (repo / "a_test.py").write_text(test_defs_old, encoding="utf-8")
+        (repo / "z_prod.py").write_text(
+            "def compute_widget_score(x):\n    return x * 2\n",
+            encoding="utf-8",
+        )
+        (repo / "z_caller.py").write_text(
+            "from z_prod import compute_widget_score\nvalue = compute_widget_score(7)\n",
+            encoding="utf-8",
+        )
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "base")
+
+        (repo / "a_test.py").write_text(test_defs_new, encoding="utf-8")
+        (repo / "z_prod.py").write_text(
+            "def compute_widget_score(x, scale=1):\n    return x * scale\n",
+            encoding="utf-8",
+        )
+
+        bundle = prepare_review_bundle(repo)
+        self.addCleanup(shutil.rmtree, bundle["diff_dir"], True)
+
+        # All 26 drifted test functions in a_test.py sort ahead of z_prod.py,
+        # so the capped 25-row signature_drift table contains only test rows.
+        self.assertEqual(len(bundle["signature_drift"]), 25)
+        self.assertTrue(
+            all(row["file_path"] == "a_test.py" for row in bundle["signature_drift"])
+        )
+
+        # Candidate extraction runs on uncapped summaries before the 25-row slice,
+        # so the production symbol still appears in call_sites.
+        call_site_symbols = [entry["symbol"] for entry in bundle["call_sites"]]
+        self.assertEqual(call_site_symbols, ["compute_widget_score"])
+        self.assertGreaterEqual(bundle["call_sites"][0]["match_count"], 2)
+
+    def test_call_site_filters_test_dunder_short_and_stoplist(self) -> None:
+        summaries = {
+            "signature_drift": [
+                {"file_path": "src/app.py", "name": "test_foo"},
+                {"file_path": "src/app.py", "name": "TestCaseHelper"},
+                {"file_path": "src/app.py", "name": "helper_test"},
+                {"file_path": "tests/test_app.py", "name": "prod_style_name"},
+                {"file_path": "src/app.py", "name": "__init__"},
+                {"file_path": "src/app.py", "name": "run"},
+                {"file_path": "src/app.py", "name": "version"},
+                {"file_path": "src/app.py", "name": "Version"},
+            ],
+            "deleted_symbols": [
+                {"file_path": "src/app.py", "name": "injector"},
+                {"file_path": "src/app.py", "name": "validate"},
+                {"file_path": "src/app.py", "name": "weight"},
+                {"file_path": "src/app.py", "name": "_create"},
+            ],
+        }
+        snapshot = json.loads(json.dumps(summaries))
+        self.assertEqual(_collect_call_site_candidates(summaries), [])
+        self.assertEqual(summaries, snapshot)
+
+        # Verify deduplication and ordering when real production symbols are present.
+        with_prod = {
+            "signature_drift": [
+                *summaries["signature_drift"],
+                {"file_path": "src/app.py", "name": "dispatch_payload"},
+            ],
+            "deleted_symbols": [
+                *summaries["deleted_symbols"],
+                {"file_path": "src/app.py", "name": "dispatch_payload"},
+                {"file_path": "src/app.py", "name": "legacy_router"},
+            ],
+        }
+        self.assertEqual(
+            _collect_call_site_candidates(with_prod),
+            ["dispatch_payload", "legacy_router"],
+        )
+
+        # End-to-end: when all drifted/deleted symbols are filtered, zero rg calls run.
+        repo = self.base / "filtered_repo"
+        repo.mkdir()
+        (repo / "src").mkdir()
+        (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+        diff_file = self.base / "filtered.diff"
+        diff_file.write_text(
+            "diff --git a/src/app.py b/src/app.py\n"
+            "--- a/src/app.py\n"
+            "+++ b/src/app.py\n"
+            "@@ -1,0 +1,1 @@\n"
+            "+x = 1\n",
+            encoding="utf-8",
+        )
+        excluded_names = (
+            "test_foo",
+            "__init__",
+            "run",
+            "version",
+            "injector",
+            "validate",
+            "weight",
+        )
+
+        def _fake_stage(_diff_path, _repo_dir, _base_ref, diff_dir):
+            entities = []
+            for idx, name in enumerate(excluded_names, start=1):
+                entities.append(
+                    {
+                        "file_path": "src/app.py",
+                        "side": "OLD",
+                        "kind": "function",
+                        "name": name,
+                        "signature": f"def {name}()",
+                        "line_start": idx,
+                        "line_end": idx + 1,
+                    }
+                )
+                entities.append(
+                    {
+                        "file_path": "src/app.py",
+                        "side": "NEW",
+                        "kind": "function",
+                        "name": name,
+                        "signature": f"def {name}(x)",
+                        "line_start": idx,
+                        "line_end": idx + 1,
+                    }
+                )
+            (Path(diff_dir) / "diff_entities.jsonl").write_text(
+                "\n".join(json.dumps(e) for e in entities) + "\n", encoding="utf-8"
+            )
+            (Path(diff_dir) / "diff_lines.jsonl").write_text("", encoding="utf-8")
+
+        real_run = subprocess.run
+        rg_calls = 0
+
+        def _track_rg(*args, **kwargs):
+            nonlocal rg_calls
+            cmd = args[0] if args else kwargs.get("args", [])
+            if cmd and Path(str(cmd[0])).name == "rg":
+                rg_calls += 1
+            return real_run(*args, **kwargs)
+
+        with mock.patch("prepare_code_review.subprocess.run", side_effect=_track_rg):
+            bundle = prepare_review_bundle(
+                repo,
+                diff_path=diff_file,
+                _stage_fn=_fake_stage,
+                _packrat_fn=lambda *_: None,
+            )
+        self.addCleanup(shutil.rmtree, bundle["diff_dir"], True)
+        self.assertEqual(bundle["call_sites"], [])
+        self.assertEqual(rg_calls, 0)
+
+    def test_parse_rg_call_sites_sorts_prod_before_tests_and_clears_over_50(
+        self,
+    ) -> None:
+        lines: list[str] = []
+        # 30 test matches arriving before 5 production matches for `alpha_target`.
+        for line_no in range(1, 31):
+            lines.append(f"tests/test_alpha.py:{line_no}:alpha_target({line_no})")
+        lines.extend(
+            [
+                "src/beta.py:20:alpha_target()",
+                "src/alpha.py:15:alpha_target()",
+                "src/alpha.py:5:alpha_target()",
+                "lib/gamma.py:10:alpha_target()",
+                "src/delta.py:1:alpha_target()",
+            ]
+        )
+        # Exactly 50 matches (20 test before 30 prod) still keeps sorted top 30.
+        for line_no in range(1, 21):
+            lines.append(f"tests/test_fifty.py:{line_no}:exact_fifty({line_no})")
+        for line_no in range(1, 31):
+            lines.append(f"src/fifty.py:{line_no}:exact_fifty({line_no})")
+        # 51 matches exceeds default 50-match buffer -> clears matches[].
+        for line_no in range(1, 52):
+            lines.append(f"src/noisy.py:{line_no}:noisy_symbol({line_no})")
+
+        parsed = _parse_rg_call_sites(
+            "\n".join(lines),
+            ["alpha_target", "exact_fifty", "noisy_symbol"],
+            max_matches_per_symbol=30,
+        )
+        by_sym = {entry["symbol"]: entry for entry in parsed}
+
+        alpha = by_sym["alpha_target"]
+        self.assertEqual(alpha["match_count"], 35)
+        self.assertTrue(alpha["truncated"])
+        self.assertEqual(len(alpha["matches"]), 30)
+        self.assertEqual(
+            [(m["file_path"], m["line"]) for m in alpha["matches"][:5]],
+            [
+                ("lib/gamma.py", 10),
+                ("src/alpha.py", 5),
+                ("src/alpha.py", 15),
+                ("src/beta.py", 20),
+                ("src/delta.py", 1),
+            ],
+        )
+        self.assertTrue(
+            all(m["file_path"] == "tests/test_alpha.py" for m in alpha["matches"][5:])
+        )
+        self.assertEqual([m["line"] for m in alpha["matches"][5:]], list(range(1, 26)))
+
+        fifty = by_sym["exact_fifty"]
+        self.assertEqual(fifty["match_count"], 50)
+        self.assertTrue(fifty["truncated"])
+        self.assertEqual(len(fifty["matches"]), 30)
+        self.assertTrue(all(m["file_path"] == "src/fifty.py" for m in fifty["matches"]))
+
+        noisy = by_sym["noisy_symbol"]
+        self.assertEqual(noisy["match_count"], 51)
+        self.assertTrue(noisy["truncated"])
+        self.assertEqual(noisy["matches"], [])
+
+        with self.assertRaises(ValueError):
+            _parse_rg_call_sites(
+                "",
+                ["alpha_target"],
+                max_matches_per_symbol=30,
+                max_untruncated_matches=29,
+            )
+        with self.assertRaises(ValueError):
+            collect_one_hop_call_sites(
+                self.base,
+                ["alpha_target"],
+                max_matches_per_symbol=30,
+                max_untruncated_matches=29,
+            )
+        with self.assertRaises(ValueError):
+            collect_one_hop_call_sites(
+                self.base,
+                [],
+                max_matches_per_symbol=30,
+                max_untruncated_matches=29,
+            )
 
 
 class TestSaltedPackratAndCli(unittest.TestCase):

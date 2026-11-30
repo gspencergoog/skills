@@ -26,11 +26,6 @@ for _rel_scripts in (("review-core", "scripts"), ("write-prose", "scripts")):
 from analyze_prose import analyze_prose
 from review_lint_common import (
     CLASS_ORDER,
-    CLEAN_TIERS,
-    ID_TO_SEVERITY,
-    MAX_SENTENCE_PCC,
-    MAX_SENTENCE_WORDS,
-    VALID_TIERS,
     VALID_VERDICTS,
     FenceMeta,
     Item,
@@ -102,7 +97,8 @@ _VERDICT_RE = re.compile(
     re.IGNORECASE,
 )
 _OVERALL_SCORE_RE = re.compile(
-    r"Overall\s+Score:\s*`?(?P<num>\d+)\s*/\s*(?P<den>\d+)`?", re.IGNORECASE
+    r"(?:\*\*)?Overall\s+Score(?::\s*\*\*|\*\*\s*:|:)\s*`?(?P<num>\d+)\s*/\s*(?P<den>\d+)`?",
+    re.IGNORECASE,
 )
 _CITATION_RE = re.compile(
     r"Citation\s+audit:\s*(?P<checked>\d+)\s+checked,\s*(?P<dropped>\d+)\s+dropped",
@@ -443,12 +439,21 @@ def _check_scorecard_row(row: PrincipleRow) -> list[Violation]:
 def _check_scorecard_math(
     summary_lines: Sequence[str], applicable: Sequence[PrincipleRow]
 ) -> list[Violation]:
-    """Validates Overall Score math in Summary when present."""
-    omatch = _OVERALL_SCORE_RE.search("\n".join(summary_lines))
-    if not omatch or not applicable:
+    """Validates Overall Score presence and math in Summary when applicable is non-empty."""
+    if not applicable:
         return []
     exp_num = sum(int(r.score) for r in applicable if r.score is not None)
     exp_den = 10 * len(applicable)
+    omatch = _OVERALL_SCORE_RE.search("\n".join(summary_lines))
+    if not omatch:
+        return [
+            Violation(
+                rule="missing-overall-score",
+                message=f"Summary lacks an 'Overall Score: {exp_num}/{exp_den}' line.",
+                line=1,
+                fix_hint=f"Add 'Overall Score: {exp_num}/{exp_den}' to ## Summary.",
+            )
+        ]
     if int(omatch.group("num")) == exp_num and int(omatch.group("den")) == exp_den:
         return []
     return [
@@ -514,9 +519,7 @@ def _check_questions_and_clean(report: DesignReviewReport) -> list[Violation]:
         field_rule="missing-question-field",
     )
     violations.extend(
-        check_id_sequence(
-            q_items, expected_prefix="Q", seq_rule="question-id-sequence"
-        )
+        check_id_sequence(q_items, expected_prefix="Q", seq_rule="question-id-sequence")
     )
     for q in q_items:
         for req in ("Target", "Evidence", "Why"):
@@ -634,7 +637,11 @@ def _clean_summary_overview(summary_text: str) -> str:
     )
     for line in summary_text.splitlines():
         stripped = line.strip()
-        if stripped and not stripped.lower().startswith(skip_prefixes):
+        if (
+            stripped
+            and not stripped.lower().startswith(skip_prefixes)
+            and not _OVERALL_SCORE_RE.match(stripped)
+        ):
             kept.append(_strip_file_links(stripped))
     return " ".join(kept).strip()
 

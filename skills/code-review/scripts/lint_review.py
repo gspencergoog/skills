@@ -251,8 +251,7 @@ _FIX_HINTS: dict[str, str] = {
         "so sentence PCC is at most 5."
     ),
     "comment-ai-ism": (
-        "Remove banned AI words/phrases, replace em-dashes with commas or parentheses, and "
-        "break up 4+ noun stacks with prepositions."
+        "Remove banned AI words/phrases and replace em-dashes with commas or parentheses."
     ),
     **GROUNDING_FIX_HINTS,
 }
@@ -734,12 +733,14 @@ def _parse_line_range(line_val: str) -> tuple[int, int]:
 # is left alone.
 _NESTED_PARENS = r"\((?:[^()\n]|\([^()\n]*\))*\)"
 _FLAG_TOKEN = (
-    r"(?:`[^`\n]*`|--[\w-]+|\*\(none\)\*|\(none\)|\b(?:none|default|standard)\b)"
+    r"(?:`[^`\n]*`|--[\w-]+|\*\(none\)\*|\(none\)"
+    r"|\b(?i:none|default|standard|fast|panel|max|verify|claude|opus|challenge|api)\b)"
 )
+_FLAG_ITEM = _FLAG_TOKEN + r"(?:\s*" + _NESTED_PARENS + r")?"
 _SENTENCE_END = r"(?:\.(?=\s|$)|[ \t]*$)"
 INTERNAL_SUMMARY_RE = re.compile(
     r"(?:^|(?<=[.!?;]))[ \t]*(?:"
-    r"(?:🛡️\s*)?(?:Ring Classification|Review Level):[^\n]*?"
+    r"(?:🛡️\s*)?(?:\*\*)?(?i:ring classification|review level)(?:\*\*)?:[^\n]*?"
     + _SENTENCE_END
     + r"|(?i:citation audit):[^\n.]*?(?:dropped|verified|none required)(?:\s*"
     + _NESTED_PARENS
@@ -748,14 +749,11 @@ INTERNAL_SUMMARY_RE = re.compile(
     + _NESTED_PARENS
     + r")?"
     + _SENTENCE_END
-    + r"|Flags(?:\s+in\s+effect)?:\s*"
-    + _FLAG_TOKEN
-    + r"(?:(?:\s*,\s*|\s+)(?:and\s+)?"
-    + _FLAG_TOKEN
-    + r")*"
-    + r"(?:\s*"
-    + _NESTED_PARENS
-    + r")?(?:\*\*)?"
+    + r"|(?:\*\*)?(?i:(?:active\s+)?flags(?:\s+in\s+effect)?)(?:\*\*)?:\s*"
+    + _FLAG_ITEM
+    + r"(?:(?:\s*[,;]\s*|\s+)(?:and\s+)?"
+    + _FLAG_ITEM
+    + r")*(?:\*\*)?"
     + _SENTENCE_END
     + r"|Pre-Execution Security Gate:[^\n.]*?"
     + _SENTENCE_END
@@ -907,15 +905,19 @@ def _build_details_block(
     details: str,
     repro_md: str,
     to_settle: str = "",
+    impact: str = "",
 ) -> str:
     """Returns a collapsed `<details>` block holding a comment's supporting detail.
 
-    The block is omitted (returns "") when `evidence_detail`, `details`,
-    `repro_md`, and `to_settle` are all empty. `evidence_tier` alone never
-    produces a block, because every finding carries a tier. Parts are separated
-    by blank lines so GitHub renders Markdown and code fences inside the block.
+    The block is omitted (returns "") when `impact`, `evidence_detail`,
+    `details`, `repro_md`, and `to_settle` are all empty. `evidence_tier` alone
+    never produces a block, because every finding carries a tier. Parts are
+    separated by blank lines so GitHub renders Markdown and code fences inside
+    the block.
     """
     parts: list[str] = []
+    if impact.strip():
+        parts.append(f"**Impact**: {impact.strip()}")
     if evidence_detail.strip():
         label = f"**Evidence** (`{evidence_tier}`)" if evidence_tier else "**Evidence**"
         parts.append(f"{label}: {evidence_detail.strip()}")
@@ -937,7 +939,7 @@ def _build_finding_draft_comment(
     """Assembles the peer-facing draft_comment for a finding.
 
     Visible parts come first (prose, suggestion lead-in, suggestion block). The
-    evidence detail, Details field, and repro test go in a trailing fold.
+    impact, evidence detail, Details field, and repro test go in a trailing fold.
     """
     sugg_meta = f.fence("Suggestion")
     lead_in = _strip_file_links(sugg_meta.lead_in.strip())
@@ -965,6 +967,7 @@ def _build_finding_draft_comment(
         _strip_file_links(extract_evidence_detail(ev)),
         _strip_file_links(f.fields.get("Details", "").strip()),
         repro_md,
+        impact=why,
     )
     if fold:
         draft_parts.append(fold)
@@ -1021,7 +1024,14 @@ def _build_question_dict(q: Finding) -> dict[str, Any]:
     evidence_tier = extract_tier(ev)
     evidence_detail = _strip_file_links(extract_evidence_detail(ev))
     prose = _strip_file_links(_build_question_prose(q))
-    fold = _build_details_block(evidence_tier, evidence_detail, "", "", to_settle)
+    fold = _build_details_block(
+        evidence_tier,
+        evidence_detail,
+        "",
+        "",
+        to_settle,
+        impact=_strip_trailing_severity_tag(why),
+    )
     draft = f"{prose}\n\n{fold}" if fold and prose else (prose or fold)
     return {
         "id": q.id,
@@ -1089,7 +1099,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "  --workspace DIR           Adds file existence, line bounds, and Evidence: Read quote checks against DIR.\n"
         "  --diff-dir DIR            Adds changed-line (+, deletion seam, or deleted old line) anchor checks.\n"
         "  --workspace + --diff-dir  Runs all file, bounds, changed-line, and quote checks (including deleted files/lines).\n"
-        "  --worker [--playbook MD]  Allows ## Playbook Feedback; with --playbook, validates checked mode numbers.\n"
+        "  --worker [--playbook MD|SLUG]  Allows ## Playbook Feedback; with --playbook, validates checked mode numbers.\n"
         "  --cluster A.md B.md ...   Clusters nearby same-file findings across 2+ reports and prints JSON to stdout."
     )
     parser = argparse.ArgumentParser(
@@ -1127,7 +1137,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--playbook",
-        help="Path to the assigned focus playbook markdown file (validates mode numbers under --worker).",
+        help="Path to a focus playbook markdown file or a theme slug (validates mode numbers under --worker).",
     )
     parser.add_argument(
         "--cluster",
@@ -1177,6 +1187,22 @@ def _validate_diff_index(raw: str | None) -> StagedDiffIndex | None:
         ) from exc
 
 
+_FOCUS_AREAS_DIR = (
+    pathlib.Path(__file__).resolve().parents[1] / "references" / "focus_areas"
+)
+_PLAYBOOK_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+def _focus_area_playbooks() -> dict[str, pathlib.Path]:
+    if not _FOCUS_AREAS_DIR.is_dir():
+        return {}
+    return {
+        path.stem: path
+        for path in sorted(_FOCUS_AREAS_DIR.glob("*.md"))
+        if path.name != "README.md" and _PLAYBOOK_SLUG_RE.fullmatch(path.stem)
+    }
+
+
 def _validate_playbook(raw: str | None) -> pathlib.Path | None:
     if raw is None:
         return None
@@ -1184,7 +1210,18 @@ def _validate_playbook(raw: str | None) -> pathlib.Path | None:
         raise _CliUsageError("--playbook path must not be empty.")
     path = pathlib.Path(raw)
     if not path.is_file():
-        raise _CliUsageError(f"--playbook is not a readable file: {path}")
+        if _PLAYBOOK_SLUG_RE.fullmatch(raw):
+            valid = _focus_area_playbooks()
+            matched = valid.get(raw)
+            if matched is not None:
+                path = matched
+            else:
+                slugs = ", ".join(sorted(valid))
+                raise _CliUsageError(
+                    f"unknown --playbook slug '{raw}'. Valid slugs: {slugs}"
+                )
+        else:
+            raise _CliUsageError(f"--playbook is not a readable file: {path}")
     try:
         path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:

@@ -331,6 +331,15 @@ class TestClassifyRing(unittest.TestCase):
         self.assertEqual(ring, 0)
         self.assertEqual(rule, "scratch-or-sandbox")
 
+    def test_sandbox_ring0_only_at_top_level(self):
+        ring, rule = classify_file_ring("sandbox/exp.py")
+        self.assertEqual(ring, 0)
+        self.assertEqual(rule, "scratch-or-sandbox")
+
+        ring, rule = classify_file_ring("typescript/catalogs/shared/sandbox/sandbox.ts")
+        self.assertEqual(ring, 2)
+        self.assertEqual(rule, "application-logic")
+
     def test_ring_1_tooling_ci_and_tests(self):
         ring, rule = classify_file_ring(".github/workflows/ci.yml")
         self.assertEqual(ring, 1)
@@ -706,6 +715,79 @@ class TestClassifyCombined(unittest.TestCase):
             scan_ring_risk_signals(ci_diff),
             ["subprocess-or-ci-permissions"],
         )
+
+    def test_nested_sandbox_and_caller_boundary_risk_signals(self):
+        nested_sandbox_diff = (
+            "diff --git a/typescript/catalogs/shared/sandbox/sandbox.ts "
+            "b/typescript/catalogs/shared/sandbox/sandbox.ts\n"
+            "--- a/typescript/catalogs/shared/sandbox/sandbox.ts\n"
+            "+++ b/typescript/catalogs/shared/sandbox/sandbox.ts\n"
+            "@@ -1,0 +1,360 @@\n"
+            "+export const ready = true;\n"
+            + "".join(f"+const v{i} = step({i});\n" for i in range(359))
+        )
+        nested_res = classify_combined([], self.root, nested_sandbox_diff)
+        self.assertEqual(nested_res["ring"]["ring"], 2)
+        self.assertEqual(nested_res["ring"]["review_level"], "panel")
+        self.assertEqual(nested_res["ring"]["flags"], ["--panel"])
+        self.assertEqual(nested_res["ring"]["risk_signals"], ["auth-or-trust-boundary"])
+
+        boundary_tokens = (
+            "const cfg = { allowedCallers: ['app'] };",
+            "allowed_callers = ('app',)",
+            "const opts = { requiresUserActivation: true };",
+            "requires_user_activation = True",
+            "iframe.setAttribute('sandbox', 'allow-same-origin');",
+            "iframe.setAttribute('sandbox', 'allow-scripts');",
+            "window.postMessage(payload, origin);",
+            "if (event.origin !== expectedOrigin) return;",
+            "check_caller(ctx)",
+            "enter_trust_boundary = trust_boundary(req)",
+        )
+        for token_line in boundary_tokens:
+            with self.subTest(token_line=token_line):
+                token_diff = (
+                    "diff --git a/src/bridge.ts b/src/bridge.ts\n"
+                    "--- a/src/bridge.ts\n"
+                    "+++ b/src/bridge.ts\n"
+                    "@@ -1,0 +1,1 @@\n"
+                    f"+{token_line}\n"
+                )
+                self.assertEqual(
+                    scan_ring_risk_signals(token_diff), ["auth-or-trust-boundary"]
+                )
+
+        caller_diff = (
+            "diff --git a/src/bridge.ts b/src/bridge.ts\n"
+            "--- a/src/bridge.ts\n"
+            "+++ b/src/bridge.ts\n"
+            "@@ -1,0 +1,360 @@\n"
+            "+const cfg = { allowedCallers: ['app'], requiresUserActivation: true };\n"
+            "+window.postMessage(payload, '*');\n"
+            + "".join(f"+const line{i} = compute({i});\n" for i in range(358))
+        )
+        caller_res = classify_combined([], self.root, caller_diff)
+        self.assertEqual(caller_res["ring"]["ring"], 2)
+        self.assertEqual(caller_res["ring"]["review_level"], "panel")
+        self.assertEqual(caller_res["ring"]["flags"], ["--panel"])
+        self.assertEqual(caller_res["ring"]["risk_signals"], ["auth-or-trust-boundary"])
+
+    def test_ring0_scratch_excluded_from_risk_scan(self):
+        mixed_diff = (
+            _make_diff_block("src/service.py", 360)
+            + "diff --git a/sandbox/exp.py b/sandbox/exp.py\n"
+            "--- a/sandbox/exp.py\n"
+            "+++ b/sandbox/exp.py\n"
+            "@@ -1,0 +1,2 @@\n"
+            "+window.postMessage(payload, '*')\n"
+            "+check_caller(req)\n"
+        )
+        self.assertEqual(scan_ring_risk_signals(mixed_diff), [])
+        res = classify_combined([], self.root, mixed_diff)
+        self.assertEqual(res["ring"]["ring"], 2)
+        self.assertEqual(res["ring"]["risk_signals"], [])
+        self.assertEqual(res["ring"]["review_level"], "standard")
+        self.assertEqual(res["ring"]["flags"], [])
 
 
 if __name__ == "__main__":
