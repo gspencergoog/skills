@@ -94,7 +94,12 @@ ______________________________________________________________________
 
    The script prints a compact summary table of unresolved threads to `stdout` and writes `<conversation-scratch-directory>/proposals.json`.
 
-4. **Populate Proposals File**: Edit `<conversation-scratch-directory>/proposals.json` to formulate a concrete technical fix (`proposedFix`) and draft reply (`draftReply`), adjusting `action` (`accept`, `decline`, `clarify`) or `assessment` (`urgent`, `solid`, `meh`, `disagree`) as appropriate. The dashboard pre-selects the DECISION radio from `action` and shows `assessment` as a read-only tag on each thread, so set both deliberately; a `disagree` assessment should normally pair with `action: "decline"`.
+4. **Populate Proposals File**: Edit `<conversation-scratch-directory>/proposals.json` to formulate a concrete technical fix (`proposedFix`) and draft reply (`draftReply` or sparse `draftReplies`), adjusting `action` (`accept`, `reply`, `clarify`, `decline`) and `assessment` (`urgent`, `solid`, `meh`, `disagree`) as appropriate. The dashboard pre-selects the DECISION radio from `action` and shows `assessment` as a read-only tag on each thread, so set both deliberately:
+   - `accept` (**Fix & Reply**): edit code, post reply, default `resolve: true`.
+   - `reply` (**Reply Only**): no code changes, post reply, default `resolve: true`. Use for "already fixed in a later commit", answering reviewer questions, or explaining design without changing code.
+   - `clarify` (**Ask Clarification**): no code changes, post reply, default `resolve: false`. Reserve strictly for comments where you need a response from the reviewer before acting.
+   - `decline` (**Decline**): no code changes, post pushback reply, default `resolve: true`. Normally pairs with `assessment: "disagree"`.
+   - Populate `draftReply` (or `draftReplies[action]`) for the recommended action. On borderline threads (such as `meh` nits or close `decline` calls), you may optionally add 1 plausible alternate entry in `draftReplies` instead of drafting all 4 actions on every thread.
 
    ```json
    {
@@ -105,6 +110,10 @@ ______________________________________________________________________
        "summary": "Clarify function call context",
        "proposedFix": "Clarify each function call context to specify who initiates the call and where execution takes place.",
        "draftReply": "Clarified each function call context as requested.",
+       "draftReplies": {
+         "accept": "Clarified each function call context as requested.",
+         "decline": "Keeping the current wording to stay consistent with the surrounding glossary entries."
+       },
        "action": "accept",
        "assessment": "solid"
      }
@@ -168,7 +177,7 @@ Once the dashboard review completes (or auto-approved):
    - Apply the suggestion or implement the fix in the target file.
    - If `agentInstructions` is populated, prioritize those instructions over your original `proposedFix`.
    - When refactoring code in response to readability, maintainability, or "simplify this" feedback, run the [cognitive-complexity](../cognitive-complexity/SKILL.md) skill before and after edits to confirm cognitive complexity was reduced.
-   - If `action: "decline"` or `action: "clarify"`, skip code changes for that thread.
+   - If `action` is `"reply"`, `"clarify"`, or `"decline"`, skip code changes for that thread.
 
 4. **Add Regression Tests**: When fixing any reviewer-reported bug or logic flaw, add targeted unit tests to verify the fix and prevent future regressions.
 

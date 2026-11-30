@@ -62,6 +62,7 @@ class TestScaffoldProposals(unittest.TestCase):
         self.assertEqual(scaffold["PRRT_1"]["suggestion"], "void foo() {}")
         self.assertEqual(scaffold["PRRT_1"]["proposedFix"], "")
         self.assertEqual(scaffold["PRRT_1"]["draftReply"], "")
+        self.assertEqual(scaffold["PRRT_1"]["draftReplies"], {})
         self.assertEqual(scaffold["PRRT_1"]["action"], "accept")
         self.assertEqual(scaffold["PRRT_1"]["assessment"], "solid")
         self.assertEqual(len(summaries), 1)

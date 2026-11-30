@@ -183,6 +183,76 @@ def expected_pr_identity(report_data):
     return expected_branch, expected_repo, head_ref_oid
 
 
+ALLOWED_ACTIONS = ("accept", "reply", "clarify", "decline")
+
+
+def _load_proposals_map(data_dir, proposals_file=None, *, warn_on_error=False):
+    """Loads proposals.json as a {thread_id: proposal_dict} mapping."""
+    proposals_path = (
+        proposals_file if proposals_file else os.path.join(data_dir, "proposals.json")
+    )
+    if not os.path.exists(proposals_path):
+        return {}
+    try:
+        with open(proposals_path, "r", encoding="utf-8") as pf:
+            proposals_data = json.load(pf)
+    except Exception as e:
+        if warn_on_error:
+            print(f"Warning: Failed to parse '{proposals_path}': {e}", file=sys.stderr)
+        return {}
+
+    if isinstance(proposals_data, dict):
+        nested = proposals_data.get("proposals")
+        if isinstance(nested, dict):
+            return nested
+        return proposals_data
+    if isinstance(proposals_data, list):
+        return {
+            item["threadId"]: item
+            for item in proposals_data
+            if isinstance(item, dict) and "threadId" in item
+        }
+    return {}
+
+
+def _normalize_proposal(proposal):
+    """Returns a shallow copy of proposal with allowlisted action and filtered draftReplies."""
+    if not isinstance(proposal, dict):
+        return {}
+    normalized = dict(proposal)
+    if "action" in normalized:
+        raw_action = normalized["action"]
+        normalized["action"] = (
+            raw_action if raw_action in ALLOWED_ACTIONS else ALLOWED_ACTIONS[0]
+        )
+    raw_replies = normalized.get("draftReplies")
+    if isinstance(raw_replies, dict):
+        filtered = {
+            k: v
+            for k, v in raw_replies.items()
+            if k in ALLOWED_ACTIONS and isinstance(v, str)
+        }
+        normalized["draftReplies"] = filtered
+    elif "draftReplies" in normalized:
+        normalized["draftReplies"] = {}
+    return normalized
+
+
+def _resolve_proposal_reply(proposal, thread, action):
+    """Resolves the best non-empty agent reply for action, ignoring whitespace-only strings."""
+    draft_replies = proposal.get("draftReplies")
+    candidates = [
+        draft_replies.get(action) if isinstance(draft_replies, dict) else None,
+        proposal.get("draftReply"),
+        proposal.get("reply"),
+        thread.get("draftReply"),
+    ]
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate
+    return ""
+
+
 def build_comments_payload(data_dir, proposals_file=None, project_dir="."):
     """Loads pr_comments.json, merges proposals.json if present, and attaches gitState."""
     comments_path = os.path.join(data_dir, "pr_comments.json")
@@ -192,39 +262,24 @@ def build_comments_payload(data_dir, proposals_file=None, project_dir="."):
     with open(comments_path, "r", encoding="utf-8") as f:
         report_data = json.load(f)
 
-    proposals_path = proposals_file if proposals_file else os.path.join(data_dir, "proposals.json")
-    if os.path.exists(proposals_path):
-        try:
-            with open(proposals_path, "r", encoding="utf-8") as pf:
-                proposals_data = json.load(pf)
-            proposals_map = {}
-            if isinstance(proposals_data, dict):
-                if "proposals" in proposals_data and isinstance(proposals_data["proposals"], dict):
-                    proposals_map = proposals_data["proposals"]
-                else:
-                    proposals_map = proposals_data
-            elif isinstance(proposals_data, list):
-                for item in proposals_data:
-                    if isinstance(item, dict) and "threadId" in item:
-                        proposals_map[item["threadId"]] = item
-
-            for thread in report_data.get("threads", []):
-                tid = thread.get("id")
-                if tid and tid in proposals_map:
-                    proposal = proposals_map[tid]
-                    if isinstance(proposal, dict):
-                        if "proposedFix" in proposal:
-                            thread["proposedFix"] = proposal["proposedFix"]
-                        if "draftReply" in proposal:
-                            thread["draftReply"] = proposal["draftReply"]
-                        if "action" in proposal:
-                            thread["action"] = proposal["action"]
-                        if "assessment" in proposal:
-                            thread["rating"] = proposal["assessment"]
-                        elif "rating" in proposal:
-                            thread["rating"] = proposal["rating"]
-        except Exception:
-            pass
+    proposals_map = _load_proposals_map(data_dir, proposals_file)
+    for thread in report_data.get("threads", []):
+        tid = thread.get("id")
+        if tid and tid in proposals_map:
+            proposal = _normalize_proposal(proposals_map[tid])
+            if proposal:
+                if "proposedFix" in proposal:
+                    thread["proposedFix"] = proposal["proposedFix"]
+                if "draftReply" in proposal:
+                    thread["draftReply"] = proposal["draftReply"]
+                if "draftReplies" in proposal:
+                    thread["draftReplies"] = proposal["draftReplies"]
+                if "action" in proposal:
+                    thread["action"] = proposal["action"]
+                if "assessment" in proposal:
+                    thread["rating"] = proposal["assessment"]
+                elif "rating" in proposal:
+                    thread["rating"] = proposal["rating"]
 
     expected_branch, expected_repo, head_ref_oid = expected_pr_identity(report_data)
     git_state = check_git_state(project_dir, expected_branch, expected_repo, head_ref_oid)
@@ -482,20 +537,7 @@ def generate_artifact_report(data_dir, project_dir):
         report_data = json.load(f)
 
     # Proposals overlay
-    proposals_path = os.path.join(data_dir, "proposals.json")
-    proposals_map = {}
-    if os.path.exists(proposals_path):
-        try:
-            with open(proposals_path, "r", encoding="utf-8") as pf:
-                pdata = json.load(pf)
-            if isinstance(pdata, dict):
-                proposals_map = pdata.get("proposals", pdata)
-            elif isinstance(pdata, list):
-                for item in pdata:
-                    if isinstance(item, dict) and "threadId" in item:
-                        proposals_map[item["threadId"]] = item
-        except Exception:
-            pass
+    proposals_map = _load_proposals_map(data_dir)
 
     expected_branch = report_data.get("headRefName", "")
     head_ref_oid = report_data.get("headRefOid", "")
@@ -526,12 +568,16 @@ def generate_artifact_report(data_dir, project_dir):
     else:
         for i, t in enumerate(threads):
             tid = t.get("id", "")
-            prop = proposals_map.get(tid, {})
+            prop = _normalize_proposal(proposals_map.get(tid, {}))
+            action = prop.get("action") or t.get("action") or "accept"
+            if action not in ALLOWED_ACTIONS:
+                action = ALLOWED_ACTIONS[0]
             proposed_fix = prop.get("proposedFix") or t.get("proposedFix", "")
-            draft_reply = prop.get("draftReply") or t.get("draftReply", "")
+            draft_reply = _resolve_proposal_reply(prop, t, action)
 
             lines.append(f"### Comment #{i+1} (Thread `{tid}`): `{t.get('path')}` (Line {t.get('line') or t.get('originalLine') or 'File'})")
             lines.append(f"- **Local Status**: `{t.get('localStatus', 'Pending review')}`")
+            lines.append(f"- **Action**: `{action}`")
             if proposed_fix:
                 lines.append(f"- **Proposed Fix**: {proposed_fix}")
             if draft_reply:
@@ -589,23 +635,7 @@ def synthesize_auto_approved_state(data_dir, proposals_file=None):
     with open(comments_path, "r", encoding="utf-8") as f:
         report_data = json.load(f)
 
-    proposals_path = proposals_file if proposals_file else os.path.join(data_dir, "proposals.json")
-    proposals_map = {}
-    if os.path.exists(proposals_path):
-        try:
-            with open(proposals_path, "r", encoding="utf-8") as pf:
-                proposals_data = json.load(pf)
-            if isinstance(proposals_data, dict):
-                if "proposals" in proposals_data and isinstance(proposals_data["proposals"], dict):
-                    proposals_map = proposals_data["proposals"]
-                else:
-                    proposals_map = proposals_data
-            elif isinstance(proposals_data, list):
-                for item in proposals_data:
-                    if isinstance(item, dict) and "threadId" in item:
-                        proposals_map[item["threadId"]] = item
-        except Exception as e:
-            print(f"Warning: Failed to parse '{proposals_path}': {e}", file=sys.stderr)
+    proposals_map = _load_proposals_map(data_dir, proposals_file, warn_on_error=True)
 
     decisions = []
     for thread in report_data.get("threads", []):
@@ -613,23 +643,35 @@ def synthesize_auto_approved_state(data_dir, proposals_file=None):
         if not tid:
             continue
 
-        proposal = proposals_map.get(tid, {}) if isinstance(proposals_map, dict) else {}
-        if not isinstance(proposal, dict):
-            proposal = {}
-
+        proposal = _normalize_proposal(proposals_map.get(tid, {}))
         action = proposal.get("action") or thread.get("action") or "accept"
+        if action not in ALLOWED_ACTIONS:
+            action = ALLOWED_ACTIONS[0]
         rating = proposal.get("assessment") or proposal.get("rating") or thread.get("rating") or "solid"
 
-        fallback_reply = "Applied suggestion." if thread.get("suggestion") else "Fixed."
-        reply = proposal.get("draftReply") or proposal.get("reply") or thread.get("draftReply") or fallback_reply
+        reply = _resolve_proposal_reply(proposal, thread, action)
+        approved = True
+        if not reply:
+            if action == "accept":
+                reply = "Applied suggestion." if thread.get("suggestion") else "Fixed."
+            elif action == "reply":
+                reply = "Already addressed."
+            else:
+                approved = False
+                reply = ""
+                print(
+                    f"Warning: Thread {tid} has action '{action}' without a draft reply; "
+                    "marking approved=False to avoid posting an unfinished stub.",
+                    file=sys.stderr,
+                )
 
-        default_resolve = action in ("accept", "decline")
+        default_resolve = action != "clarify"
         resolve = proposal.get("resolve", default_resolve)
         agent_instructions = proposal.get("agentInstructions") or proposal.get("instructions") or ""
 
         decisions.append({
             "threadId": tid,
-            "approved": True,
+            "approved": approved,
             "action": action,
             "rating": rating,
             "reply": reply,

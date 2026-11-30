@@ -1258,6 +1258,104 @@ class TestAutoApproveMode(unittest.TestCase):
         self.assertEqual(d1["reply"], "Custom reply.")
         self.assertTrue(d1["resolve"])
 
+    def test_normalize_proposal_filters_draft_replies_and_actions(self):
+        from launch_dashboard import _normalize_proposal
+
+        # Omitted action is preserved as omitted (does not clobber thread['action']).
+        omitted = _normalize_proposal({
+            "draftReplies": {
+                "accept": "Fixed.",
+                "reply": "Already addressed.",
+                "bogus": "Dropped",
+                "decline": 123,
+            }
+        })
+        self.assertNotIn("action", omitted)
+        self.assertEqual(
+            omitted["draftReplies"],
+            {"accept": "Fixed.", "reply": "Already addressed."},
+        )
+
+        # Unknown action falls back to "accept"; malformed draftReplies becomes {}.
+        malformed = _normalize_proposal({"action": "nope", "draftReplies": ["bad"]})
+        self.assertEqual(malformed["action"], "accept")
+        self.assertEqual(malformed["draftReplies"], {})
+
+        # Non-dict proposal returns {}.
+        self.assertEqual(_normalize_proposal("not-a-dict"), {})
+
+    def test_synthesize_auto_approved_reply_action_and_stub_guard(self):
+        import io
+        from contextlib import redirect_stderr
+        from launch_dashboard import synthesize_auto_approved_state
+
+        with open(self.proposals_file, "w", encoding="utf-8") as f:
+            json.dump({
+                "t1": {
+                    "action": "reply",
+                    "draftReply": "",
+                },
+                "t2": {
+                    "action": "decline",
+                    "draftReply": "   ",
+                    "draftReplies": {"decline": "\n  "},
+                },
+            }, f)
+
+        stderr_buf = io.StringIO()
+        with redirect_stderr(stderr_buf):
+            state_file, count = synthesize_auto_approved_state(self.data_dir)
+        self.assertEqual(count, 2)
+
+        with open(state_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        by_id = {d["threadId"]: d for d in data["decisions"]}
+
+        self.assertTrue(by_id["t1"]["approved"])
+        self.assertEqual(by_id["t1"]["action"], "reply")
+        self.assertEqual(by_id["t1"]["reply"], "Already addressed.")
+        self.assertTrue(by_id["t1"]["resolve"])
+
+        self.assertFalse(by_id["t2"]["approved"])
+        self.assertEqual(by_id["t2"]["action"], "decline")
+        self.assertEqual(by_id["t2"]["reply"], "")
+        self.assertIn("t2", stderr_buf.getvalue())
+
+    def test_synthesize_auto_approved_draft_replies_precedence_and_artifact_report(self):
+        from launch_dashboard import generate_artifact_report, synthesize_auto_approved_state
+
+        with open(self.proposals_file, "w", encoding="utf-8") as f:
+            json.dump({
+                "t1": {
+                    "action": "reply",
+                    "draftReply": "Legacy fallback",
+                    "draftReplies": {
+                        "reply": "Already fixed in commit abc1234.",
+                        "accept": "Applied fix.",
+                    },
+                },
+                "t2": {
+                    "action": "clarify",
+                    "draftReplies": {"clarify": "Which error code do you expect?"},
+                },
+            }, f)
+
+        state_file, _ = synthesize_auto_approved_state(self.data_dir)
+        with open(state_file, "r", encoding="utf-8") as f:
+            by_id = {d["threadId"]: d for d in json.load(f)["decisions"]}
+        self.assertEqual(by_id["t1"]["reply"], "Already fixed in commit abc1234.")
+        self.assertTrue(by_id["t1"]["resolve"])
+        self.assertEqual(by_id["t2"]["reply"], "Which error code do you expect?")
+        self.assertFalse(by_id["t2"]["resolve"])
+
+        report_path = generate_artifact_report(self.data_dir, ".")
+        with open(report_path, "r", encoding="utf-8") as f:
+            report_text = f.read()
+        self.assertIn("- **Action**: `reply`", report_text)
+        self.assertIn("- **Draft Reply**: Already fixed in commit abc1234.", report_text)
+        self.assertIn("- **Action**: `clarify`", report_text)
+        self.assertIn("- **Draft Reply**: Which error code do you expect?", report_text)
+
     @patch('launch_dashboard.run_git')
     @patch('sys.argv', ['launch_dashboard.py', '--data-dir', 'temp_auto_approve_test_dir', '--auto-approve'])
     @patch('sys.exit')
@@ -1683,6 +1781,8 @@ feedbackData = {
 
 const card1 = createThreadCard(feedbackData.threads[0]);
 const card2 = createThreadCard(feedbackData.threads[1]);
+const t1DefaultTab = replyTabs['t1'];
+const t2DefaultTab = replyTabs['t2'];
 
 elements['reply-tab-write-t1'] = makeEl('reply-tab-write-t1', { classes: ['active'], attrs: { 'aria-selected': 'true' } });
 elements['reply-tab-preview-t1'] = makeEl('reply-tab-preview-t1', { classes: [], attrs: { 'aria-selected': 'false' } });
@@ -1707,15 +1807,26 @@ const t1WriteRestored = elements['reply-text-t1'].style.display === 'block' && e
 switchReplyTab('t2', 'preview');
 updateAction('t2', 'clarify');
 const t2ClarifyPreview = elements['reply-preview-t2'].innerHTML;
+updateReply('t2', 'Custom clarify note');
+updateAction('t2', 'reply');
+const t2ReplyText = elements['reply-text-t2'].value;
+updateAction('t2', 'clarify');
+const t2ClarifyRestored = elements['reply-text-t2'].value;
 
 console.log(JSON.stringify({
   card1Html: card1.innerHTML,
+  t1DefaultTab,
+  t2DefaultTab,
   t1PreviewHtml,
   t1EditorHidden,
   t1PreviewVisible,
   t1PreviewSelected,
   t1WriteRestored,
   t2ClarifyPreview,
+  t2ReplyText,
+  t2ClarifyRestored,
+  t1Approved: decisions['t1'].approved,
+  t2Approved: decisions['t2'].approved,
   decisionKeys: Object.keys(decisions['t1']).sort(),
   emptyPreview: renderReplyPreviewHtml('   ')
 }));
@@ -1726,7 +1837,13 @@ console.log(JSON.stringify({
             out["card1Html"],
         )
         self.assertIn('<table class="md-table">', out["card1Html"])
+        self.assertIn('value="reply"', out["card1Html"])
+        self.assertIn("Reply Only", out["card1Html"])
         self.assertNotIn("white-space: pre-wrap", out["card1Html"])
+        self.assertEqual(out["t1DefaultTab"], "preview")
+        self.assertEqual(out["t2DefaultTab"], "preview")
+        self.assertIn('id="reply-tab-preview-t1" class="comment-tab active"', out["card1Html"])
+        self.assertIn('id="reply-preview-t1" class="markdown-rendered comment-preview" style="display: block;"', out["card1Html"])
         self.assertTrue(out["t1EditorHidden"])
         self.assertTrue(out["t1PreviewVisible"])
         self.assertTrue(out["t1PreviewSelected"])
@@ -1734,6 +1851,10 @@ console.log(JSON.stringify({
         self.assertIn("<mo>≠</mo>", out["t1PreviewHtml"])
         self.assertNotIn("<script>", out["t1PreviewHtml"])
         self.assertIn("Could you clarify what you mean by...", out["t2ClarifyPreview"])
+        self.assertEqual(out["t2ReplyText"], "Already addressed.")
+        self.assertEqual(out["t2ClarifyRestored"], "Custom clarify note")
+        self.assertTrue(out["t1Approved"])
+        self.assertTrue(out["t2Approved"])
         self.assertEqual(
             out["decisionKeys"],
             ["action", "agentInstructions", "approved", "rating", "reply", "resolve"],

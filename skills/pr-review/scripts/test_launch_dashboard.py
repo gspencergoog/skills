@@ -1470,6 +1470,9 @@ reviewData = {
   ]
 };
 
+// 0. Default tab mode is preview
+if (summaryTabMode !== 'preview') throw new Error('Expected default summaryTabMode=preview, got ' + summaryTabMode);
+
 // 1. Empty preview renders placeholder
 const emptyHtml = renderCommentPreviewHtml('   ');
 if (!emptyHtml.includes('Nothing to preview')) throw new Error('Expected empty placeholder: ' + emptyHtml);

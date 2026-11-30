@@ -1120,12 +1120,12 @@
       <div class="comment-box" id="summary-comment-box">
         <div class="comment-tabs-header">
           <div class="comment-tabs" role="tablist" aria-label="Review Summary view mode">
-            <button type="button" id="summary-tab-write" class="comment-tab active" role="tab" aria-selected="true" onclick="switchSummaryTab('write')">Write</button>
-            <button type="button" id="summary-tab-preview" class="comment-tab" role="tab" aria-selected="false" onclick="switchSummaryTab('preview')">Preview</button>
+            <button type="button" id="summary-tab-write" class="comment-tab" role="tab" aria-selected="false" onclick="switchSummaryTab('write')">Write</button>
+            <button type="button" id="summary-tab-preview" class="comment-tab active" role="tab" aria-selected="true" onclick="switchSummaryTab('preview')">Preview</button>
           </div>
         </div>
-        <textarea id="review-summary-text" class="markdown-editor" rows="8" placeholder="Overall assessment and the reason for the verdict. Don't list individual issues; the inline comments carry them."></textarea>
-        <div id="review-summary-preview" class="markdown-rendered comment-preview" style="display: none;"></div>
+        <textarea id="review-summary-text" class="markdown-editor" rows="8" style="display: none;" placeholder="Overall assessment and the reason for the verdict. Don't list individual issues; the inline comments carry them."></textarea>
+        <div id="review-summary-preview" class="markdown-rendered comment-preview" style="display: block;"></div>
       </div>
       <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;">
         💡 Any approved observations located outside diff hunks will automatically be appended to this summary on submission.
@@ -1314,10 +1314,11 @@
     (reviewData.findings || []).forEach(f => {
       f._initial_comment = f.draft_comment || '';
       if (f.approved === undefined) f.approved = true;
+      if (f._tab === undefined) f._tab = 'preview';
     });
 
     renderPRMetadata();
-    switchSummaryTab('write');
+    switchSummaryTab('preview');
     renderPRDescription();
     renderCleanAndStructural();
     checkMetadata();
@@ -2803,7 +2804,7 @@
     }
   }
 
-  let summaryTabMode = 'write';
+  let summaryTabMode = 'preview';
 
   function renderCommentPreviewHtml(markdown) {
     const trimmed = String(markdown || '').trim();
@@ -3059,7 +3060,7 @@
       : '';
     const location = formatFindingLocationHtml(finding);
     const detailsHtml = formatFindingDetailsHtml(finding);
-    const isPreview = finding._tab === 'preview';
+    const isPreview = finding._tab !== 'write';
 
     card.innerHTML = `
       <div class="finding-header">
@@ -3160,7 +3161,7 @@
     // Restore the draft as it was when the dashboard loaded.
     finding.draft_comment = finding._initial_comment || '';
     if (editor) editor.value = finding.draft_comment;
-    if (finding._tab === 'preview') {
+    if (finding._tab !== 'write') {
       const preview = document.getElementById(`comment-preview-${index}`);
       if (preview) preview.innerHTML = renderCommentPreviewHtml(finding.draft_comment);
     }
@@ -3220,7 +3221,7 @@
     }
     if (editor) editor.value = updated;
     finding.draft_comment = updated;
-    if (finding._tab === 'preview') {
+    if (finding._tab !== 'write') {
       const preview = document.getElementById(`comment-preview-${index}`);
       if (preview) preview.innerHTML = renderCommentPreviewHtml(finding.draft_comment);
     }

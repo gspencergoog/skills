@@ -303,10 +303,45 @@
     
     .action-row {
       display: flex;
-      gap: 24px;
-      margin-bottom: 12px;
+      gap: 20px;
+      margin-bottom: 6px;
       align-items: center;
       flex-wrap: wrap;
+    }
+
+    .action-effect-bar {
+      font-size: 0.8rem;
+      color: var(--text-light);
+      margin-bottom: 12px;
+      padding: 4px 8px;
+      background-color: rgba(255, 255, 255, 0.03);
+      border-radius: 4px;
+      border-left: 2px solid var(--border-color);
+    }
+
+    .bulk-actions-toolbar {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .bulk-action-btn {
+      padding: 6px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border-color);
+      background-color: var(--card-bg);
+      color: var(--text-color);
+      font-family: inherit;
+      font-size: 0.82rem;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color 0.15s, border-color 0.15s;
+    }
+
+    .bulk-action-btn:hover {
+      background-color: rgba(255, 255, 255, 0.06);
+      border-color: var(--text-light);
     }
     
     .action-option {
@@ -1041,6 +1076,8 @@
     let feedbackData = null;
     const decisions = {};
     const replyTabs = {};
+    const draftsByAction = {};
+    const resolveTouched = {};
 
     const REVIEW_TOKEN = /* __REVIEW_TOKEN__ */ "";
 
@@ -1176,7 +1213,41 @@
 
     // Allowed decision values. Unknown values from a hand-edited
     // proposals.json fall back to the first entry of each list.
-    const ACTIONS = ['accept', 'clarify', 'decline'];
+    const ACTIONS = ['accept', 'reply', 'clarify', 'decline'];
+    const ACTION_META = {
+      accept: {
+        label: 'Fix & Reply',
+        summary: 'Fix & reply',
+        editsCode: true,
+        defaultResolve: true,
+        tooltip: 'Implement the fix in code, post the reply, and resolve the thread.',
+        stock: (thread) => (thread && thread.suggestion ? 'Applied suggestion.' : 'Fixed.')
+      },
+      reply: {
+        label: 'Reply Only',
+        summary: 'Reply only (no code change)',
+        editsCode: false,
+        defaultResolve: true,
+        tooltip: 'No code changes; post an explanation or "already fixed" reply and resolve.',
+        stock: () => 'Already addressed.'
+      },
+      clarify: {
+        label: 'Ask Clarification',
+        summary: 'Ask clarification',
+        editsCode: false,
+        defaultResolve: false,
+        tooltip: 'No code changes; post a question and leave the thread open.',
+        stock: () => 'Could you clarify what you mean by...'
+      },
+      decline: {
+        label: 'Decline',
+        summary: 'Decline comment',
+        editsCode: false,
+        defaultResolve: true,
+        tooltip: 'No code changes; explain why the suggestion is declined and resolve.',
+        stock: () => 'Keeping as-is because...'
+      }
+    };
     const RATINGS = ['urgent', 'solid', 'meh', 'disagree'];
     const RATING_LABELS = {
       urgent: '🔥 Urgent',
@@ -1184,39 +1255,53 @@
       meh: '🤷 Meh',
       disagree: '👎 Disagree'
     };
-    const CLARIFY_TEMPLATE = 'Could you clarify what you mean by...';
-    const DECLINE_TEMPLATE = 'Declining this because...';
-    const ACCEPT_TEMPLATES = ['Applied suggestion.', 'Fixed.'];
 
-    // Returns the reply the dashboard would insert for `action` when nothing
-    // better is available. For `accept`, an agent-drafted reply wins.
     function stockReplyFor(thread, action) {
-      if (action === 'clarify') return CLARIFY_TEMPLATE;
-      if (action === 'decline') return DECLINE_TEMPLATE;
-      return thread.draftReply || (thread.suggestion ? ACCEPT_TEMPLATES[0] : ACCEPT_TEMPLATES[1]);
+      const meta = ACTION_META[action] || ACTION_META.accept;
+      return meta.stock(thread);
     }
 
-    // True when `text` is empty or one of the dashboard's own templates,
-    // meaning neither the agent nor the user wrote it.
-    function isStockReply(text) {
-      const trimmed = (text || '').trim();
-      return trimmed === ''
-        || ACCEPT_TEMPLATES.includes(trimmed)
-        || trimmed === CLARIFY_TEMPLATE
-        || trimmed === DECLINE_TEMPLATE;
+    function seedDraftsByAction(thread, initialAction) {
+      const rawMap = thread && thread.draftReplies && typeof thread.draftReplies === 'object' && !Array.isArray(thread.draftReplies)
+        ? thread.draftReplies
+        : {};
+      const legacyDraft = typeof (thread && thread.draftReply) === 'string' && thread.draftReply.trim()
+        ? thread.draftReply
+        : '';
+      const seeded = {};
+      for (const action of ACTIONS) {
+        const mapped = typeof rawMap[action] === 'string' && rawMap[action].trim() ? rawMap[action] : '';
+        if (mapped) {
+          seeded[action] = mapped;
+        } else if (action === initialAction && legacyDraft) {
+          seeded[action] = legacyDraft;
+        } else {
+          seeded[action] = stockReplyFor(thread, action);
+        }
+      }
+      return seeded;
     }
 
-    // Builds the initial decision for a thread from the proposal fields that
-    // launch_dashboard.py merges into /api/comments (action, rating, draftReply).
+    function formatActionEffect(d) {
+      const meta = ACTION_META[d.action] || ACTION_META.accept;
+      const codePart = meta.editsCode ? 'Edits code' : 'No code change';
+      const replyPart = (d.reply || '').trim() ? 'Posts reply' : 'No reply posted';
+      const resolvePart = d.resolve ? 'Resolves thread' : 'Leaves thread open';
+      return `${codePart} · ${replyPart} · ${resolvePart}`;
+    }
+
+    // Pure initializer: builds the initial decision for a thread from the
+    // proposal fields launch_dashboard.py merges into /api/comments.
     function initialDecision(thread) {
       const action = ACTIONS.includes(thread.action) ? thread.action : ACTIONS[0];
       const rating = RATINGS.includes(thread.rating) ? thread.rating : RATINGS[1];
+      const seeded = seedDraftsByAction(thread, action);
       return {
-        approved: false,
+        approved: true,
         action: action,
         rating: rating,
-        reply: thread.draftReply || stockReplyFor(thread, action),
-        resolve: action !== 'clarify',
+        reply: seeded[action],
+        resolve: ACTION_META[action].defaultResolve,
         agentInstructions: ''
       };
     }
@@ -2686,6 +2771,12 @@
         for (const k of Object.keys(replyTabs)) {
           delete replyTabs[k];
         }
+        for (const k of Object.keys(draftsByAction)) {
+          delete draftsByAction[k];
+        }
+        for (const k of Object.keys(resolveTouched)) {
+          delete resolveTouched[k];
+        }
         renderThreads(feedbackData.threads);
         renderReviews(feedbackData.reviews);
         renderGeneralComments(feedbackData.comments);
@@ -2701,21 +2792,19 @@
       }
     }
 
-    function resolveLocalStatusBadge(thread, decision) {
+    function resolveLocalStatusBadge(thread) {
       const localStatus = thread.localStatus || '';
       if (localStatus.startsWith('Addressed')) {
-        decision.approved = true;
         return '<span class="badge status-addressed">Addressed (Local)</span>';
       }
       if (localStatus.startsWith('Modified')) {
-        decision.approved = true;
         return '<span class="badge status-modified">Modified Locally</span>';
       }
       return '<span class="badge">Unaddressed</span>';
     }
 
     function renderThreadStatusBadgesHtml(thread, decision) {
-      const localStatusBadge = resolveLocalStatusBadge(thread, decision);
+      const localStatusBadge = resolveLocalStatusBadge(thread);
       const outdatedBadge = thread.isOutdated ? '<span class="badge outdated">Outdated (Pushed)</span>' : '';
       const resolvedBadge = thread.isResolved ? '<span class="badge status-addressed">Resolved (GitHub)</span>' : '';
       const hiddenBadge = thread.isHidden ? '<span class="badge outdated">Hidden/Minimized</span>' : '';
@@ -2826,35 +2915,34 @@
       const approvedBg = d.approved ? '#10b981' : '#3b82f6';
       const approvedIcon = d.approved ? '☑' : '☐';
       const approvedText = d.approved ? 'Action Approved' : 'Approve Action';
+      const actionOptionsHtml = ACTIONS.map(actionKey => {
+        const meta = ACTION_META[actionKey];
+        const checked = d.action === actionKey ? 'checked' : '';
+        return `
+            <label class="action-option" title="${escapeHtml(meta.tooltip)}">
+              <input type="radio" name="action-${thread.id}" value="${actionKey}" ${checked} onchange="updateAction('${thread.id}', '${actionKey}')">
+              ${meta.label}
+            </label>`;
+      }).join('');
       return `
         <div class="action-panel">
           <div class="action-row">
             <span style="font-size: 0.85rem; color: var(--text-light); font-weight:600;">DECISION:</span>
-            <label class="action-option">
-              <input type="radio" name="action-${thread.id}" value="accept" ${d.action === 'accept' ? 'checked' : ''} onchange="updateAction('${thread.id}', 'accept')">
-              Accept Fix
-            </label>
-            <label class="action-option">
-              <input type="radio" name="action-${thread.id}" value="clarify" ${d.action === 'clarify' ? 'checked' : ''} onchange="updateAction('${thread.id}', 'clarify')">
-              Request Clarification
-            </label>
-            <label class="action-option">
-              <input type="radio" name="action-${thread.id}" value="decline" ${d.action === 'decline' ? 'checked' : ''} onchange="updateAction('${thread.id}', 'decline')">
-              Decline/Ignore
-            </label>
+            ${actionOptionsHtml}
           </div>
+          <div id="action-effect-${thread.id}" class="action-effect-bar" aria-live="polite">${escapeHtml(formatActionEffect(d))}</div>
 
           <div class="reply-box">
             <label for="reply-text-${thread.id}">Draft Reply Comment:</label>
             <div class="comment-box" id="reply-box-${thread.id}">
               <div class="comment-tabs-header">
                 <div class="comment-tabs" role="tablist" aria-label="Draft reply view mode">
-                  <button type="button" id="reply-tab-write-${thread.id}" class="comment-tab active" role="tab" aria-selected="true" onclick="switchReplyTab('${thread.id}', 'write')">Write</button>
-                  <button type="button" id="reply-tab-preview-${thread.id}" class="comment-tab" role="tab" aria-selected="false" onclick="switchReplyTab('${thread.id}', 'preview')">Preview</button>
+                  <button type="button" id="reply-tab-write-${thread.id}" class="comment-tab" role="tab" aria-selected="false" onclick="switchReplyTab('${thread.id}', 'write')">Write</button>
+                  <button type="button" id="reply-tab-preview-${thread.id}" class="comment-tab active" role="tab" aria-selected="true" onclick="switchReplyTab('${thread.id}', 'preview')">Preview</button>
                 </div>
               </div>
-              <textarea id="reply-text-${thread.id}" class="reply-textarea" rows="4" oninput="updateReply('${thread.id}', this.value)">${escapeHtml(d.reply)}</textarea>
-              <div id="reply-preview-${thread.id}" class="markdown-rendered comment-preview" style="display: none;"></div>
+              <textarea id="reply-text-${thread.id}" class="reply-textarea" rows="4" style="display: none;" oninput="updateReply('${thread.id}', this.value)">${escapeHtml(d.reply)}</textarea>
+              <div id="reply-preview-${thread.id}" class="markdown-rendered comment-preview" style="display: block;">${renderReplyPreviewHtml(d.reply)}</div>
             </div>
           </div>
 
@@ -2891,14 +2979,19 @@
 
     function createThreadCard(thread) {
       // Seed decision state from the proposal fields merged by the server.
-      decisions[thread.id] = initialDecision(thread);
-      replyTabs[thread.id] = 'write';
-      const d = decisions[thread.id];
+      const d = initialDecision(thread);
+      decisions[thread.id] = d;
+      replyTabs[thread.id] = 'preview';
+      draftsByAction[thread.id] = seedDraftsByAction(thread, d.action);
+      resolveTouched[thread.id] = false;
       const badgesHtml = renderThreadStatusBadgesHtml(thread, d);
 
       const card = document.createElement('div');
       card.className = 'thread-card';
       card.id = `card-${thread.id}`;
+      if (d.approved) {
+        card.style.borderColor = 'rgba(76, 175, 80, 0.4)';
+      }
       card.innerHTML = `
         ${renderThreadHeaderHtml(thread, badgesHtml)}
         <div class="thread-body">
@@ -2922,6 +3015,13 @@
       }
 
       container.innerHTML = '';
+      const toolbar = document.createElement('div');
+      toolbar.className = 'bulk-actions-toolbar';
+      toolbar.innerHTML = `
+        <button type="button" id="approve-all-btn" class="bulk-action-btn" onclick="setAllApprovals(true)">Approve All</button>
+        <button type="button" id="unapprove-all-btn" class="bulk-action-btn" onclick="setAllApprovals(false)">Remove All Approvals</button>
+      `;
+      container.appendChild(toolbar);
       threads.forEach(thread => {
         container.appendChild(createThreadCard(thread));
       });
@@ -2962,67 +3062,81 @@
         .replace(/'/g, "&#039;");
     }
 
-    function updateAction(threadId, action) {
-      decisions[threadId].action = action;
-      const replyArea = document.getElementById(`reply-text-${threadId}`);
+    function refreshActionEffect(threadId) {
+      const effectEl = document.getElementById(`action-effect-${threadId}`);
+      if (effectEl && decisions[threadId]) {
+        effectEl.textContent = formatActionEffect(decisions[threadId]);
+      }
+    }
 
-      // Only replace the reply when it is still one of our own templates (or
-      // empty). Agent-drafted replies and user edits are left alone.
-      if (replyArea && isStockReply(replyArea.value)) {
-        const thread = feedbackData.threads.find(t => t.id === threadId);
-        decisions[threadId].reply = stockReplyFor(thread, action);
-        replyArea.value = decisions[threadId].reply;
+    function updateAction(threadId, action) {
+      if (!ACTIONS.includes(action) || !decisions[threadId]) return;
+      decisions[threadId].action = action;
+
+      const drafts = draftsByAction[threadId];
+      const nextReply = drafts && Object.prototype.hasOwnProperty.call(drafts, action)
+        ? drafts[action]
+        : stockReplyFor(feedbackData && feedbackData.threads.find(t => t.id === threadId), action);
+      decisions[threadId].reply = nextReply;
+      const replyArea = document.getElementById(`reply-text-${threadId}`);
+      if (replyArea) {
+        replyArea.value = nextReply;
         refreshReplyPreviewIfActive(threadId);
       }
 
-      if (action === 'clarify') {
-        decisions[threadId].resolve = false; // default false for clarification
+      if (!resolveTouched[threadId]) {
+        const defaultResolve = ACTION_META[action].defaultResolve;
+        decisions[threadId].resolve = defaultResolve;
         const resolveEl = document.getElementById(`resolve-${threadId}`);
-        if (resolveEl) resolveEl.checked = false;
+        if (resolveEl) resolveEl.checked = defaultResolve;
       }
+
+      refreshActionEffect(threadId);
     }
 
     function updateReply(threadId, val) {
+      if (!decisions[threadId]) return;
       decisions[threadId].reply = val;
-    }
-
-    function updateApproval(threadId, val) {
-      decisions[threadId].approved = val;
-      const card = document.getElementById(`card-${threadId}`);
-      if (val) {
-        card.style.borderColor = 'rgba(76, 175, 80, 0.4)';
-      } else {
-        card.style.borderColor = 'var(--border-color)';
+      if (draftsByAction[threadId]) {
+        draftsByAction[threadId][decisions[threadId].action] = val;
       }
+      refreshActionEffect(threadId);
     }
 
-    function toggleApproval(threadId) {
-      const isApproved = !decisions[threadId].approved;
+    function applyApprovalState(threadId, isApproved) {
+      if (!decisions[threadId]) return;
+      decisions[threadId].approved = isApproved;
 
       const btn = document.getElementById(`approve-btn-${threadId}`);
       const icon = document.getElementById(`approve-icon-${threadId}`);
       const text = document.getElementById(`approve-text-${threadId}`);
-
-      if (isApproved) {
-        btn.classList.add("approved");
-        btn.style.backgroundColor = "#10b981"; // Green
-        icon.textContent = "☑";
-        text.textContent = "Action Approved";
-      } else {
-        btn.classList.remove("approved");
-        btn.style.backgroundColor = "#3b82f6"; // Blue
-        icon.textContent = "☐";
-        text.textContent = "Approve Action";
+      if (btn) {
+        btn.classList.toggle('approved', isApproved);
+        btn.style.backgroundColor = isApproved ? '#10b981' : '#3b82f6';
       }
+      if (icon) icon.textContent = isApproved ? '☑' : '☐';
+      if (text) text.textContent = isApproved ? 'Action Approved' : 'Approve Action';
 
-      updateApproval(threadId, isApproved);
+      const card = document.getElementById(`card-${threadId}`);
+      if (card) {
+        card.style.borderColor = isApproved ? 'rgba(76, 175, 80, 0.4)' : 'var(--border-color)';
+      }
     }
 
-    const SUMMARY_ACTION_LABELS = {
-      accept: "Accept proposed fix",
-      clarify: "Request clarification",
-      decline: "Decline/Ignore comment"
-    };
+    function toggleApproval(threadId) {
+      if (!decisions[threadId]) return;
+      applyApprovalState(threadId, !decisions[threadId].approved);
+    }
+
+    function setAllApprovals(isApproved) {
+      for (const threadId of Object.keys(decisions)) {
+        applyApprovalState(threadId, isApproved);
+      }
+    }
+
+    function summaryActionLabel(action) {
+      return (ACTION_META[action] && ACTION_META[action].summary) || action;
+    }
 
     function getSummaryThreadDetails(id) {
       const threads = (feedbackData && feedbackData.threads) || [];
@@ -3060,7 +3174,7 @@
 
     function renderApprovedSummaryCardHtml(d) {
       const details = getSummaryThreadDetails(d.threadId);
-      const actionText = SUMMARY_ACTION_LABELS[d.action] || d.action;
+      const actionText = summaryActionLabel(d.action);
       return `
         <div style="
           background-color: #1a1e26;
@@ -3173,7 +3287,10 @@
     }
 
     function updateResolve(threadId, val) {
+      if (!decisions[threadId]) return;
+      resolveTouched[threadId] = true;
       decisions[threadId].resolve = val;
+      refreshActionEffect(threadId);
     }
 
     function updateInstructions(threadId, val) {
@@ -3181,10 +3298,14 @@
     }
 
     document.getElementById('save-all').addEventListener('click', async () => {
-      const list = Object.keys(decisions).map(id => ({
-        threadId: id,
-        ...decisions[id]
-      }));
+      const list = Object.keys(decisions).map(id => {
+        const d = decisions[id];
+        return {
+          threadId: id,
+          ...d,
+          reply: (d.reply || '').trim() ? d.reply : ''
+        };
+      });
 
       try {
         await dashboardHost.save({

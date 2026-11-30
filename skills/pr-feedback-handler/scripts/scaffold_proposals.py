@@ -59,6 +59,7 @@ def extract_proposals_scaffold(report_data, include_resolved=False):
             "suggestion": suggestion,
             "proposedFix": "",
             "draftReply": "",
+            "draftReplies": {},
             "action": "accept",
             "assessment": "solid",
         }
