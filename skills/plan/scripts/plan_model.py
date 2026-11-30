@@ -49,7 +49,16 @@ QUESTION_HEADING_RE = re.compile(
     r"^(?P<qid>Q\d+)\s*[:.)-]\s*(?P<title>.+)$", re.IGNORECASE
 )
 OPTION_RE = re.compile(
-    r"^\s*[-*+]\s+(?P<rec>\(Recommended\)\s+)?(?P<letter>[A-Z])\s*:\s*(?P<body>.+?)\s*$"
+    r"^\s*[-*+]\s+"
+    r"(?:"
+    r"(?P<rec_plain>\(Recommended\)\s+)?(?P<letter_plain>[A-Z])\s*:\s*"
+    r"|"
+    r"\*\*(?P<rec_bold>\(Recommended\)\s+)?(?P<letter_bold>[A-Z])(?:\*\*\s*:\s*|:\*\*\s+)"
+    r"|"
+    r"\*\*(?P<rec_split>\(Recommended\))\*\*\s+"
+    r"(?:\*\*(?P<letter_split_b>[A-Z])(?:\*\*\s*:\s*|:\*\*\s+)|(?P<letter_split_p>[A-Z])\s*:\s*)"
+    r")"
+    r"(?P<body>.+?)\s*$"
 )
 CONSEQUENCE_SPLIT_RE = re.compile(r"\s+Consequences?:\s*", re.IGNORECASE)
 BULLET_RE = re.compile(r"^\s*[-*+]\s+(?P<text>.+?)\s*$")
@@ -369,13 +378,22 @@ def _parse_option(line: str) -> QuestionOption | None:
     m = OPTION_RE.match(line)
     if not m:
         return None
+    letter = (
+        m.group("letter_plain")
+        or m.group("letter_bold")
+        or m.group("letter_split_b")
+        or m.group("letter_split_p")
+    )
+    recommended = bool(
+        m.group("rec_plain") or m.group("rec_bold") or m.group("rec_split")
+    )
     parts = CONSEQUENCE_SPLIT_RE.split(m.group("body"), maxsplit=1)
     consequence = parts[1].strip() if len(parts) > 1 else ""
     return QuestionOption(
-        letter=m.group("letter"),
+        letter=letter,
         text=parts[0].strip(),
         consequence=consequence,
-        recommended=bool(m.group("rec")),
+        recommended=recommended,
     )
 
 
@@ -788,6 +806,19 @@ _STRIP_PATTERNS = (
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n\s*\n|\n\s*[-+]\s+|\n\s*\d+\.\s+")
 
 
+def _prose_sentences(markdown: str) -> list[str]:
+    """Extracts cleaned prose sentences (> 3 words) from `markdown`."""
+    text = "\n" + markdown
+    for pattern, replacement in _STRIP_PATTERNS:
+        text = pattern.sub(replacement, text)
+    sentences: list[str] = []
+    for chunk in _SENTENCE_SPLIT_RE.split(text):
+        cleaned = " ".join(chunk.split())
+        if len(cleaned.split()) > 3:
+            sentences.append(cleaned)
+    return sentences
+
+
 def sentence_stats(markdown: str) -> tuple[float, int]:
     """Returns (mean words per sentence, max words) for prose in `markdown`.
 
@@ -795,14 +826,18 @@ def sentence_stats(markdown: str) -> tuple[float, int]:
     word; fragments of 3 or fewer words are ignored. Returns (0.0, 0) when no
     sentence remains.
     """
-    text = "\n" + markdown
-    for pattern, replacement in _STRIP_PATTERNS:
-        text = pattern.sub(replacement, text)
-    counts = [
-        len(chunk.split())
-        for chunk in _SENTENCE_SPLIT_RE.split(text)
-        if len(chunk.split()) > 3
-    ]
+    counts = [len(sentence.split()) for sentence in _prose_sentences(markdown)]
     if not counts:
         return 0.0, 0
     return sum(counts) / len(counts), max(counts)
+
+
+def longest_sentences(markdown: str, limit: int = 3) -> list[tuple[int, str]]:
+    """Returns up to `limit` longest prose sentences as `(word_count, text)` pairs."""
+    if limit <= 0:
+        return []
+    ranked = [
+        (len(sentence.split()), sentence) for sentence in _prose_sentences(markdown)
+    ]
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return ranked[:limit]

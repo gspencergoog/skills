@@ -123,22 +123,22 @@ Draft the plan according to the chosen template and write it using `write_file` 
 Run [validate_plan.py](scripts/validate_plan.py) to check structure, code fence balance, file path integrity, and parallel wave disjointness:
 
 ```bash
-python3 <skill-dir>/scripts/validate_plan.py <path/to/plan.md> --workspace <path/to/workspace> [--workspace <extra-repo>] [--check-tools]
+python3 <skill-dir>/scripts/validate_plan.py <path/to/plan.md> --workspace <path/to/workspace> [--workspace <extra-repo>] [--no-check-tools]
 ```
 
-Pass `--workspace` multiple times for multi-repo plans (the first workspace is primary; extra workspaces resolve paths in secondary repositories). Pass `--check-tools` (opt-in) to verify that external binaries and repo-local scripts cited in verification commands exist in `PATH` or the target workspace.
+Pass `--workspace` multiple times for multi-repo plans (the first workspace is primary; extra workspaces resolve paths in secondary repositories). Verification tool checks run automatically whenever `--workspace` is passed (pass `--no-check-tools` to opt out; `--check-tools` remains accepted as an explicit alias).
 
 The validator checks:
 
 - All required structural sections are present and code fences are balanced.
 - Task list items do not contain inline heading hashes (`- [ ] #### ...`).
-- Every file marked `[MODIFY]` or `[DELETE]` exists on disk in the target workspace (or is created by an earlier wave), and `[NEW]` files do not collide with existing files.
+- Every file marked `[MODIFY]` or `[DELETE]` exists on disk in the target workspace (or is created by an earlier wave), and `[NEW]` files do not collide with existing files. Missing parent directories for `[NEW]` files emit one deduplicated advisory warning per directory (never fails `--strict`).
 - Parallel tracks within the same `[Parallel]` wave edit strictly disjoint file sets (emitting `ERROR` on any intra-wave file collision).
 - Every parallel track (`#### Track NA`) includes its own file-scoped verification command (`WARNING` by default, `ERROR` with `--strict`); directory-wide linters (`ruff check .`, `eslint .`) and bare `pytest` on parallel tracks emit a warning.
 - No unresolved placeholders (`TODO`, `TBD`, `implement rest here`) remain.
-- The brief layer is complete (errors by default): At a glance comes first with its fields and word budget, brief sentences average at most 20 words, every `Q<n>` has 2 or more options and exactly one `(Recommended)`, plans with 2 or more waves have a PR or commit table, and every parallel track has a model tier. Lightweight plans need only Goal, Decisions needed from you, and Not doing.
+- The brief layer is complete (errors by default): At a glance comes first with its fields and word budget, brief sentences average at most 20 words (printing the longest offending sentences on failure), every `Q<n>` has 2 or more options and exactly one `(Recommended)`, plans with 2 or more waves have a PR or commit table, and every parallel track has a model tier. Lightweight plans need only Goal, Decisions needed from you, and Not doing.
 - Consistency, prose, handoff, contract, and workspace boundary checks (`WARNING` by default, `ERROR` with `--strict`): `Decisions needed from you` in `## At a glance` matches `## Open Questions`, no em-dashes appear outside code fences, no `(default)` option prefixes appear in `## Open Questions`, parallel tracks do not edit files outside the primary workspace, `[Parallel]` waves followed by another wave include a wave-barrier gate, sequential waves preceding a `workspace: "share"` parallel wave include a commit handoff note, and parallel tracks in multi-wave plans include `- **Consumes**:` or `- **Produces**:` contracts.
-- Optional tool availability check (`--check-tools`, `WARNING` by default, `ERROR` with `--strict`): verifies that external binaries and repo-local scripts invoked in planned verification commands exist in `PATH` or the workspace.
+- Tool availability check (default when `--workspace` is passed, `--no-check-tools` to opt out; `WARNING` by default, `ERROR` with `--strict`): verifies that external binaries and repo-local scripts invoked in planned verification commands exist in `PATH` or the workspace.
 - Advisory proportion check (`WARNING`, never fails `--strict`): warns when non-Mermaid fenced code body lines exceed 35% of a plan longer than 250 lines, nudging plans to keep signatures and contracts rather than full function bodies.
 
 Resolve all reported validation errors before proceeding. A passing run ends with a context-aware `NEXT:` line (`next_step` in `--json`) matching the Step 6 routing rules below.
@@ -175,11 +175,11 @@ To prevent confirmation bias from the drafting steps, run this review whenever `
 ### 8. After Proceed: Progress & Landing
 
 1. Execute the approved waves using the orchestrator specified in the plan's `Execution Strategy` table:
-   - When `/swarm` is specified for a parallel wave, commit (or merge to the base branch) Wave 1 before spawning `workspace: "share"` (or `"branch"`) workers via `swarm(action="add")`. Assign workers to their planned model tiers (for example, `model: "auto"` for author tracks).
+   - When `/swarm` is specified for a parallel wave, commit (or merge to the base branch) Wave 1 before spawning `workspace: "share"` (or `"branch"`) workers via `swarm(action="add")`. Pick concrete worker models via `agent_models.py choose --role coding` (or the environment's model list) rather than passing `"auto"` or hardcoding model IDs.
    - At the parallel wave barrier, run the barrier gate and merge parallel track branches back into the base branch before starting Wave 3 (or the next sequential wave).
    - Do not downgrade parallel waves to sequential execution or ad-hoc `invoke_subagent` calls due to quota concerns. Swarm manages quota by distributing models across buckets and supports model failover at runtime via `swarm(action="model")`.
-2. Drive a `progress_board` pane with one item per wave and track using `python3 <skill-dir>/scripts/plan_surfaces.py progress <plan.md>` for the initial render, then pass `--running`, `--done`, `--failed`, and `--delta` for data-only updates at each wave barrier (see [post_plan_ui.md](references/post_plan_ui.md#24-wave-progress-template-progress_board)). Without `render_a2ui`, post one status line per wave barrier and tick the plan's checkboxes.
-3. After the last wave, render the landing `confirm_gate` (code review, commit, PR) using [post_plan_ui.md](references/post_plan_ui.md), or its fallback question when `render_a2ui` is unavailable.
+2. Drive a `progress_board` pane with one item per wave and track using `python3 <skill-dir>/scripts/plan_surfaces.py progress <plan.md>` for the initial render (`replace: true`), then pass `--running`, `--done`, `--failed`, and `--delta` for data-only updates at each wave barrier (see [post_plan_ui.md](references/post_plan_ui.md#24-wave-progress-template-progress_board)). Without `render_a2ui`, post one status line per wave barrier and tick the plan's checkboxes.
+3. After the last wave, render the landing `confirm_gate` using [post_plan_ui.md](references/post_plan_ui.md#25-landing-gate-template-confirm_gate) (or its fallback question when `render_a2ui` is unavailable) before creating pull requests, pushing remote branches, or landing multi-PR stacks. Skip the gate when an approved single-branch plan commits directly to the local branch per repository rules (for example `AGENTS.md`).
 
 ______________________________________________________________________
 

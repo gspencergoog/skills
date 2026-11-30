@@ -8,6 +8,7 @@ from plan_model import (
     ShellSegment,
     extract_command_text,
     find_section,
+    longest_sentences,
     parse_plan,
     section_text,
     sentence_stats,
@@ -176,6 +177,43 @@ class EdgeCaseTest(unittest.TestCase):
         )
         self.assertEqual(len(doc.questions), 1)
         self.assertFalse(any(o.recommended for o in doc.questions[0].options))
+
+    def test_bold_wrapped_option_prefixes_parse_and_non_options_rejected(self):
+        doc = parse_plan(
+            "# T\n\n## Open Questions\n\n"
+            "### Q1: Colon outside bold\n"
+            "- **(Recommended) A**: Keep **bold body** intact. Consequence: clean diff.\n"
+            "- **B**: Use fallback. Consequence: extra work.\n"
+            "- **Consequence**: Standalone note must not be parsed as an option.\n\n"
+            "### Q2: Colon inside bold and split bold\n"
+            "- **(Recommended) A:** First choice.\n"
+            "- **B:** Second choice.\n\n"
+            "### Q3: Split bold recommendation\n"
+            "- **(Recommended)** **A**: Split bold letter.\n"
+            "- **(Recommended)** B: Bold rec with plain letter.\n"
+            "- C: **Leading bold body** stays intact.\n"
+        )
+        self.assertEqual([q.qid for q in doc.questions], ["Q1", "Q2", "Q3"])
+        q1 = doc.questions[0]
+        self.assertEqual([o.letter for o in q1.options], ["A", "B"])
+        self.assertTrue(q1.options[0].recommended)
+        self.assertFalse(q1.options[1].recommended)
+        self.assertEqual(q1.options[0].text, "Keep **bold body** intact.")
+        self.assertEqual(q1.options[0].consequence, "clean diff.")
+        self.assertEqual(q1.options[1].text, "Use fallback.")
+
+        q2 = doc.questions[1]
+        self.assertEqual([o.letter for o in q2.options], ["A", "B"])
+        self.assertTrue(q2.options[0].recommended)
+        self.assertEqual(q2.options[0].text, "First choice.")
+        self.assertEqual(q2.options[1].text, "Second choice.")
+
+        q3 = doc.questions[2]
+        self.assertEqual([o.letter for o in q3.options], ["A", "B", "C"])
+        self.assertTrue(q3.options[0].recommended)
+        self.assertTrue(q3.options[1].recommended)
+        self.assertFalse(q3.options[2].recommended)
+        self.assertEqual(q3.options[2].text, "**Leading bold body** stays intact.")
 
     def test_inline_parallel_tracks(self):
         doc = parse_plan(
@@ -473,6 +511,28 @@ class SentenceStatsTest(unittest.TestCase):
             "- one two three four\n- five six seven eight nine"
         )
         self.assertEqual(longest, 5)
+
+    def test_longest_sentences_orders_by_word_count_and_respects_limit(self):
+        md = (
+            "Alpha beta gamma delta epsilon.\n\n"
+            "One two three four five six seven eight.\n\n"
+            "First tie has six total words.\n\n"
+            "Second tie has six total words.\n\n"
+            "```\nthis fenced code line has way more words than any prose sentence here\n```\n"
+            "| table | col with many many many many many many many words |\n"
+        )
+        top2 = longest_sentences(md, limit=2)
+        self.assertEqual(
+            top2,
+            [
+                (8, "One two three four five six seven eight."),
+                (6, "First tie has six total words."),
+            ],
+        )
+        top3 = longest_sentences(md, limit=3)
+        self.assertEqual(top3[2], (6, "Second tie has six total words."))
+        self.assertEqual(longest_sentences("Ok.\n", limit=3), [])
+        self.assertEqual(longest_sentences(md, limit=0), [])
 
 
 if __name__ == "__main__":

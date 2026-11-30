@@ -33,6 +33,7 @@ from plan_model import (
     find_section,
     is_closing_fence,
     iter_non_fenced_lines,
+    longest_sentences,
     parse_opening_fence,
     parse_plan,
     section_text,
@@ -923,6 +924,19 @@ class PlanValidator:
                 )
             )
 
+    @staticmethod
+    def _format_brief_offenders(brief_text: str, limit: int = 3) -> str:
+        offenders = longest_sentences(brief_text, limit=limit)
+        if not offenders:
+            return ""
+        parts = []
+        for count, sentence in offenders:
+            snippet = (
+                sentence if len(sentence) <= 80 else sentence[:77].rstrip() + "..."
+            )
+            parts.append(f"{count}w: '{snippet}'")
+        return " Longest: " + "; ".join(parts)
+
     def _check_brief_readability(self) -> None:
         """Verifies that the brief sections average 20 words per sentence or fewer."""
         brief_text = "\n\n".join(
@@ -931,12 +945,13 @@ class PlanValidator:
         )
         mean_words, _ = sentence_stats(brief_text)
         if mean_words > self.BRIEF_MAX_AVG_SENTENCE_WORDS:
+            offenders_note = self._format_brief_offenders(brief_text)
             self.issues.append(
                 ValidationIssue(
                     is_error=True,
                     message=(
                         f"Brief sections average {mean_words:.1f} words per sentence "
-                        f"(max {self.BRIEF_MAX_AVG_SENTENCE_WORDS})."
+                        f"(max {self.BRIEF_MAX_AVG_SENTENCE_WORDS}).{offenders_note}"
                     ),
                 )
             )
@@ -1162,6 +1177,7 @@ class PlanValidator:
         resolved_file: Path,
         line_num: int,
         planned_new_paths: set[Path],
+        warned_missing_parents: set[Path] | None = None,
     ) -> None:
         if resolved_file.exists():
             self.issues.append(
@@ -1176,16 +1192,22 @@ class PlanValidator:
                 )
             )
         has_planned_parent = any(p in resolved_file.parents for p in planned_new_paths)
-        if not resolved_file.parent.exists() and not has_planned_parent:
+        parent = resolved_file.parent
+        already_warned = (
+            warned_missing_parents is not None and parent in warned_missing_parents
+        )
+        if not parent.exists() and not has_planned_parent and not already_warned:
+            if warned_missing_parents is not None:
+                warned_missing_parents.add(parent)
             self.issues.append(
                 ValidationIssue(
                     is_error=False,
                     message=(
-                        f"Parent directory for new file does not exist yet: "
-                        f"'{resolved_file.parent}'"
+                        f"Parent directory for new file does not exist yet: '{parent}'"
                     ),
                     line_num=line_num,
                     file_path=path_str,
+                    advisory=True,
                 )
             )
 
@@ -1196,6 +1218,7 @@ class PlanValidator:
         line_num: int,
         planned_new_paths: set[Path],
         planned_in_prior_wave: bool = False,
+        warned_missing_parents: set[Path] | None = None,
     ) -> Path | None:
         """Validates a single file action against disk when workspace_dir is configured."""
         if not self.workspace_dir:
@@ -1217,7 +1240,11 @@ class PlanValidator:
                 )
         elif action == "NEW":
             self._validate_new_workspace_file(
-                path_str, resolved_file, line_num, planned_new_paths
+                path_str,
+                resolved_file,
+                line_num,
+                planned_new_paths,
+                warned_missing_parents,
             )
         return resolved_file
 
@@ -1238,6 +1265,7 @@ class PlanValidator:
         seen_actions: set[tuple[str, str]] = set()
         earliest_new_wave: dict[str, int] = {}
         planned_new_paths: set[Path] = set()
+        warned_missing_parents: set[Path] = set()
 
         for fa in self.doc.file_actions:
             norm_path = self._normalize_action_path(fa.raw_path)
@@ -1249,7 +1277,12 @@ class PlanValidator:
             if (fa.action, norm_path) not in seen_actions:
                 seen_actions.add((fa.action, norm_path))
                 resolved = self._validate_workspace_action(
-                    fa.action, fa.raw_path, fa.line, planned_new_paths, in_prior_wave
+                    fa.action,
+                    fa.raw_path,
+                    fa.line,
+                    planned_new_paths,
+                    in_prior_wave,
+                    warned_missing_parents,
                 )
                 if fa.action == "NEW" and resolved is not None:
                     planned_new_paths.add(resolved)
@@ -1748,10 +1781,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Treat warnings as errors.",
     )
-    parser.add_argument(
+    tool_group = parser.add_mutually_exclusive_group()
+    tool_group.add_argument(
         "--check-tools",
+        dest="check_tools",
         action="store_true",
-        help="Verify that binaries and local scripts in wave and track verification commands exist.",
+        default=None,
+        help=(
+            "Verify that binaries and local scripts in wave and track verification "
+            "commands exist (default when --workspace is set)."
+        ),
+    )
+    tool_group.add_argument(
+        "--no-check-tools",
+        dest="check_tools",
+        action="store_false",
+        help="Disable verification command tool and script existence checks.",
     )
     parser.add_argument(
         "--json",
@@ -1881,12 +1926,15 @@ def main(argv: list[str] | None = None) -> int:
     if not valid_ws:
         return 2
 
+    effective_check_tools = (
+        (workspace_dir is not None) if args.check_tools is None else args.check_tools
+    )
     validator = PlanValidator(
         content=content,
         workspace_dir=workspace_dir,
         strict=args.strict,
         extra_workspaces=extra_workspaces,
-        check_tools=args.check_tools,
+        check_tools=effective_check_tools,
     )
     issues = validator.validate()
 

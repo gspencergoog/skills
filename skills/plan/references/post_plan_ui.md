@@ -103,6 +103,7 @@ The script maps severities to icons and pre-selects `Apply` for `"blocker"` and 
   "template": "triage_matrix",
   "surfaceId": "plan-review-triage",
   "mode": "pane",
+  "replace": true,
   "dsl": "<stdout of plan_surfaces.py triage>"
 }
 ```
@@ -129,6 +130,7 @@ The script emits data assignments matching the `plan_overview` contract (`/title
   "template": "plan_overview",
   "surfaceId": "plan-overview",
   "mode": "pane",
+  "replace": true,
   "dsl": "<stdout of plan_surfaces.py overview>"
 }
 ```
@@ -141,7 +143,7 @@ After the user clicks **Proceed**, generate the initial `progress_board` data li
 python3 <skill-dir>/scripts/plan_surfaces.py progress <path/to/plan.md> --running W1 --subtitle "Wave 1 running."
 ```
 
-Render the initial board by passing the script's stdout as `dsl`:
+Render the initial board by passing the script's stdout as `dsl` with `"replace": true` (so repeated plans or full re-renders in the same conversation never hit `Surface plan-progress already exists`):
 
 ```json
 {
@@ -149,6 +151,7 @@ Render the initial board by passing the script's stdout as `dsl`:
   "template": "progress_board",
   "surfaceId": "plan-progress",
   "mode": "pane",
+  "replace": true,
   "dsl": "<stdout of plan_surfaces.py progress>"
 }
 ```
@@ -160,7 +163,7 @@ python3 <skill-dir>/scripts/plan_surfaces.py progress <path/to/plan.md> \
   --done W1 --running 2A,2B --subtitle "Wave 2 running (2 tracks)." --delta
 ```
 
-Send the `--delta` stdout without repeating `template`:
+Send the `--delta` stdout without repeating `template` or `replace` (if you run `plan_surfaces.py progress` without `--delta`, include both `template: "progress_board"` and `"replace": true`):
 
 ```json
 {
@@ -175,7 +178,7 @@ Flags `--running`, `--done`, and `--failed` accept comma-separated wave or track
 
 ### 2.5 Landing Gate (`template: "confirm_gate"`)
 
-After the final wave verification passes, render an inline `confirm_gate` titled **Land this work** with a summary listing the code review, commit, and PR steps:
+After the final wave verification passes, render an inline `confirm_gate` titled **Land this work** before creating pull requests, pushing remote branches, or landing multi-PR stacks. Skip this gate when an approved single-branch plan commits directly to the local branch per repository rules (for example `AGENTS.md`):
 
 ```json
 {

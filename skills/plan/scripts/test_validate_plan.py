@@ -433,10 +433,16 @@ None.
             f"## User Review Required\n\n{long_brief_sentence}",
         )
         errors = [i for i in PlanValidator(bad_brief).validate() if i.is_error]
+        readability_errors = [
+            e for e in errors if "Brief sections average" in e.message
+        ]
         self.assertTrue(
-            any("Brief sections average" in e.message for e in errors),
+            readability_errors,
             f"Expected readability error, got: {errors}",
         )
+        self.assertIn("Longest:", readability_errors[0].message)
+        self.assertIn("This user review note is intentionally written", readability_errors[0].message)
+        self.assertRegex(readability_errors[0].message, r"\b\d+w: '")
 
     def test_questions_positive_and_negative(self) -> None:
         with_question = VALID_PLAN.replace(
@@ -1317,28 +1323,92 @@ None currently blocking.
 """
         self.assertEqual(PlanValidator(single_wave, strict=True).validate(), [])
 
+    def test_missing_parent_dir_deduplicated_and_advisory_under_strict(self) -> None:
+        (self.workspace / "lib").mkdir(parents=True, exist_ok=True)
+        (self.workspace / "lib/cache.py").write_text("# ok", encoding="utf-8")
+        new_pkg_plan = (
+            VALID_PLAN.replace(
+                "file:///lib/cache.py", f"file://{self.workspace}/lib/cache.py"
+            ).replace(
+                "- [ ] [NEW] [lib/ttl.py](file:///lib/ttl.py)\n  - Implement time-to-live helper.",
+                f"- [ ] [NEW] [new_pkg/sub/a.py](file://{self.workspace}/new_pkg/sub/a.py)\n"
+                "  - Add module a.\n"
+                f"- [ ] [NEW] [new_pkg/sub/b.py](file://{self.workspace}/new_pkg/sub/b.py)\n"
+                "  - Add module b.",
+            )
+        )
+        issues = PlanValidator(
+            new_pkg_plan, workspace_dir=self.workspace, strict=True
+        ).validate()
+        parent_warnings = [
+            i for i in issues if "Parent directory for new file" in i.message
+        ]
+        self.assertEqual(len(parent_warnings), 1)
+        self.assertFalse(parent_warnings[0].is_error)
+        self.assertTrue(parent_warnings[0].advisory)
+
+        plan_file = self.workspace / "new_pkg_plan.md"
+        plan_file.write_text(new_pkg_plan, encoding="utf-8")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = main(
+                [
+                    str(plan_file),
+                    "--workspace",
+                    str(self.workspace),
+                    "--strict",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        payload = json.loads(out.getvalue())
+        self.assertTrue(payload["valid"])
+        self.assertEqual(len(payload["warnings"]), 1)
+        self.assertTrue(payload["warnings"][0]["advisory"])
+
+        # A non-advisory warning alongside the advisory missing-parent warning still fails --strict.
+        mixed_plan = new_pkg_plan + "\nExtra prose — with em-dash.\n"
+        mixed_file = self.workspace / "mixed_pkg_plan.md"
+        mixed_file.write_text(mixed_plan, encoding="utf-8")
+        mixed_out = io.StringIO()
+        with redirect_stdout(mixed_out):
+            mixed_rc = main(
+                [
+                    str(mixed_file),
+                    "--workspace",
+                    str(self.workspace),
+                    "--strict",
+                    "--json",
+                ]
+            )
+        self.assertEqual(mixed_rc, 1)
+
     def test_cli_check_tools_flag(self) -> None:
         plan_file = self.workspace / "plan.md"
-        plan_file.write_text(
+        ws_plan = (
             VALID_PARALLEL_WAVE_PLAN.replace(
+                "file:///lib/", f"file://{self.workspace}/lib/"
+            )
+            .replace("file:///tests/", f"file://{self.workspace}/tests/")
+            .replace(
                 "**Track 2A Verification**: `pytest tests/test_parser.py`",
                 "**Track 2A Verification**: `definitely_missing_bin_123 tests/test_parser.py`",
-            ),
-            encoding="utf-8",
+            )
         )
+        plan_file.write_text(ws_plan, encoding="utf-8")
         (self.workspace / "lib").mkdir(parents=True)
+        (self.workspace / "tests").mkdir(parents=True)
         for rel in ("lib/types.py", "lib/parser.py", "lib/lexer.py"):
             (self.workspace / rel).write_text("# ok", encoding="utf-8")
+        which_mock = mock.patch(
+            "validate_plan.shutil.which",
+            side_effect=lambda b: "/usr/bin/pytest" if b == "pytest" else None,
+        )
+
+        # Explicit --check-tools continues to work.
         out = io.StringIO()
         err = io.StringIO()
-        with (
-            mock.patch(
-                "validate_plan.shutil.which",
-                side_effect=lambda b: "/usr/bin/pytest" if b == "pytest" else None,
-            ),
-            redirect_stdout(out),
-            redirect_stderr(err),
-        ):
+        with which_mock, redirect_stdout(out), redirect_stderr(err):
             rc = main(
                 [
                     str(plan_file),
@@ -1350,6 +1420,43 @@ None currently blocking.
             )
         self.assertEqual(rc, 1)
         self.assertIn("definitely_missing_bin_123", out.getvalue())
+
+        # Default-on when --workspace is passed without --check-tools.
+        out_default = io.StringIO()
+        err_default = io.StringIO()
+        with which_mock, redirect_stdout(out_default), redirect_stderr(err_default):
+            rc_default = main(
+                [
+                    str(plan_file),
+                    "--workspace",
+                    str(self.workspace),
+                    "--strict",
+                ]
+            )
+        self.assertEqual(rc_default, 1)
+        self.assertIn("definitely_missing_bin_123", out_default.getvalue())
+
+        # --no-check-tools opts out even when --workspace is passed.
+        out_optout = io.StringIO()
+        with which_mock, redirect_stdout(out_optout):
+            rc_optout = main(
+                [
+                    str(plan_file),
+                    "--workspace",
+                    str(self.workspace),
+                    "--no-check-tools",
+                    "--strict",
+                ]
+            )
+        self.assertEqual(rc_optout, 0)
+        self.assertNotIn("definitely_missing_bin_123", out_optout.getvalue())
+
+        # Without --workspace, tool checks do not run by default.
+        out_no_ws = io.StringIO()
+        with which_mock, redirect_stdout(out_no_ws):
+            rc_no_ws = main([str(plan_file), "--strict"])
+        self.assertEqual(rc_no_ws, 0)
+        self.assertNotIn("definitely_missing_bin_123", out_no_ws.getvalue())
 
     @staticmethod
     def _build_plan_with_code_and_prose(
