@@ -123,6 +123,14 @@ Suggested on actionable reviewer events under `--reviews`, or triggered when the
    - If `agentapi` is not on `PATH`, run [pr-review](../../pr-review/SKILL.md) inline on `<url>`.
 3. When the user clicks **Mute** (`name: "mute_review_pr"`) on an active review row or **Unhide** (`name: "unmute_review_pr"`) inside the bottom **Muted & Dormant** drawer, update `~/.config/monitor/review_overrides.json` and refresh `monitor.jsonl` in place by running `monitor_prs.py --reviews --mute <key> --once` (or `--unmute <key> --once`) against the same `--state` and `--conversation-id`. Muting and unhiding are local queue operations only: never remove reviewers, close pull requests, or post comments on GitHub when handling `mute_review_pr` or `unmute_review_pr`.
 
+### `<a2ui-action>` `trigger_pr_feedback` (My Open PRs Mode)
+
+Triggered when the user clicks **Feedback** on a `--mine` card (`context`: `{"pr": "<display_id>", "key": "<repo>#<number>", "repo": "<repo>", "number": <number>, "url": "<url>", "headSha": "<sha>", "headRef": "<branch>"}`):
+
+1. Run `python3 <skill-dir>/scripts/launch_feedback.py --repo <repo> --pr <number> --url <url> --head-ref <branch>`.
+2. If the script returns `status: "launched"`, reply in chat with `[Feedback <repo>#<number>](conversation://<conversation_id>)`.
+3. If it returns `status: "needs_clone_confirmation"`, ask the user via `confirm_gate` (`surfaceId: "monitor-confirm"`, `stack: true`) before cloning into `suggested_clone_dir`; if `status: "needs_clone_dir"`, ask the user where to clone `<repo>`. Never clone a repository without explicit user confirmation, then re-run with `--create-clone-in <dir>`.
+
 ## 4. Confirmation Gates
 
 Pause and ask the user for confirmation in the main agent (using `render_a2ui` with `template: "confirm_gate"`, `surfaceId: "monitor-confirm"`, and `stack: true`, or `ask_question` when `a2ui-pane` is unavailable) before pushing when any of the following conditions hold:

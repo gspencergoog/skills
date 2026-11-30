@@ -259,7 +259,9 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
     def _proposals_file(self) -> str | None:
         return getattr(self.server, "proposals_file", self.proposals_file)
 
-    def _validate_host_origin(self) -> RequestGuard | None:
+    def _validate_host_origin(
+        self, *, path_with_query: str = ""
+    ) -> RequestGuard | None:
         guard = self._guard()
         if guard is None:
             self.send_error_json(403, "Server security guard not configured")
@@ -267,6 +269,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         err = guard.validate_host_and_origin(
             self.headers.get("Host", ""),
             self.headers.get("Origin", ""),
+            path_with_query=path_with_query,
         )
         if err is not None:
             self.send_error_json(err[0], err[1])
@@ -424,7 +427,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
         if path in ("/", "/index.html"):
-            guard = self._validate_host_origin()
+            guard = self._validate_host_origin(path_with_query=self.path)
             if guard is not None:
                 self._serve_html_page(guard)
             return

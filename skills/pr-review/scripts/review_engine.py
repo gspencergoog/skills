@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +43,19 @@ ALIGNMENT_HEADINGS: dict[str, str] = {
     "DIVERGES": "Diverges from Stated Purpose",
     "UNSTATED": "Unstated Scope",
 }
+
+_ALIGNMENT_ALIASES: dict[str, str] = {
+    "ALIGNED": "MATCHES",
+    "MATCH": "MATCHES",
+    "CONSISTENT": "MATCHES",
+    "PARTIALLY ALIGNED": "PARTIAL",
+    "DIVERGENT": "DIVERGES",
+    "MISMATCH": "DIVERGES",
+    "NONE": "UNSTATED",
+    "MISSING": "UNSTATED",
+}
+
+STALE_WORKSPACE_MAX_AGE_DAYS = 7
 
 _VALID_CALLOUT_KINDS = frozenset({"NOTE", "IMPORTANT", "WARNING"})
 _SECTION_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$")
@@ -850,6 +864,61 @@ def cleanup_workspace(workspace_dir: str) -> bool:
         return False
 
 
+def _is_stale_workspace_entry(
+    entry: os.DirEntry[str],
+    *,
+    exclude_real: str | None,
+    uid: int | None,
+    cutoff: float,
+) -> bool:
+    """Returns True when a direct temp entry is an owned stale pr-review-* dir."""
+    if not entry.name.startswith("pr-review-"):
+        return False
+    try:
+        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+            return False
+        if exclude_real is not None and os.path.realpath(entry.path) == exclude_real:
+            return False
+        st = entry.stat(follow_symlinks=False)
+    except OSError:
+        return False
+    if uid is not None and st.st_uid != uid:
+        return False
+    return st.st_mtime < cutoff
+
+
+def prune_stale_workspaces(
+    max_age_days: int = STALE_WORKSPACE_MAX_AGE_DAYS,
+    *,
+    exclude_path: str | None = None,
+    temp_root: str | None = None,
+    now: float | None = None,
+) -> list[str]:
+    """Removes user-owned pr-review-* temp dirs (including pr-review-diffs-*) older than max_age_days."""
+    if max_age_days < 0:
+        raise ValueError(f"max_age_days must be non-negative, got {max_age_days}.")
+    root_dir = os.path.realpath(temp_root or tempfile.gettempdir())
+    exclude_real = os.path.realpath(exclude_path) if exclude_path else None
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    cutoff = (time.time() if now is None else now) - (max_age_days * 86400)
+    pruned: list[str] = []
+    try:
+        entries = list(os.scandir(root_dir))
+    except OSError:
+        return pruned
+    for entry in entries:
+        if not _is_stale_workspace_entry(
+            entry, exclude_real=exclude_real, uid=uid, cutoff=cutoff
+        ):
+            continue
+        try:
+            shutil.rmtree(entry.path)
+            pruned.append(entry.path)
+        except OSError:
+            continue
+    return pruned
+
+
 def get_pr_diff(
     workspace_dir: str,
     base_ref: str = "main",
@@ -1594,7 +1663,7 @@ def _compute_file_sha256(path: Path) -> str:
 
 
 def _resolve_alignment_heading(raw_alignment: Any) -> str:
-    """Validates and maps an alignment key or label to its canonical heading text."""
+    """Validates and maps an alignment key, alias, or label to its canonical heading."""
     if not isinstance(raw_alignment, str) or not raw_alignment.strip():
         raise ValueError("Missing or empty 'alignment' in reconciliation JSON.")
     token = raw_alignment.strip()
@@ -1602,6 +1671,10 @@ def _resolve_alignment_heading(raw_alignment: Any) -> str:
         return ALIGNMENT_HEADINGS[token]
     if token in ALIGNMENT_HEADINGS.values():
         return token
+    upper = re.sub(r"\s+", " ", token).upper()
+    canonical = _ALIGNMENT_ALIASES.get(upper, upper)
+    if canonical in ALIGNMENT_HEADINGS:
+        return ALIGNMENT_HEADINGS[canonical]
     raise ValueError(
         f"Unknown alignment '{raw_alignment}'. "
         f"Expected one of {sorted(ALIGNMENT_HEADINGS)}."
@@ -1829,7 +1902,13 @@ def _read_json_object(path: Path, label: str) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as e:
-        raise ValueError(f"Invalid JSON in {label} file '{path}': {e}") from e
+        hint = (
+            " Expected a JSON object with keys: alignment, callouts, "
+            "and optional stack_markdown / prior_resolution_markdown."
+            if label == "Reconciliation"
+            else ""
+        )
+        raise ValueError(f"Invalid JSON in {label} file '{path}': {e}.{hint}") from e
     if type(data) is not dict:
         raise ValueError(f"{label} JSON root must be an object.")
     return data
@@ -2009,7 +2088,9 @@ def finalize_review(
         return 1
 
     try:
-        results_payload = lint_review.export_report_to_json(report, results_file)
+        results_payload = lint_review.export_report_to_json(
+            report, results_file, profile="pr"
+        )
         findings_payload = diff_parser.normalize_findings_payload(results_payload)
         _merge_pr_metadata(findings_payload, meta_file)
         hunks = diff_parser.parse_diff_hunks(
@@ -2207,9 +2288,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def _run_cleanup(cleanup_target: str) -> int:
-    """Runs workspace cleanup and prints status."""
+    """Runs workspace cleanup, prunes stale temp workspaces, and prints status."""
     if cleanup_workspace(cleanup_target):
         print(f"Successfully cleaned up temporary directory: {cleanup_target}")
+        pruned = prune_stale_workspaces()
+        if pruned:
+            noun = "directory" if len(pruned) == 1 else "directories"
+            print(f"Pruned {len(pruned)} stale temporary review {noun}.")
         return 0
     print(f"Failed or refused to clean up directory: {cleanup_target}", file=sys.stderr)
     return 1

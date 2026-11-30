@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -238,6 +239,66 @@ STACK_BOARD_COMPONENTS: list[dict[str, Any]] = [
         "text": {"@path": "/ackLabel"},
     },
 ]
+
+
+def _build_mine_board_components() -> list[dict[str, Any]]:
+    """Builds ``MINE_BOARD_COMPONENTS`` from ``STACK_BOARD_COMPONENTS`` with feedback action."""
+    components = copy.deepcopy(STACK_BOARD_COMPONENTS)
+    for comp in components:
+        if comp.get("id") == "stack_row_head":
+            comp["children"] = [*comp["children"], "feedback_row_btn"]
+            break
+    components.extend(
+        [
+            {
+                "id": "feedback_row_btn",
+                "component": "Button",
+                "catalogId": BASIC_CATALOG,
+                "child": "feedback_row_btn_label",
+                "variant": "borderless",
+                "action": {
+                    "event": {
+                        "name": "trigger_pr_feedback",
+                        "context": {
+                            "pr": {"@path": "id"},
+                            "key": {"@path": "key"},
+                            "repo": {"@path": "repo"},
+                            "number": {"@path": "number"},
+                            "url": {"@path": "url"},
+                            "headSha": {"@path": "headSha"},
+                            "headRef": {"@path": "headRef"},
+                            "_oneShot": False,
+                        },
+                    }
+                },
+                "checks": [
+                    {
+                        "condition": {
+                            "@call": "and",
+                            "catalogId": BASIC_CATALOG,
+                            "args": {
+                                "values": [
+                                    {"@path": "canFeedback"},
+                                    True,
+                                ]
+                            },
+                        },
+                        "message": "PR is closed or merged",
+                    }
+                ],
+            },
+            {
+                "id": "feedback_row_btn_label",
+                "component": "Text",
+                "catalogId": BASIC_CATALOG,
+                "text": {"@path": "actionLabel"},
+            },
+        ]
+    )
+    return components
+
+
+MINE_BOARD_COMPONENTS: list[dict[str, Any]] = _build_mine_board_components()
 
 REVIEW_BOARD_STEPS: list[dict[str, str]] = [
     {"label": "Requested", "detail": "Awaiting your initial review"},
@@ -729,10 +790,13 @@ def item_for(
     events: list[Event] | None = None,
     *,
     label: str | None = None,
+    include_feedback_action: bool = False,
 ) -> dict[str, Any]:
     """Builds a single ``stack_board`` item dictionary for ``snap``.
 
-    ``label`` replaces the default ``PR <number>`` row label.
+    ``label`` replaces the default ``PR <number>`` row label. When
+    ``include_feedback_action`` is True, includes fields needed by
+    ``MINE_BOARD_COMPONENTS``'s ``feedback_row_btn``.
     """
     state_text, state_tone = _state_badge(snap)
     ci_text, ci_tone = _ci_badge(snap, eta_s)
@@ -743,7 +807,7 @@ def item_for(
         list(events) if events is not None else ([latest_event] if latest_event is not None else [])
     )
     detail = _detail_bullets(snap, pr_events)
-    return {
+    item: dict[str, Any] = {
         "id": label or f"PR {snap.number}",
         "title": snap.title,
         "url": snap.url,
@@ -760,6 +824,19 @@ def item_for(
         "detail": detail,
         "step": lifecycle_step(snap),
     }
+    if include_feedback_action:
+        item.update(
+            {
+                "key": snap.key,
+                "number": snap.number,
+                "repo": snap.repo,
+                "headSha": snap.head_sha,
+                "headRef": snap.head_ref,
+                "actionLabel": "Feedback" if snap.state == "OPEN" else snap.state.title(),
+                "canFeedback": snap.state == "OPEN",
+            }
+        )
+    return item
 
 
 def _format_utc_short(observed_at: str) -> str:
@@ -1010,6 +1087,7 @@ def board_data_model(
                 wave=wave,
                 events=events_by_pr.get(key),
                 label=labels.get(key),
+                include_feedback_action=(mine is not None),
             )
         )
     source_badge = _mine_status_badge(mine, observed_at) if mine is not None else None

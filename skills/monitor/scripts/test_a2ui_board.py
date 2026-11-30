@@ -17,6 +17,7 @@ import a2ui_board
 from a2ui_board import (
     BASIC_CATALOG,
     CALL_ID_PREFIX,
+    MINE_BOARD_COMPONENTS,
     REVIEW_BOARD_COMPONENTS,
     REVIEW_BOARD_STEPS,
     STACK_BOARD_COMPONENTS,
@@ -412,6 +413,104 @@ class TestMineBoard(unittest.TestCase):
         self.assertEqual(
             board_dsl(snaps, events, eta, observed_at=observed, mine=None), _STATIC_BOARD_DSL
         )
+
+    def test_mine_board_components_structure_and_stack_unchanged(self) -> None:
+        stack_by_id = {comp["id"]: comp for comp in STACK_BOARD_COMPONENTS}
+        mine_by_id = {comp["id"]: comp for comp in MINE_BOARD_COMPONENTS}
+
+        self.assertNotIn("feedback_row_btn", stack_by_id)
+        self.assertNotIn("feedback_row_btn_label", stack_by_id)
+        self.assertNotIn("feedback_row_btn", stack_by_id["stack_row_head"]["children"])
+
+        self.assertEqual(
+            mine_by_id["stack_row_head"]["children"],
+            [*stack_by_id["stack_row_head"]["children"], "feedback_row_btn"],
+        )
+
+        btn = mine_by_id["feedback_row_btn"]
+        self.assertEqual(btn["component"], "Button")
+        self.assertEqual(btn["catalogId"], BASIC_CATALOG)
+        self.assertEqual(btn["variant"], "borderless")
+        self.assertEqual(btn["child"], "feedback_row_btn_label")
+        self.assertEqual(
+            mine_by_id["feedback_row_btn_label"],
+            {
+                "id": "feedback_row_btn_label",
+                "component": "Text",
+                "catalogId": BASIC_CATALOG,
+                "text": {"@path": "actionLabel"},
+            },
+        )
+        event = btn["action"]["event"]
+        self.assertEqual(event["name"], "trigger_pr_feedback")
+        self.assertEqual(
+            event["context"],
+            {
+                "pr": {"@path": "id"},
+                "key": {"@path": "key"},
+                "repo": {"@path": "repo"},
+                "number": {"@path": "number"},
+                "url": {"@path": "url"},
+                "headSha": {"@path": "headSha"},
+                "headRef": {"@path": "headRef"},
+                "_oneShot": False,
+            },
+        )
+        self.assertEqual(
+            btn["checks"],
+            [
+                {
+                    "condition": {
+                        "@call": "and",
+                        "catalogId": BASIC_CATALOG,
+                        "args": {"values": [{"@path": "canFeedback"}, True]},
+                    },
+                    "message": "PR is closed or merged",
+                }
+            ],
+        )
+
+    def test_feedback_action_payload_and_can_feedback_gating(self) -> None:
+        open_snap = make_snapshot(
+            number=42,
+            key="acme/widget#42",
+            repo="acme/widget",
+            head_sha="deadbeef1234",
+            head_ref="feat/feedback",
+            state="OPEN",
+        )
+        merged_snap = make_snapshot(number=43, key="acme/widget#43", state="MERGED")
+        closed_snap = make_snapshot(number=44, key="acme/widget#44", state="CLOSED")
+
+        static_item = item_for(open_snap)
+        for field in ("key", "number", "repo", "headSha", "headRef", "actionLabel", "canFeedback"):
+            self.assertNotIn(field, static_item)
+
+        open_item = item_for(open_snap, include_feedback_action=True)
+        self.assertEqual(open_item["key"], "acme/widget#42")
+        self.assertEqual(open_item["number"], 42)
+        self.assertEqual(open_item["repo"], "acme/widget")
+        self.assertEqual(open_item["headSha"], "deadbeef1234")
+        self.assertEqual(open_item["headRef"], "feat/feedback")
+        self.assertEqual(open_item["actionLabel"], "Feedback")
+        self.assertIs(open_item["canFeedback"], True)
+
+        merged_item = item_for(merged_snap, include_feedback_action=True)
+        self.assertEqual(merged_item["actionLabel"], "Merged")
+        self.assertIs(merged_item["canFeedback"], False)
+
+        closed_item = item_for(closed_snap, include_feedback_action=True)
+        self.assertEqual(closed_item["actionLabel"], "Closed")
+        self.assertIs(closed_item["canFeedback"], False)
+
+        dm = self._board([open_snap, merged_snap, closed_snap])
+        by_num = {item["number"]: item for item in dm["items"]}
+        self.assertEqual(by_num[42]["actionLabel"], "Feedback")
+        self.assertIs(by_num[42]["canFeedback"], True)
+        self.assertEqual(by_num[43]["actionLabel"], "Merged")
+        self.assertIs(by_num[43]["canFeedback"], False)
+        self.assertEqual(by_num[44]["actionLabel"], "Closed")
+        self.assertIs(by_num[44]["canFeedback"], False)
 
     def test_title_counts_every_open_pr_and_one_repo_keeps_short_labels(self) -> None:
         snaps = [

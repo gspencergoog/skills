@@ -2991,6 +2991,17 @@ class TestMineMode(MineCase):
         self.assertEqual((code, payload), (1, None))
         self.assertIn("--source packrat: packrat serve is not running", err)
 
+    def test_mine_pane_store_writes_feedback_action(self) -> None:
+        self._open_pr(1, repo="acme/widget")
+        code, payload, err, _ = self._run(["--once", "--conversation-id", "conv-mine"])
+        self.assertEqual(code, 0, err)
+        self.assertIsNotNone(payload)
+        pane_file = self.dir / "store" / "conversations" / "conv-mine" / "monitor.jsonl"
+        self.assertTrue(pane_file.exists())
+        text = pane_file.read_text(encoding="utf-8")
+        self.assertIn("trigger_pr_feedback", text)
+        self.assertIn("feedback_row_btn", text)
+
     def test_once_lists_open_prs_and_key_without_a_live_row_does_not_raise(
         self,
     ) -> None:

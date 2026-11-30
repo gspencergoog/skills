@@ -56,7 +56,7 @@ Try to prove each of these. Report every one as confirmed (a finding), disproved
 ### Review Mandate
 Execute Step 3 (Generate Initial Review) and Step 4 (Critique and Refine) per `<skill-dir>/references/reviewer_mandate.md`:
 1. Read every chunk and modified file in wide windows, then run Step 0 (System Fit & Necessity) if you are the general reviewer or lane B.
-2. Evaluate the modified code against testing, correctness, concurrency/failure modes, edge cases, efficiency, maintainability, and security (at most 25 file reads outside the diff and listed context; at most 3 network fetches).
+2. Evaluate the modified code against testing, correctness, concurrency/failure modes, edge cases, efficiency, maintainability, and security (aim to stop and synthesize by 20 outside-diff repo file reads, hard cap 25 files outside the diff and listed context; modified diff files opened in the target checkout do not count against this budget; at most 3 network fetches).
 3. Apply critique and truth filters: comment only on modified lines (+/-), omit compliments, provide compilable replacement snippets with matching indentation, and give every finding `Evidence` with a tier and `Why` with a concrete consequence.
 
 ### Document Review Mandate  (include only when the diff has document files)

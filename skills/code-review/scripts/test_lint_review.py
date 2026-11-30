@@ -2089,6 +2089,109 @@ class TestUsageErrorsAndHelp(unittest.TestCase, _TempWorkspaceMixin):
                     self.assertEqual(code, 2)
                     self.assertIn("not a readable file", err)
 
+    def test_export_json_pr_profile_approves_nit_only_and_keeps_comment_on_high(self):
+        from lint_review import Finding, _parse_verdict, export_report_to_json, parse_report
+
+        med = [Finding(id="M1", severity="medium", fields={}, line=10)]
+        low = [Finding(id="L1", severity="low", fields={}, line=10)]
+        high = [Finding(id="H1", severity="high", fields={}, line=10)]
+        crit = [Finding(id="C1", severity="critical", fields={}, line=10)]
+
+        minor_summary = "Small cleanup.\n\nVerdict: Minor Revisions Needed\n"
+        ready_summary = "Looks good.\n\nVerdict: Ready\n"
+        crit_summary = "Blocking issue.\n\nVerdict: Critical Blockers\n"
+
+        # Default profile preserves COMMENT on Minor Revisions Needed for nit-only reports.
+        self.assertEqual(_parse_verdict(minor_summary, med), "COMMENT")
+        self.assertEqual(_parse_verdict(minor_summary, low), "COMMENT")
+
+        # pr profile approves nit-only reports, keeps COMMENT on high, and REQUEST_CHANGES on critical.
+        self.assertEqual(
+            _parse_verdict(minor_summary, med, approve_minor_without_blockers=True),
+            "APPROVE",
+        )
+        self.assertEqual(
+            _parse_verdict(minor_summary, low, approve_minor_without_blockers=True),
+            "APPROVE",
+        )
+        self.assertEqual(
+            _parse_verdict(minor_summary, [], approve_minor_without_blockers=True),
+            "APPROVE",
+        )
+        self.assertEqual(
+            _parse_verdict(minor_summary, high, approve_minor_without_blockers=True),
+            "COMMENT",
+        )
+        self.assertEqual(
+            _parse_verdict(minor_summary, crit, approve_minor_without_blockers=True),
+            "REQUEST_CHANGES",
+        )
+        self.assertEqual(
+            _parse_verdict(ready_summary, crit, approve_minor_without_blockers=True),
+            "REQUEST_CHANGES",
+        )
+        self.assertEqual(
+            _parse_verdict(crit_summary, [], approve_minor_without_blockers=True),
+            "REQUEST_CHANGES",
+        )
+        # Fallback without Verdict: line
+        self.assertEqual(
+            _parse_verdict("No verdict line.", med, approve_minor_without_blockers=True),
+            "APPROVE",
+        )
+        self.assertEqual(
+            _parse_verdict("No verdict line.", high, approve_minor_without_blockers=True),
+            "REQUEST_CHANGES",
+        )
+
+        # End-to-end export_report_to_json profile validation & CLI --comment-profile pr
+        nit_report = (
+            "## Summary\n"
+            "One medium readability note.\n\n"
+            "Verdict: Minor Revisions Needed\n\n"
+            "## Review Comments\n"
+            "### M1. Clarify timeout helper name\n"
+            "- **File**: `app.py`\n"
+            "- **Lines**: `10-10`\n"
+            "- **Severity**: `medium`\n"
+            "- **Evidence**: `Read` — `app.py:10` reads `def t():`\n"
+            "- **Body**: Rename `t` to `timeout_seconds`.\n"
+            "- **Why**: Short single-letter names hide units at call sites.\n"
+            "- **Suggestion**:\n"
+            "```python\n"
+            "def timeout_seconds():\n"
+            "```\n\n"
+            "## Checked and Found Clean\n"
+            "None.\n\n"
+            "## Recommendations\n"
+            "- Merge after optional rename.\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            rep_path = pathlib.Path(tmp) / "nit.md"
+            rep_path.write_text(nit_report, encoding="utf-8")
+            default_json = pathlib.Path(tmp) / "default.json"
+            pr_json = pathlib.Path(tmp) / "pr.json"
+
+            code_def, _o, _e = self._run_cli([str(rep_path), "--export-json", str(default_json)])
+            self.assertEqual(code_def, 0)
+            self.assertEqual(
+                json.loads(default_json.read_text(encoding="utf-8"))["review_summary"]["verdict"],
+                "COMMENT",
+            )
+
+            code_pr, _o, _e = self._run_cli(
+                [str(rep_path), "--comment-profile", "pr", "--export-json", str(pr_json)]
+            )
+            self.assertEqual(code_pr, 0)
+            self.assertEqual(
+                json.loads(pr_json.read_text(encoding="utf-8"))["review_summary"]["verdict"],
+                "APPROVE",
+            )
+
+            parsed = parse_report(nit_report)
+            with self.assertRaises(ValueError):
+                export_report_to_json(parsed, pr_json, profile="bogus")
+
     def test_help_documents_all_flag_combinations(self):
         code, out, err = self._run_cli(["--help"])
         self.assertEqual(code, 0)

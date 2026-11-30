@@ -151,6 +151,14 @@ When the daemon wakes the conversation, read `<conversation-scratch-dir>/monitor
      --once
    ```
    Pass `--unmute <repo>#<number>` in place of `--mute` for `unmute_review_pr`. Muted pull requests wake back into the active list automatically when a new commit is pushed or a fresh review request arrives, and unhiding a dormant pull request pins it active for a fresh `--stale-days` window.
+7. When the user clicks **Feedback** on a `--mine` card, the pane sends `<a2ui-action>` with `name: "trigger_pr_feedback"` and `context: {"pr": "<display_id>", "key": "<repo>#<number>", "repo": "<repo>", "number": <number>, "url": "<url>", "headSha": "<sha>", "headRef": "<branch>"}`:
+   - Run [scripts/launch_feedback.py](scripts/launch_feedback.py) to resolve the repository's Jetski project or local checkout and launch an interactive `/pr-feedback-handler <url>` conversation:
+     ```bash
+     python3 <skill-dir>/scripts/launch_feedback.py --repo <repo> --pr <number> --url <url> --head-ref <branch>
+     ```
+   - If it returns `status: "needs_clone_confirmation"`, ask the user for confirmation via `confirm_gate` (`surfaceId: "monitor-confirm"`, `stack: true`) before re-running with `--create-clone-in <suggested_clone_dir>`.
+   - If it returns `status: "needs_clone_dir"` (because `$JETSKI_SANDBOXES` is unset and no local checkout exists), ask the user where to clone `<repo>`, then re-run with `--create-clone-in <chosen_dir>`.
+   - Reply in chat with `[Feedback <repo>#<number>](conversation://<id>)`.
 
 ## 5. Clean Exit
 

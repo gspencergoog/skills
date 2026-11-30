@@ -58,9 +58,9 @@ with `apply_review.py`. Derive the verdict from `review_summary.verdict`:
 
 | Findings | Verdict |
 | :------- | :------ |
-| None, and every prior thread is verified resolved | `APPROVE` |
-| Medium, low, or question findings only | `COMMENT` |
-| Any critical or high finding | `REQUEST_CHANGES` |
+| None, or medium, low, or question findings only (with prior threads resolved) | `APPROVE` |
+| High finding(s) with no critical findings | `COMMENT` |
+| Any critical finding or `Critical Blockers` verdict | `REQUEST_CHANGES` |
 
 Read the `Verdict:` line that `apply_review.py` prints. The verdict in the
 decisions file is the one posted, even when the written summary says

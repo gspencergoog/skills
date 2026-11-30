@@ -18,6 +18,7 @@ from typing import Any
 
 import packrat_source
 from a2ui_board import (
+    MINE_BOARD_COMPONENTS,
     REVIEW_BOARD_COMPONENTS,
     MineBoard,
     board_data_model,
@@ -1136,7 +1137,8 @@ class Monitor:
         mine = self._mine_board()
         dm = board_data_model(ordered_snaps, events, etas, observed_at=ts, mine=mine)
         dsl = board_dsl(ordered_snaps, events, etas, observed_at=ts, mine=mine)
-        return dm, dsl, None
+        components = MINE_BOARD_COMPONENTS if mine is not None else None
+        return dm, dsl, components
 
     def _dynamic_heading(self, dm: dict[str, Any]) -> tuple[Any, ...] | None:
         """Returns the board heading fields that should force a pane write when changed.

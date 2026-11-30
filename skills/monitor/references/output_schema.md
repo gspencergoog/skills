@@ -181,10 +181,10 @@ Under `--mine`, `source` is always `packrat`, and the top-level payload also emi
 
 `prs` holds only the rows on the board. The other modes' payloads are unchanged.
 
-The board uses the `stack_board` template with these differences:
+The board uses `MINE_BOARD_COMPONENTS` (a copy of `stack_board` with a per-row borderless **Feedback** button in `stack_row_head` emitting `<a2ui-action>` `trigger_pr_feedback`) with these differences:
 
 - `$/title` is `### My Open PRs (N)`, where `N` is `total_open`.
-- `$/items` are sorted by repository, then stack root, stack depth, and pull request number. An item's `id` is `PR <number>` when every row and recent removal is in one repository. Otherwise it is `<repo>#<number>` (for example `a2ui#4248`), or `<owner>/<repo>#<number>` for repositories whose short names collide.
+- `$/items` are sorted by repository, then stack root, stack depth, and pull request number. An item's `id` is `PR <number>` when every row and recent removal is in one repository. Otherwise it is `<repo>#<number>` (for example `a2ui#4248`), or `<owner>/<repo>#<number>` for repositories whose short names collide. Each item also includes `key`, `number`, `repo`, `headSha`, `headRef`, `actionLabel` (`"Feedback"` when `OPEN`, else `"Merged"` or `"Closed"`), and `canFeedback` (`true` when `state == "OPEN"`, disabling the button on closed or merged rows).
 - `$/subtitle` starts with the counts, for example `14 open (2 draft) across 2 repos`. It adds `N pending`, and `showing <rows> of N` (usually `showing 60 of N`) when the cap leaves pull requests off the board. Then comes one note per removal state, newest first, with up to three labels and `+N more`: `merged today: a2ui#4153`, `closed today: ...`, or `removed today: ...`. It ends with `membership as of HH:MM UTC` when `packrat` last synced the set over 30 minutes ago, and then the source note `via packrat`.
 - `$/status` is `packrat stale since HH:MM UTC` (tone `warning`) while `source_state` is `stale`, and `catching up · HH:MM UTC` while it is `catching_up`. Otherwise it follows the author board.
 

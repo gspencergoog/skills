@@ -2476,6 +2476,204 @@ class TestDescriptionBudgets(unittest.TestCase):
                 hashlib.sha256(_OVER_BUDGET_BLIND_MD.encode("utf-8")).hexdigest(),
             )
 
+    def test_finalize_review_approves_nit_only_and_comments_on_high(self):
+        from review_engine import finalize_review
+
+        diff_text = (
+            "diff --git a/app.py b/app.py\n"
+            "--- a/app.py\n"
+            "+++ b/app.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            "-x = 1\n"
+            "+x = 2\n"
+        )
+        meta = {
+            "owner": "octocat",
+            "repo": "hello-world",
+            "pull_number": 77,
+            "head_sha": "deadbeef",
+        }
+        cases = [
+            (
+                "nit_only",
+                "### M1. Clarify constant name\n"
+                "- **File**: `app.py`\n- **Lines**: `1-1`\n- **Severity**: `medium`\n"
+                "- **Evidence**: `Read` — `app.py:1` reads `x = 2`\n"
+                "- **Body**: Rename `x` to `retry_limit`.\n"
+                "- **Why**: Single-letter names obscure intent.\n"
+                "- **Suggestion**:\n```python\nretry_limit = 2\n```\n",
+                "Minor Revisions Needed",
+                "APPROVE",
+            ),
+            (
+                "high_blocker",
+                "### H1. Missing bounds check\n"
+                "- **File**: `app.py`\n- **Lines**: `1-1`\n- **Severity**: `high`\n"
+                "- **Evidence**: `Read` — `app.py:1` reads `x = 2`\n"
+                "- **Body**: Reject negative retry counts.\n"
+                "- **Why**: Negative counts loop forever.\n"
+                "- **Suggestion**:\n```python\nassert x >= 0\n```\n",
+                "Minor Revisions Needed",
+                "COMMENT",
+            ),
+            (
+                "critical_blocker",
+                "### C1. Unvalidated command input\n"
+                "- **File**: `app.py`\n- **Lines**: `1-1`\n- **Severity**: `critical`\n"
+                "- **Evidence**: `Read` — `app.py:1` reads `x = 2`\n"
+                "- **Body**: Validate untrusted shell input.\n"
+                "- **Why**: Allows arbitrary command execution.\n"
+                "- **Suggestion**:\n```python\nx = int(raw)\n```\n",
+                "Minor Revisions Needed",
+                "REQUEST_CHANGES",
+            ),
+        ]
+        for label, finding_md, verdict_line, expected_verdict in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                tdir = Path(tmp)
+                report_md = tdir / "review_results.md"
+                report_md.write_text(
+                    "## Summary\nReview summary.\n\n"
+                    f"Verdict: {verdict_line}\n\n"
+                    "## Review Comments\n"
+                    f"{finding_md}\n"
+                    "## Checked and Found Clean\nNone.\n\n"
+                    "## Recommendations\n- Address comments.\n",
+                    encoding="utf-8",
+                )
+                diff_file = tdir / "pr.diff"
+                diff_file.write_text(diff_text, encoding="utf-8")
+                meta_file = tdir / "pr_meta.json"
+                meta_file.write_text(json.dumps(meta), encoding="utf-8")
+                out_res = tdir / "review_results.json"
+                out_find = tdir / "review_findings.json"
+                rc = finalize_review(
+                    report_md, diff_file, meta_file, None, out_res, out_find
+                )
+                self.assertEqual(rc, 0)
+                findings_payload = json.loads(out_find.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    findings_payload["review_summary"]["verdict"], expected_verdict
+                )
+
+    def test_reconcile_normalizes_alignment_aliases_and_prints_json_hint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            blind_file = tdir / "blind_description.md"
+            rec_file = tdir / "intent_reconciliation.json"
+            out_file = tdir / "pr_description.md"
+            blind_file.write_text(_SAMPLE_BLIND_MD, encoding="utf-8")
+
+            for raw_val, expected_heading in (
+                ("Aligned", "Matches Stated Purpose"),
+                ("matches", "Matches Stated Purpose"),
+                ("divergent", "Diverges from Stated Purpose"),
+                ("partially   aligned", "Partial Divergence"),
+                ("missing", "Unstated Scope"),
+            ):
+                with self.subTest(raw_alignment=raw_val):
+                    rec_file.write_text(
+                        json.dumps({"alignment": raw_val, "callouts": []}),
+                        encoding="utf-8",
+                    )
+                    reconcile_pr_description(blind_file, rec_file, out_file)
+                    self.assertIn(
+                        f"## Intent Alignment: {expected_heading}",
+                        out_file.read_text(encoding="utf-8"),
+                    )
+
+            rec_file.write_text(
+                json.dumps({"alignment": "BOGUS", "callouts": []}), encoding="utf-8"
+            )
+            with self.assertRaises(ValueError):
+                reconcile_pr_description(blind_file, rec_file, out_file)
+
+            rec_file.write_text("{not valid json", encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                reconcile_pr_description(blind_file, rec_file, out_file)
+            self.assertIn("alignment, callouts", str(ctx.exception))
+
+    def test_prune_stale_workspaces_removes_only_old_owned_pr_review_dirs(self):
+        import os
+
+        from review_engine import _run_cleanup, prune_stale_workspaces
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now_ts = 1_800_000_000.0
+            old_ts = now_ts - (9 * 86400)
+            fresh_ts = now_ts - (2 * 86400)
+
+            old_checkout = root / "pr-review-old123"
+            old_diffs = root / "pr-review-diffs-old456"
+            old_excluded = root / "pr-review-keep-excluded"
+            fresh_checkout = root / "pr-review-fresh789"
+            other_old_dir = root / "unrelated-old"
+            real_target = root / "real-target"
+            for d in (
+                old_checkout,
+                old_diffs,
+                old_excluded,
+                fresh_checkout,
+                other_old_dir,
+                real_target,
+            ):
+                d.mkdir()
+                (d / "marker.txt").write_text("x", encoding="utf-8")
+
+            symlink_dir = root / "pr-review-symlink"
+            symlink_dir.symlink_to(real_target)
+
+            for d in (old_checkout, old_diffs, old_excluded, other_old_dir, real_target):
+                os.utime(d, (old_ts, old_ts))
+            os.utime(fresh_checkout, (fresh_ts, fresh_ts))
+
+            pruned = prune_stale_workspaces(
+                max_age_days=7,
+                exclude_path=str(old_excluded),
+                temp_root=str(root),
+                now=now_ts,
+            )
+            pruned_names = {Path(p).name for p in pruned}
+            self.assertEqual(pruned_names, {"pr-review-old123", "pr-review-diffs-old456"})
+            self.assertFalse(old_checkout.exists())
+            self.assertFalse(old_diffs.exists())
+            self.assertTrue(old_excluded.is_dir())
+            self.assertTrue(fresh_checkout.is_dir())
+            self.assertTrue(other_old_dir.is_dir())
+            self.assertTrue(symlink_dir.is_symlink())
+            self.assertTrue(real_target.is_dir())
+
+            with self.assertRaises(ValueError):
+                prune_stale_workspaces(max_age_days=-1, temp_root=str(root))
+
+            # Permission/removal OSError does not raise.
+            err_dir = root / "pr-review-perm-err"
+            err_dir.mkdir()
+            os.utime(err_dir, (old_ts, old_ts))
+            with patch("review_engine.shutil.rmtree", side_effect=OSError("busy")):
+                self.assertEqual(
+                    prune_stale_workspaces(
+                        max_age_days=7, temp_root=str(root), now=now_ts
+                    ),
+                    [],
+                )
+
+            # _run_cleanup invokes prune_stale_workspaces after cleanup_workspace succeeds.
+            out_buf = io.StringIO()
+            with (
+                patch("review_engine.cleanup_workspace", return_value=True),
+                patch(
+                    "review_engine.prune_stale_workspaces",
+                    return_value=["/tmp/pr-review-stale"],
+                ) as prune_mock,
+                redirect_stdout(out_buf),
+            ):
+                rc = _run_cleanup("/tmp/pr-review-active")
+            self.assertEqual(rc, 0)
+            prune_mock.assert_called_once_with()
+            self.assertIn("Pruned 1 stale", out_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

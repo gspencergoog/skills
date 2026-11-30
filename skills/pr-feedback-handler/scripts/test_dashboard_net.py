@@ -310,13 +310,15 @@ class TestRequestGuard(unittest.TestCase):
     def test_request_guard_host_origin_rejects_bad_port_userinfo_and_paths(
         self,
     ) -> None:
+        stderr_buf = io.StringIO()
         guard = dn.RequestGuard(
             allowed_hosts=frozenset({"127.0.0.1", "localhost", "::1", "devbox.local"}),
             server_port=8421,
             review_token="secret-tok",
             require_session_gate=True,
+            stderr=stderr_buf,
         )
-        # Valid IPv4, hostname, and bracketed IPv6
+        # Valid IPv4, hostname, bracketed IPv6, forwarded ports, and HTTPS proxy Origin
         self.assertIsNone(
             guard.validate_host_and_origin(
                 "devbox.local:8421", "http://devbox.local:8421"
@@ -325,15 +327,19 @@ class TestRequestGuard(unittest.TestCase):
         self.assertIsNone(
             guard.validate_host_and_origin("[::1]:8421", "http://[::1]:8421")
         )
+        self.assertIsNone(
+            guard.validate_host_and_origin("localhost:8080", "http://localhost:8080")
+        )
+        self.assertIsNone(
+            guard.validate_host_and_origin("devbox.local", "https://devbox.local")
+        )
 
-        # Invalid ports, userinfo, paths, schemes, and mismatched ports return 403
+        # Malformed ports, userinfo, paths, and foreign hosts return 403
         bad_hosts = [
             "127.0.0.1:notaport",
             "127.0.0.1:99999",
             "evil.com@127.0.0.1:8421",
             "127.0.0.1:8421/evil",
-            "127.0.0.1:9999",
-            "127.0.0.1",
             "attacker.example:8421",
         ]
         for bad_host in bad_hosts:
@@ -342,15 +348,16 @@ class TestRequestGuard(unittest.TestCase):
                 self.assertIsNotNone(err)
                 assert err is not None
                 self.assertEqual(err[0], 403)
+        self.assertIn("rejected Host header", stderr_buf.getvalue())
 
         bad_origins = [
-            "https://devbox.local:8421",
             "null",
-            "http://devbox.local",
-            "http://devbox.local:9999",
+            "ftp://devbox.local:8421",
             "http://evil@devbox.local:8421",
             "http://devbox.local:8421/path",
             "http://devbox.local:notaport",
+            "http://localhost:8421",
+            "https://attacker.example",
         ]
         for bad_origin in bad_origins:
             with self.subTest(origin=bad_origin):
@@ -358,6 +365,71 @@ class TestRequestGuard(unittest.TestCase):
                 self.assertIsNotNone(err)
                 assert err is not None
                 self.assertEqual(err[0], 403)
+
+    def test_proxy_host_bound_only_with_valid_capability_token(self) -> None:
+        stderr_buf = io.StringIO()
+        guard = dn.RequestGuard(
+            allowed_hosts=frozenset({"127.0.0.1", "localhost", "::1", "devbox.local"}),
+            server_port=8421,
+            review_token="secret-proxy-tok",
+            require_session_gate=True,
+            stderr=stderr_buf,
+        )
+        proxy_host = "b2607f8b0.proxy.example.com"
+
+        # Without token or with wrong token, unknown proxy host is rejected
+        self.assertIsNotNone(
+            guard.validate_host_and_origin(proxy_host, "", path_with_query="/")
+        )
+        self.assertIsNotNone(
+            guard.validate_host_and_origin(
+                proxy_host, "", path_with_query="/?token=wrong"
+            )
+        )
+        self.assertNotIn(proxy_host, guard.allowed_hosts)
+
+        # Valid capability URL binds the proxy hostname dynamically
+        self.assertIsNone(
+            guard.validate_host_and_origin(
+                proxy_host, "", path_with_query="/?token=secret-proxy-tok"
+            )
+        )
+        self.assertIn(proxy_host, guard.allowed_hosts)
+
+        # Subsequent GET / and HTTPS POST with matching Origin succeed
+        self.assertIsNone(
+            guard.validate_host_and_origin(proxy_host, f"https://{proxy_host}")
+        )
+        # Unrelated foreign hosts remain rejected
+        self.assertIsNotNone(
+            guard.validate_host_and_origin("evil.example", "https://evil.example")
+        )
+
+        # Non-gated (--no-auth / loopback) never binds foreign hosts via ?token=
+        no_gate = dn.RequestGuard(
+            allowed_hosts=frozenset({"127.0.0.1", "localhost", "::1"}),
+            server_port=8421,
+            review_token="secret-proxy-tok",
+            require_session_gate=False,
+            stderr=io.StringIO(),
+        )
+        self.assertIsNotNone(
+            no_gate.validate_host_and_origin(
+                proxy_host, "", path_with_query="/?token=secret-proxy-tok"
+            )
+        )
+
+    def test_allowed_hosts_includes_short_hostname(self) -> None:
+        cfg = dn.DashboardNetworkConfig(bind_host="0.0.0.0", port=8421)
+        with patch.object(
+            dn.socket, "gethostname", return_value="workstation.corp.example"
+        ):
+            allowed = dn.build_allowed_hosts(
+                cfg, "workstation.corp.example", ("192.168.1.10",)
+            )
+        self.assertIn("workstation.corp.example", allowed)
+        self.assertIn("workstation", allowed)
+        self.assertIn("192.168.1.10", allowed)
 
     def test_cookie_parser_handles_malformed_sibling_cookie(self) -> None:
         raw = "bad[name]=1; review_dashboard_session_8421=tok123; other=a=b"

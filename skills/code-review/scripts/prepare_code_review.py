@@ -51,6 +51,9 @@ import security_prescan
 import stage_diffs
 
 _TEST_FILE_RE = re.compile(r"(^|/)(test_|.*_test\.|.*\.test\.|.*\.spec\.|tests?/)")
+_DOC_CALL_SITE_SUFFIXES: frozenset[str] = frozenset(
+    {".md", ".mdx", ".rst", ".adoc", ".txt"}
+)
 _TEST_SYMBOL_RE = re.compile(r"^(?:test_|Test)|_test$")
 _DUNDER_SYMBOL_RE = re.compile(r"^__.*__$")
 _GENERIC_CALL_SITE_STOPLIST: frozenset[str] = frozenset(
@@ -96,6 +99,19 @@ _GENERIC_CALL_SITE_STOPLIST: frozenset[str] = frozenset(
         "apply",
         "start",
         "stop",
+        "await",
+        "async",
+        "return",
+        "yield",
+        "catch",
+        "throw",
+        "switch",
+        "while",
+        "super",
+        "typeof",
+        "export",
+        "default",
+        "import",
     }
 )
 _WORD_SYMBOL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -654,6 +670,8 @@ def compute_staged_entity_summaries(
 def _is_call_site_candidate(file_path: str, name: str) -> bool:
     """Returns True when a drifted or deleted symbol is worth querying for 1-hop callers."""
     if len(name) < 4:
+        return False
+    if Path(file_path).suffix.lower() in _DOC_CALL_SITE_SUFFIXES:
         return False
     if _TEST_FILE_RE.search(file_path) or _TEST_SYMBOL_RE.search(name):
         return False

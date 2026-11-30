@@ -562,6 +562,20 @@ def build_dashboard_url(host: str, port: int, token: str | None = None) -> str:
     return base
 
 
+def _local_host_aliases() -> list[str]:
+    aliases: list[str] = []
+    try:
+        raw_name = (socket.gethostname() or "").strip()
+    except OSError:
+        raw_name = ""
+    if raw_name:
+        aliases.append(raw_name)
+        short_name = raw_name.split(".", 1)[0]
+        if short_name and short_name != raw_name:
+            aliases.append(short_name)
+    return aliases
+
+
 def build_allowed_hosts(
     config: DashboardNetworkConfig,
     primary_host: str,
@@ -570,7 +584,7 @@ def build_allowed_hosts(
     """Build the lowercase allowlist of acceptable Host and Origin hostnames."""
     hosts: set[str] = {"127.0.0.1", "localhost", "::1"}
     if not is_loopback_host(config.bind_host):
-        candidates = [primary_host, *alternates]
+        candidates = [primary_host, *alternates, *_local_host_aliases()]
         if config.bind_host not in _WILDCARD_HOSTS:
             candidates.append(config.bind_host)
         if config.advertise_host:
@@ -600,18 +614,18 @@ def parse_cookie_header(cookie_header: str) -> dict[str, str]:
 def _parse_authority(
     raw_value: str,
     *,
-    expect_http_scheme: bool,
+    expect_scheme: bool,
 ) -> tuple[str, int | None] | None:
     text = raw_value.strip()
     if not text or any(ch.isspace() for ch in text):
         return None
-    target = text if expect_http_scheme else f"http://{text}"
+    target = text if expect_scheme else f"http://{text}"
     try:
         parsed = urllib.parse.urlsplit(target)
         port = parsed.port
     except ValueError:
         return None
-    if expect_http_scheme and parsed.scheme != "http":
+    if expect_scheme and parsed.scheme not in ("http", "https"):
         return None
     if (
         parsed.username is not None
@@ -636,46 +650,90 @@ class RequestGuard:
         server_port: int,
         review_token: str,
         require_session_gate: bool,
+        stderr: TextIO | None = None,
     ) -> None:
         if not review_token:
             msg = "RequestGuard requires a non-empty review_token"
             raise ValueError(msg)
-        self.allowed_hosts = frozenset(
+        self._lock = threading.Lock()
+        self._allowed_hosts: set[str] = {
             _strip_brackets(h).lower() for h in allowed_hosts
-        )
+        }
         self.server_port = server_port
         self.review_token = review_token
         self.require_session_gate = require_session_gate
+        self._stderr = stderr
+
+    @property
+    def allowed_hosts(self) -> frozenset[str]:
+        """Return a snapshot of currently allowed Host/Origin hostnames."""
+        with self._lock:
+            return frozenset(self._allowed_hosts)
 
     def cookie_name(self) -> str:
         """Return the port-scoped session cookie name."""
         return f"review_dashboard_session_{self.server_port}"
 
-    def _port_matches(self, port: int | None) -> bool:
-        if port is None:
-            return self.server_port == 80
-        return port == self.server_port
+    def _log_rejection(self, message: str) -> None:
+        stream = sys.stderr if self._stderr is None else self._stderr
+        print(f"Warning: {message}", file=stream, flush=True)
+
+    def _has_valid_query_token(self, path_with_query: str) -> bool:
+        query = urllib.parse.urlsplit(path_with_query).query
+        token_vals = urllib.parse.parse_qs(query, keep_blank_values=True).get(
+            "token", []
+        )
+        return bool(token_vals) and secrets.compare_digest(
+            token_vals[0], self.review_token
+        )
+
+    def _is_host_allowed(self, hostname: str) -> bool:
+        with self._lock:
+            return hostname in self._allowed_hosts
+
+    def _bind_proxy_host(self, hostname: str) -> None:
+        with self._lock:
+            self._allowed_hosts.add(hostname)
 
     def validate_host_and_origin(
-        self, host_header: str, origin_header: str
+        self,
+        host_header: str,
+        origin_header: str,
+        *,
+        path_with_query: str = "",
     ) -> tuple[int, str] | None:
         """Return `(403, reason)` on invalid Host or Origin, or `None` when allowed."""
+        parsed_host_name: str | None = None
         if host_header:
-            parsed_host = _parse_authority(host_header, expect_http_scheme=False)
+            parsed_host = _parse_authority(host_header, expect_scheme=False)
+            if parsed_host is None:
+                self._log_rejection(f"rejected malformed Host header {host_header!r}")
+                return 403, "Forbidden Host header"
+            parsed_host_name = parsed_host[0]
             if (
-                parsed_host is None
-                or parsed_host[0] not in self.allowed_hosts
-                or not self._port_matches(parsed_host[1])
+                self.require_session_gate
+                and path_with_query
+                and self._has_valid_query_token(path_with_query)
             ):
+                self._bind_proxy_host(parsed_host_name)
+            if not self._is_host_allowed(parsed_host_name):
+                self._log_rejection(
+                    f"rejected Host header {host_header!r} "
+                    f"(allowed: {sorted(self.allowed_hosts)})"
+                )
                 return 403, "Forbidden Host header"
 
         if origin_header:
-            parsed_origin = _parse_authority(origin_header, expect_http_scheme=True)
+            parsed_origin = _parse_authority(origin_header, expect_scheme=True)
             if (
                 parsed_origin is None
-                or parsed_origin[0] not in self.allowed_hosts
-                or not self._port_matches(parsed_origin[1])
+                or not self._is_host_allowed(parsed_origin[0])
+                or (
+                    parsed_host_name is not None
+                    and parsed_origin[0] != parsed_host_name
+                )
             ):
+                self._log_rejection(f"rejected Origin header {origin_header!r}")
                 return 403, "Cross-origin request rejected"
 
         return None
@@ -911,6 +969,7 @@ def bind_dashboard_server(
             server_port=actual_port,
             review_token=review_token,
             require_session_gate=require_session_gate,
+            stderr=err_stream,
         )
 
         if not loopback and not config.require_auth:

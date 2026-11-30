@@ -110,7 +110,7 @@ Apply these evidence rules during your review:
 - Measure performance claims. Unmeasured performance claims are `Speculation` (cap at `medium`, or file a Question asking for the measurement).
 - In `Read` evidence, copy each quote exactly from the file (mark omissions with `...`) and put its `path:line` citation next to it.
 - Start from `### Hypotheses` when provided. Report every hypothesis as confirmed (a finding), disproved (`## Checked and Found Clean`), or unresolved (`## Questions`), and add up to 5 of your own.
-- Read at most 25 files outside the diff chunks and listed context files to check call sites, deleted symbols, and contracts against `HEAD`.
+- Aim to stop exploring and synthesize by 20 outside-diff repository file reads (hard cap: 25 files outside the diff chunks and listed context, or 35 with Focus Priority) to check call sites, deleted symbols, and contracts against `HEAD`. Opening modified diff files in the target checkout does not count against this outside-diff budget.
 
 ## Critique Rules (Mandatory Filtering)
 

@@ -514,6 +514,39 @@ class TestEntitySummariesAndCallSites(unittest.TestCase):
         self.assertEqual(_collect_call_site_candidates(summaries), [])
         self.assertEqual(summaries, snapshot)
 
+    def test_call_site_filters_doc_files_and_language_keywords(self) -> None:
+        summaries = {
+            "signature_drift": [
+                {"file_path": "docs/guides/agent-integration.mdx", "name": "OrderAgentService"},
+                {"file_path": "docs/GUIDE.MDX", "name": "SampleWidget"},
+                {"file_path": "README.md", "name": "CustomHelper"},
+                {"file_path": "notes/spec.rst", "name": "BuildSpec"},
+                {"file_path": "src/service.ts", "name": "await"},
+                {"file_path": "src/service.ts", "name": "Await"},
+                {"file_path": "src/service.ts", "name": "async"},
+                {"file_path": "src/service.ts", "name": "return"},
+                {"file_path": "src/service.ts", "name": "export"},
+            ],
+            "deleted_symbols": [
+                {"file_path": "docs/api.txt", "name": "LegacyClient"},
+                {"file_path": "src/service.py", "name": "yield"},
+                {"file_path": "src/service.py", "name": "import"},
+                {"file_path": "src/service.py", "name": "resolve_endpoint"},
+            ],
+        }
+        self.assertEqual(_collect_call_site_candidates(summaries), ["resolve_endpoint"])
+
+    def test_call_site_dedup_and_zero_rg_when_all_filtered(self) -> None:
+        summaries = {
+            "signature_drift": [
+                {"file_path": "src/app.py", "name": "test_foo"},
+                {"file_path": "src/app.py", "name": "version"},
+            ],
+            "deleted_symbols": [
+                {"file_path": "src/app.py", "name": "injector"},
+            ],
+        }
+
         # Verify deduplication and ordering when real production symbols are present.
         with_prod = {
             "signature_drift": [

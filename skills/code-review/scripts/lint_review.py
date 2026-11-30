@@ -805,21 +805,44 @@ CODE_LINE_PREFIXES = (
 )
 
 
-def _parse_verdict(summary_text: str, findings: list[Finding]) -> str:
+def _verdict_from_label(
+    label: str, severities: set[str], approve_minor_without_blockers: bool
+) -> str:
+    """Maps a normalized closing `Verdict:` label to a GitHub review action."""
+    if label.startswith("critical"):
+        return "REQUEST_CHANGES"
+    if not label.startswith("minor"):
+        return "APPROVE"
+    if approve_minor_without_blockers and "high" not in severities:
+        return "APPROVE"
+    return "COMMENT"
+
+
+def _parse_verdict(
+    summary_text: str,
+    findings: list[Finding],
+    *,
+    approve_minor_without_blockers: bool = False,
+) -> str:
     """Read the closing `Verdict:` label; fall back to finding severities.
 
     The last match wins, so a Summary that mentions an earlier pass's label
-    in prose still exports the label on its closing line.
+    in prose still exports the label on its closing line. When
+    `approve_minor_without_blockers` is True (`pr` profile), reports with zero
+    critical or high findings default to APPROVE while any critical finding
+    always exports REQUEST_CHANGES.
     """
+    severities = {f.severity for f in findings}
+    if approve_minor_without_blockers and "critical" in severities:
+        return "REQUEST_CHANGES"
     labels = VERDICT_LINE_RE.findall(summary_text)
     if labels:
-        label = labels[-1].lower()
-        if label.startswith("critical"):
-            return "REQUEST_CHANGES"
-        return "COMMENT" if label.startswith("minor") else "APPROVE"
-    if any(f.severity in ("critical", "high") for f in findings):
+        return _verdict_from_label(
+            labels[-1].lower(), severities, approve_minor_without_blockers
+        )
+    if severities & {"critical", "high"}:
         return "REQUEST_CHANGES"
-    if any(f.severity in ("medium", "low") for f in findings):
+    if severities & {"medium", "low"} and not approve_minor_without_blockers:
         return "COMMENT"
     return "APPROVE"
 
@@ -1049,8 +1072,15 @@ def _build_question_dict(q: Finding) -> dict[str, Any]:
     }
 
 
-def export_report_to_json(report: Report, output_path: pathlib.Path) -> dict[str, Any]:
+def export_report_to_json(
+    report: Report, output_path: pathlib.Path, *, profile: str = "default"
+) -> dict[str, Any]:
     """Exports a validated Report to canonical review_results.json."""
+    if profile not in COMMENT_PROFILES:
+        raise ValueError(
+            f"Unknown comment profile '{profile}' "
+            f"(expected one of: {', '.join(COMMENT_PROFILES)})."
+        )
     findings_list = [_build_finding_dict(f) for f in report.findings]
     questions_list = [_build_question_dict(q) for q in report.questions]
     cleaned_overview = _clean_overview(report.summary_text)
@@ -1058,7 +1088,11 @@ def export_report_to_json(report: Report, output_path: pathlib.Path) -> dict[str
     payload: dict[str, Any] = {
         "review_summary": {
             "overview": cleaned_overview,
-            "verdict": _parse_verdict(report.summary_text, report.findings),
+            "verdict": _parse_verdict(
+                report.summary_text,
+                report.findings,
+                approve_minor_without_blockers=(profile == "pr"),
+            ),
             "citation_audit": _parse_citation_audit(report.summary_text),
             "flags": _parse_flags(report.summary_text),
             "focus_themes": _parse_focus_themes(report.summary_text),
@@ -1117,7 +1151,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--comment-profile",
         choices=sorted(COMMENT_PROFILES),
         default="default",
-        help="Comment prose caps: default or pr (both 120 words / 6 sentences).",
+        help=(
+            "Comment prose caps and verdict export profile: default or pr "
+            "(both 120 words / 6 sentences; pr defaults nit-only verdicts to APPROVE)."
+        ),
     )
     parser.add_argument(
         "--export-json", help="Write review_results.json here on success."
@@ -1302,7 +1339,9 @@ def _run_lint(args: argparse.Namespace) -> int:
 
     if args.export_json:
         try:
-            export_report_to_json(report, pathlib.Path(args.export_json))
+            export_report_to_json(
+                report, pathlib.Path(args.export_json), profile=args.comment_profile
+            )
         except OSError as exc:
             raise _CliUsageError(
                 f"cannot write --export-json '{args.export_json}': {_one_line_error(exc)}"

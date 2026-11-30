@@ -306,6 +306,7 @@ class ReviewDashboardHandler(http.server.BaseHTTPRequestHandler):
         host_err = guard.validate_host_and_origin(
             self.headers.get("Host", ""),
             self.headers.get("Origin", ""),
+            path_with_query=self.path,
         )
         if host_err is not None:
             self.send_json(
