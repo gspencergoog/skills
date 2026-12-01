@@ -72,7 +72,7 @@ ______________________________________________________________________
 
 ## Subagent Review Prompt Template
 
-When delegating the review, prefer Tier 1 `swarm` (`swarm(action="add", name="plan-reviewer", workspace="inherit", model=...)`) over `invoke_subagent` whenever `swarm` is available, picking the reviewer model via `agent_models.py choose --role review` (or the environment's model list) rather than passing `"auto"` or hardcoding a model ID. Assemble a **Review Briefing Packet** using the template below. Keep the prompt under 10 KB. For plans or specs over 500 lines, stage chunks (`<= 35 KB`, `<= 700` lines) with `stage_markdown.py --split-chunks` and list them under Reference Artifacts.
+When delegating the review, prefer Tier 1 `swarm` (`swarm(action="add", name="plan-reviewer", workspace="inherit", model=...)`) over `invoke_subagent` whenever `swarm` is available, picking the reviewer model from your environment's model selector or model list rather than passing `"auto"` or hardcoding a model ID. Assemble a **Review Briefing Packet** using the template below. Keep the prompt under 10 KB. For plans or specs over 500 lines, stage chunks (`<= 35 KB`, `<= 700` lines) with `stage_markdown.py --split-chunks` and list them under Reference Artifacts.
 
 ````text
 Please perform an objective quality review of the implementation plan located at:
