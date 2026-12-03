@@ -293,17 +293,18 @@ def shadow_specs(as_of: str, src: str) -> dict[str, ShadowSpec]:
                 "changed_files",
             )
         },
+        # The live service rewrites these without bumping `updated_at`, and
+        # mergeability also moves with the base branch, so no stored value is safe.
+        "mergeable": "CAST(NULL AS VARCHAR)",
+        "merge_state_status": "CAST(NULL AS VARCHAR)",
+        "live_fetched_at": "CAST(NULL AS VARCHAR)",
+        "auto_merge_enabled_at": (
+            f"CASE WHEN src.updated_at <= {t} AND src.auto_merge_enabled_at <= {t} "
+            "THEN src.auto_merge_enabled_at END"
+        ),
         **{
             col: until_updated(col)
-            for col in (
-                "is_draft",
-                "labels_json",
-                "review_decision",
-                "mergeable",
-                "merge_state_status",
-                "auto_merge_enabled_at",
-                "live_fetched_at",
-            )
+            for col in ("is_draft", "labels_json", "review_decision")
         },
     }
     # Timeline-derived links need the event that created them on or before the cutoff.

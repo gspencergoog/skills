@@ -1648,6 +1648,17 @@ class TestWave4Cli(unittest.TestCase):
                     "sql",
                     "--as-of",
                     "2026-03-02",
+                    "--remote-url",
+                    "http://127.0.0.1:9",
+                    "SELECT 1",
+                ),
+                "local database",
+            ),
+            (
+                (
+                    "sql",
+                    "--as-of",
+                    "2026-03-02",
                     "--with-remote",
                     "r=SELECT 1",
                     "SELECT 1",

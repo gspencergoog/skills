@@ -976,31 +976,57 @@ def probe_packrat(
 
     if allow_remote and _should_use_remote_reader(db_path, resolved_cmd, packrat_cmd):
         assert resolved_cmd is not None
-        resp, err = _invoke_packrat_reader(
-            resolved_cmd, {"repo_probe": {"repo": repo_slug}}
-        )
-        if resp is None:
-            return local_result or _remote_degraded_probe(
-                repo_slug, checkout_str, ephemeral, resolved_db, resolved_cmd, err
-            )
-        probe_dict = resp.get("repo_probe")
-        if isinstance(probe_dict, dict):
-            return _probe_from_remote_dict(
-                probe_dict,
-                repo_slug,
-                local_checkout=local_checkout,
-                checkout_root=checkout_root,
-                ephemeral=ephemeral,
-                resolved_db=resolved_db,
-                resolved_cmd=resolved_cmd,
-                hint_dir=hint_dir,
-            )
-        return local_result or _remote_degraded_probe(
-            repo_slug, checkout_str, ephemeral, resolved_db, resolved_cmd, "error"
+        return _probe_remote_reader(
+            resolved_cmd,
+            repo_slug,
+            local_result,
+            local_checkout=local_checkout,
+            checkout_root=checkout_root,
+            ephemeral=ephemeral,
+            resolved_db=resolved_db,
+            hint_dir=hint_dir,
         )
 
     return local_result or _unregistered_result(
         repo_slug, checkout_str, ephemeral, str(resolved_db), resolved_cmd, hint_dir
+    )
+
+
+def _probe_remote_reader(
+    resolved_cmd: list[str],
+    repo_slug: str,
+    local_result: PackratProbeResult | None,
+    *,
+    local_checkout: Path | None,
+    checkout_root: Path | None,
+    ephemeral: bool,
+    resolved_db: Path,
+    hint_dir: str,
+) -> PackratProbeResult:
+    """Probes `repo_slug` through `packrat reader`, falling back to `local_result`."""
+    checkout_str = str(checkout_root) if checkout_root is not None else None
+    resp, err = _invoke_packrat_reader(
+        resolved_cmd, {"repo_probe": {"repo": repo_slug}}
+    )
+    probe_dict = resp.get("repo_probe") if resp is not None else None
+    if isinstance(probe_dict, dict):
+        return _probe_from_remote_dict(
+            probe_dict,
+            repo_slug,
+            local_checkout=local_checkout,
+            checkout_root=checkout_root,
+            ephemeral=ephemeral,
+            resolved_db=resolved_db,
+            resolved_cmd=resolved_cmd,
+            hint_dir=hint_dir,
+        )
+    return local_result or _remote_degraded_probe(
+        repo_slug,
+        checkout_str,
+        ephemeral,
+        resolved_db,
+        resolved_cmd,
+        err if resp is None else "error",
     )
 
 
@@ -1236,6 +1262,8 @@ def _install_as_of_views(conn: sqlite3.Connection, as_of: str) -> None:
             f"CREATE TEMP VIEW {table} AS SELECT {select} "
             f"FROM main.{table} AS src WHERE {where}"
         )
+        # SQLite resolves view references lazily; fail here, not in a query helper.
+        conn.execute(f"SELECT * FROM temp.{table} LIMIT 0")
 
 
 def _find_excluded_prs(
@@ -1444,24 +1472,30 @@ def _collect_pr_query_rows(
         return
 
 
+def _sort_ts_sql(alias: str, as_of: bool) -> str:
+    """Returns the recency key; `as_of` NULLs later `updated_at`, so fall back to `created_at`."""
+    created = f"{alias}.created_at, " if as_of else ""
+    return f"COALESCE({alias}.updated_at, {created}'') AS sort_ts"
+
+
 def _fetch_touching_prs(
     conn: sqlite3.Connection,
     repo_id: int,
     files: Sequence[str],
     excluded_prs: set[int],
+    as_of: bool = False,
 ) -> list[sqlite3.Row]:
     by_number: dict[int, sqlite3.Row] = {}
+    sort_ts = _sort_ts_sql("p", as_of)
     queries = (
         (
-            "SELECT DISTINCT p.number, p.state, p.title, "
-            "COALESCE(p.updated_at, '') AS sort_ts "
+            f"SELECT DISTINCT p.number, p.state, p.title, {sort_ts} "
             "FROM pr_files pf JOIN pull_requests p "
             "ON p.repo_id = pf.repo_id AND p.number = pf.pr_number "
             "WHERE pf.repo_id = ? AND pf.file_path IN ({placeholders})"
         ),
         (
-            "SELECT DISTINCT p.number, p.state, p.title, "
-            "COALESCE(p.updated_at, '') AS sort_ts "
+            f"SELECT DISTINCT p.number, p.state, p.title, {sort_ts} "
             "FROM commit_files cf "
             "JOIN commits c ON c.repo_id = cf.repo_id AND c.sha = cf.sha "
             "JOIN pull_requests p ON p.repo_id = c.repo_id AND p.number = c.pr_number "
@@ -1483,7 +1517,10 @@ def _normalize_link_type(raw_link: str) -> str:
 
 
 def _fetch_linked_issues(
-    conn: sqlite3.Connection, repo_id: int, pr_numbers: Sequence[int]
+    conn: sqlite3.Connection,
+    repo_id: int,
+    pr_numbers: Sequence[int],
+    as_of: bool = False,
 ) -> list[RelatedItem]:
     if not pr_numbers:
         return []
@@ -1491,7 +1528,7 @@ def _fetch_linked_issues(
     try:
         placeholders = ",".join("?" for _ in pr_numbers)
         rows = conn.execute(
-            "SELECT i.number, i.state, i.title, COALESCE(i.updated_at, '') AS sort_ts, "
+            f"SELECT i.number, i.state, i.title, {_sort_ts_sql('i', as_of)}, "
             "ipl.link_type FROM issue_pr_links ipl "
             "JOIN issues i ON i.repo_id = ipl.repo_id AND i.number = ipl.issue_number "
             f"WHERE ipl.repo_id = ? AND ipl.pr_number IN ({placeholders})",
@@ -1535,10 +1572,11 @@ def _query_related_items(
     files: Sequence[str],
     excluded_prs: set[int],
     max_items: int,
+    as_of: bool = False,
 ) -> list[dict[str, Any]]:
     if max_items <= 0:
         return []
-    pr_rows = _fetch_touching_prs(conn, repo_id, files, excluded_prs)
+    pr_rows = _fetch_touching_prs(conn, repo_id, files, excluded_prs, as_of)
     pr_items = [
         RelatedItem(
             kind="pr",
@@ -1552,7 +1590,7 @@ def _query_related_items(
         for row in pr_rows
     ]
     issue_items = _fetch_linked_issues(
-        conn, repo_id, [int(row["number"]) for row in pr_rows]
+        conn, repo_id, [int(row["number"]) for row in pr_rows], as_of
     )
     issue_quota = max(1, max_items // 2) if issue_items else 0
     selected_issues = issue_items[:issue_quota]
@@ -1699,7 +1737,7 @@ def _query_local_sqlite_context(
             conn, repo_id, clean_files, excluded_prs, max_threads
         )
         related = _query_related_items(
-            conn, repo_id, clean_files, excluded_prs, max_items
+            conn, repo_id, clean_files, excluded_prs, max_items, as_of is not None
         )
     finally:
         conn.close()
@@ -1811,8 +1849,16 @@ def _query_context_with_probe(
             as_of=as_of,
         )
     if as_of is not None:
+        local_probe = probe_packrat(
+            effective_root,
+            repo_override=repo_full_name,
+            local_checkout=local_checkout,
+            db_path=db_path,
+            packrat_cmd=packrat_cmd,
+            allow_remote=False,
+        )
         return _empty_context_payload(
-            _with_as_of_remote_warning(probe, remote_used=True)
+            _with_as_of_remote_warning(local_probe, db_path, packrat_cmd)
         )
     resolved_cmd = discover_packrat_cmd(packrat_cmd) or probe.packrat_cmd
     if _should_use_remote_reader(db_path, resolved_cmd, packrat_cmd or resolved_cmd):
@@ -1903,23 +1949,20 @@ def _query_context_without_probe(
         packrat_cmd=packrat_cmd,
         allow_remote=as_of is None,
     )
-    if as_of is not None:
+    if as_of is not None and active_probe.status != "ready":
         active_probe = _with_as_of_remote_warning(active_probe, db_path, packrat_cmd)
     return _empty_context_payload(active_probe)
 
 
 def _with_as_of_remote_warning(
     probe: PackratProbeResult,
-    db_path: Path | None = None,
-    packrat_cmd: Sequence[str] | None = None,
-    *,
-    remote_used: bool | None = None,
+    db_path: Path | None,
+    packrat_cmd: Sequence[str] | None,
 ) -> PackratProbeResult:
     """Notes on `probe` that `as_of` skipped a remote reader that would otherwise run."""
-    if remote_used is None:
-        remote_used = _should_use_remote_reader(
-            db_path, discover_packrat_cmd(packrat_cmd), packrat_cmd
-        )
+    remote_used = _should_use_remote_reader(
+        db_path, discover_packrat_cmd(packrat_cmd), packrat_cmd
+    )
     if not remote_used or _AS_OF_REMOTE_WARNING in probe.warnings:
         return probe
     return replace(probe, warnings=[*probe.warnings, _AS_OF_REMOTE_WARNING])

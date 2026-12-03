@@ -199,6 +199,16 @@ def _prs(repo_id: int) -> list[PrRecord]:
             created_at=_at("13:00"),
             updated_at=_at("13:00"),
         ),
+        # Untouched since the cutoff, but the live service polled it later.
+        PrRecord(
+            repo_id=repo_id,
+            number=4,
+            title="Quiet but polled",
+            state="OPEN",
+            mergeable="CONFLICTING",
+            created_at=_at("10:00"),
+            updated_at=_at("11:00"),
+        ),
     ]
 
 
@@ -227,6 +237,15 @@ def _seed(store: PackratStore, repo_id: int) -> None:
             ),
             IssueRecord(
                 repo_id=repo_id,
+                number=13,
+                title="Closed before the cutoff, commented after",
+                state="CLOSED",
+                created_at=_at("09:00"),
+                closed_at=_at("11:30"),
+                updated_at=_at("13:00"),
+            ),
+            IssueRecord(
+                repo_id=repo_id,
                 number=12,
                 title="Opened after the cutoff",
                 state="OPEN",
@@ -248,6 +267,14 @@ def _seed(store: PackratStore, repo_id: int) -> None:
             ),
             DiscussionRecord(
                 repo_id, 6, "Opened later", _at("13:00"), created_at=_at("13:00")
+            ),
+            DiscussionRecord(
+                repo_id,
+                8,
+                "Answered early",
+                _at("11:00"),
+                answer_body="early answer",
+                created_at=_at("09:00"),
             ),
             DiscussionRecord(
                 repo_id, 7, "Unanswered", _at("13:00"), created_at=_at("09:00")
@@ -319,6 +346,26 @@ def _seed(store: PackratStore, repo_id: int) -> None:
                 subject_type="PullRequest",
             ),
             TimelineEventRecord(
+                "E_close_early",
+                repo_id,
+                "issue",
+                13,
+                "ClosedEvent",
+                _at("11:30"),
+                subject=f"{REPO}#1",
+                subject_type="PullRequest",
+            ),
+            TimelineEventRecord(
+                "E_xref_pr_side",
+                repo_id,
+                "pr",
+                2,
+                "CrossReferencedEvent",
+                _at("10:50"),
+                subject=f"{REPO}#13",
+                subject_type="Issue",
+            ),
+            TimelineEventRecord(
                 "E_close",
                 repo_id,
                 "issue",
@@ -348,10 +395,18 @@ def _seed(store: PackratStore, repo_id: int) -> None:
             "VALUES (?, 1, 'dave', 'User')",
             (repo_id,),
         )
+        store.conn.execute(
+            "UPDATE pull_requests SET live_fetched_at = ?, merge_state_status = 'DIRTY', "
+            "auto_merge_enabled_at = ? WHERE repo_id = ? AND number = 4",
+            (_at("15:00"), _at("12:30"), repo_id),
+        )
     store.upsert_chunks(
         [
             _chunk("issue", "#issue:10", 10, "retry storm issue", repo_id=repo_id),
             _chunk("issue", "#issue:12", 12, "retry storm late issue", repo_id=repo_id),
+            _chunk(
+                "issue", "#issue:13", 13, "retry storm closed issue", repo_id=repo_id
+            ),
             _chunk("pr", "#pr:1", 1, "retry storm fix", repo_id=repo_id),
             _chunk("pr", "#pr:2", 2, "retry storm feature", repo_id=repo_id),
             _chunk("pr", "#pr:3", 3, "retry storm late pr", repo_id=repo_id),
@@ -392,6 +447,13 @@ def _seed(store: PackratStore, repo_id: int) -> None:
             ),
             _chunk(
                 "discussion", "#discussion:5", 5, "retry storm answer", repo_id=repo_id
+            ),
+            _chunk(
+                "discussion",
+                "#discussion:8",
+                8,
+                "retry storm early answer",
+                repo_id=repo_id,
             ),
             _chunk(
                 "discussion",
@@ -440,6 +502,8 @@ VISIBLE_CHUNKS = {
     f"{REPO}#thread:RT_early",
     f"{REPO}#thread:RT_blank",
     f"{REPO}#discussion:7",
+    f"{REPO}#discussion:8",
+    f"{REPO}#issue:13",
     f"{REPO}@commit:{SHA_OLD[:12]}",
 }
 """Chunks whose whole text existed at `AS_OF`."""
@@ -508,7 +572,7 @@ class SearchAsOfTest(AsOfFixture):
         return {h.chunk_id for h in hits}
 
     def test_default_search_returns_every_chunk(self) -> None:
-        self.assertEqual(len(self._search_ids(SearchFilters())), 15)
+        self.assertEqual(len(self._search_ids(SearchFilters())), 17)
 
     def test_fts_and_vector_hide_chunks_created_after_cutoff(self) -> None:
         for mode in ("fts", "vector"):
@@ -521,7 +585,7 @@ class SearchAsOfTest(AsOfFixture):
         filters = SearchFilters(as_of=AS_OF, state="OPEN", kinds=("issue",))
         self.assertEqual(self._search_ids(filters), {f"{REPO}#issue:10"})
         closed = SearchFilters(as_of=AS_OF, state="CLOSED", kinds=("issue",))
-        self.assertEqual(self._search_ids(closed), set())
+        self.assertEqual(self._search_ids(closed), {f"{REPO}#issue:13"})
         merged = SearchFilters(as_of=AS_OF, state="MERGED", kinds=("pr",))
         self.assertEqual(self._search_ids(merged), {f"{REPO}#pr:1"})
         open_prs = SearchFilters(as_of=AS_OF, state="OPEN", kinds=("pr",))
@@ -610,7 +674,7 @@ class DuckDbAsOfTest(AsOfFixture):
     def test_default_views_are_unchanged(self) -> None:
         self.assertEqual(
             self._column("SELECT number FROM kb.issues ORDER BY number", as_of=False),
-            [10, 11, 12],
+            [10, 11, 12, 13],
         )
         rows = self._query(
             "SELECT state, review_decision FROM v_pull_requests WHERE number = 2",
@@ -645,13 +709,22 @@ class DuckDbAsOfTest(AsOfFixture):
                     "labels_json": '["p1"]',
                     "edited_after_as_of": False,
                 },
+                {
+                    "number": 13,
+                    "state": "CLOSED",
+                    "closed_at": _at("11:30"),
+                    "updated_at": None,
+                    "labels_json": None,
+                    "edited_after_as_of": True,
+                },
             ],
         )
 
     def test_pull_requests_derive_state_from_merge_time(self) -> None:
         rows = self._query(
             "SELECT number, state, merged_at, merge_commit_sha, head_sha, is_draft, "
-            "labels_json, review_decision FROM v_pull_requests ORDER BY number"
+            "labels_json, review_decision FROM v_pull_requests WHERE number IN (1, 2) "
+            "ORDER BY number"
         )
         self.assertEqual(
             rows,
@@ -679,6 +752,28 @@ class DuckDbAsOfTest(AsOfFixture):
             ],
         )
 
+    def test_live_pr_columns_never_show_later_polls(self) -> None:
+        rows = self._query(
+            "SELECT state, mergeable, merge_state_status, live_fetched_at, "
+            "auto_merge_enabled_at FROM kb.pull_requests WHERE number = 4"
+        )
+        self.assertEqual(
+            rows,
+            [
+                {
+                    "state": "OPEN",
+                    "mergeable": None,
+                    "merge_state_status": None,
+                    "live_fetched_at": None,
+                    "auto_merge_enabled_at": None,
+                }
+            ],
+        )
+        self.assertEqual(self._column("SELECT COUNT(*) FROM v_pr_live"), [0])
+        self.assertEqual(
+            self._column("SELECT COUNT(*) FROM v_pr_live", as_of=False), [1]
+        )
+
     def test_pr_children_and_commits_filtered_by_time(self) -> None:
         self.assertEqual(self._column("SELECT pr_number FROM kb.pr_files"), [1])
         self.assertEqual(self._column("SELECT review_id FROM kb.reviews"), ["R_early"])
@@ -689,7 +784,13 @@ class DuckDbAsOfTest(AsOfFixture):
         self.assertEqual(self._column("SELECT sha FROM kb.commit_files"), [SHA_OLD])
         self.assertEqual(
             self._column("SELECT event_id FROM kb.timeline_events ORDER BY event_id"),
-            ["E_label", "E_xref", "E_xref_other_repo"],
+            [
+                "E_close_early",
+                "E_label",
+                "E_xref",
+                "E_xref_other_repo",
+                "E_xref_pr_side",
+            ],
         )
 
     def test_review_thread_comments_filtered_per_comment(self) -> None:
@@ -721,6 +822,11 @@ class DuckDbAsOfTest(AsOfFixture):
             [
                 {"number": 5, "answer_body": None, "edited_after_as_of": True},
                 {"number": 7, "answer_body": None, "edited_after_as_of": True},
+                {
+                    "number": 8,
+                    "answer_body": "early answer",
+                    "edited_after_as_of": False,
+                },
             ],
         )
 
@@ -755,6 +861,8 @@ class DuckDbAsOfTest(AsOfFixture):
             [
                 {"issue_number": 11, "pr_number": 1, "link_type": "xref"},
                 {"issue_number": 11, "pr_number": 2, "link_type": "references"},
+                {"issue_number": 13, "pr_number": 1, "link_type": "closed_by"},
+                {"issue_number": 13, "pr_number": 2, "link_type": "xref"},
             ],
         )
         all_links = self._query(
@@ -768,6 +876,8 @@ class DuckDbAsOfTest(AsOfFixture):
                 {"issue_number": 10, "pr_number": 2},
                 {"issue_number": 11, "pr_number": 1},
                 {"issue_number": 11, "pr_number": 2},
+                {"issue_number": 13, "pr_number": 1},
+                {"issue_number": 13, "pr_number": 2},
             ],
         )
 
@@ -805,7 +915,11 @@ class DuckDbAsOfTest(AsOfFixture):
         self.assertEqual(rc, 0, err.getvalue())
         self.assertEqual(
             json.loads(out.getvalue()),
-            [{"number": 10, "state": "OPEN"}, {"number": 11, "state": "OPEN"}],
+            [
+                {"number": 10, "state": "OPEN"},
+                {"number": 11, "state": "OPEN"},
+                {"number": 13, "state": "CLOSED"},
+            ],
         )
 
     def test_cli_search_as_of_needs_local_database(self) -> None:

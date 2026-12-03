@@ -767,23 +767,111 @@ class ContextQueryAndSanitizationTests(unittest.TestCase):
     def test_as_of_view_failure_omits_context_with_warning(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "repos.sqlite"
-            _seed_as_of_db(db_path)
-            with mock.patch.object(
-                packrat_context,
-                "_install_as_of_views",
-                side_effect=sqlite3.OperationalError("boom"),
-            ):
-                ctx = query_changed_files_context(
-                    db_path,
-                    "octo-org/widgets",
-                    ["src/widget.py"],
-                    as_of="2026-01-14T12:00:00Z",
-                )
+            # The standard schema predates `created_at` and `timeline_events`.
+            _seed_standard_db(db_path)
+            ctx = query_changed_files_context(
+                db_path,
+                "octo-org/widgets",
+                ["src/widget.py"],
+                as_of="2026-01-14T12:00:00Z",
+            )
             self.assertEqual(ctx["hotspots"], [])
             self.assertEqual(ctx["prior_review_threads"], [])
-            self.assertIn(
-                "as_of view setup failed (boom); context omitted.",
+            self.assertEqual(ctx["related_items"], [])
+            self.assertTrue(
+                any(
+                    w.startswith("as_of view setup failed (")
+                    for w in ctx["probe"]["warnings"]
+                ),
                 ctx["probe"]["warnings"],
+            )
+
+    def test_as_of_sorts_related_items_by_created_at_when_updated_later(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "repos.sqlite"
+            _seed_as_of_db(db_path)
+            conn = sqlite3.connect(db_path)
+            # PR #5 is older and untouched; PR #12 (created 01-10) changed later.
+            conn.execute(
+                "INSERT INTO pull_requests (repo_id, number, state, title, updated_at, "
+                "created_at) VALUES (1, 5, 'MERGED', 'Old PR', '2026-01-03T00:00:00Z', "
+                "'2026-01-02T00:00:00Z')"
+            )
+            conn.execute("INSERT INTO pr_files VALUES (1, 5, 'src/widget.py')")
+            conn.commit()
+            conn.close()
+            ctx = query_changed_files_context(
+                db_path,
+                "octo-org/widgets",
+                ["src/widget.py"],
+                exclude_pr=99,
+                as_of="2026-01-14T12:00:00Z",
+            )
+            prs = [i["number"] for i in ctx["related_items"] if i["kind"] == "pr"]
+            self.assertEqual(prs, [12, 5])
+
+    def test_as_of_with_precomputed_probe_reprobes_locally(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo_dir = _write_git_repo(
+                base / "widgets", {"origin": "https://github.com/octo-org/widgets.git"}
+            )
+            remote_probe = packrat_context.PackratProbeResult(
+                status="ready",
+                available=True,
+                synced=True,
+                repo="octo-org/widgets",
+                checkout_root=str(repo_dir),
+                is_ephemeral_checkout=False,
+                db_path=str(base / "unsynced.sqlite"),
+                packrat_cmd=["packrat"],
+                counts={"chunks": 999},
+            )
+            with (
+                mock.patch.object(
+                    packrat_context, "DEFAULT_DB_PATH", base / "unsynced.sqlite"
+                ),
+                mock.patch.dict(os.environ, {"PACKRAT_MODE": "local"}),
+                mock.patch.object(packrat_context, "_invoke_packrat_reader") as reader,
+            ):
+                ctx = query_changed_files_context(
+                    None,
+                    "octo-org/widgets",
+                    ["src/widget.py"],
+                    probe=remote_probe,
+                    root=repo_dir,
+                    as_of="2026-01-14T12:00:00Z",
+                )
+            reader.assert_not_called()
+            self.assertNotEqual(ctx["probe"]["status"], "ready")
+            self.assertEqual(ctx["probe"]["counts"], {})
+            self.assertNotIn(
+                packrat_context._AS_OF_REMOTE_WARNING, ctx["probe"]["warnings"]
+            )
+
+    def test_as_of_with_no_files_and_ready_mirror_adds_no_remote_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "repos.sqlite"
+            _seed_as_of_db(db_path)
+            repo_dir = _write_git_repo(
+                Path(tmp) / "widgets",
+                {"origin": "https://github.com/octo-org/widgets.git"},
+            )
+            with (
+                mock.patch.object(packrat_context, "DEFAULT_DB_PATH", db_path),
+                mock.patch.dict(os.environ, {"PACKRAT_URL": "https://packrat.test"}),
+            ):
+                ctx = query_changed_files_context(
+                    None,
+                    "octo-org/widgets",
+                    [],
+                    root=repo_dir,
+                    packrat_cmd=["packrat"],
+                    as_of="2026-01-14T12:00:00Z",
+                )
+            self.assertEqual(ctx["probe"]["status"], "ready")
+            self.assertNotIn(
+                packrat_context._AS_OF_REMOTE_WARNING, ctx["probe"]["warnings"]
             )
 
     def test_as_of_without_local_mirror_never_calls_remote_reader(self) -> None:

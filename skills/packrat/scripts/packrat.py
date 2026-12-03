@@ -1712,25 +1712,33 @@ def _print_search_hit_dicts(
     return 0
 
 
-def _local_as_of(args: argparse.Namespace, cfg: Any) -> str | None:
+def _local_as_of(args: argparse.Namespace, cfg: Any, db_path: Path) -> str | None:
     """Returns the normalized `--as-of` cutoff, which only the local database supports.
 
     Raises:
-        ValueError: If the cutoff is malformed or the command must run remotely.
+        ValueError: If the cutoff is malformed, a remote server was requested,
+            or the local database is missing.
     """
     raw = getattr(args, "as_of", None)
     if raw is None:
         return None
-    if cfg.mode == "remote" or getattr(args, "with_remote", None):
+    if (
+        cfg.mode == "remote"
+        or getattr(args, "with_remote", None)
+        or str(getattr(args, "remote_url", None) or "").strip()
+    ):
         raise ValueError("--as-of works only with the local database.")
-    return str(_lazy("normalize_as_of")(raw))
+    as_of = str(_lazy("normalize_as_of")(raw))
+    if not db_path.is_file():
+        raise ValueError(f"--as-of needs a local packrat database at {db_path}.")
+    return as_of
 
 
 def cmd_search(args: argparse.Namespace) -> int:
     """Handles `packrat search`."""
     cfg = _client_config_for(args)
     db_path = _resolve_db_path(args.db)
-    as_of = _local_as_of(args, cfg)
+    as_of = _local_as_of(args, cfg, db_path)
     kinds = tuple(k.strip() for k in (args.kind or "").split(",") if k.strip())
     filters = _lazy("SearchFilters")(
         repo=args.repo,
@@ -1739,8 +1747,6 @@ def cmd_search(args: argparse.Namespace) -> int:
         state=args.state,
         as_of=as_of,
     )
-    if as_of is not None and not db_path.is_file():
-        raise ValueError(f"--as-of needs a local packrat database at {db_path}.")
     if as_of is None and (
         cfg.mode == "remote" or (cfg.mode == "auto" and cfg.remote_url)
     ):
@@ -1763,7 +1769,11 @@ def cmd_search(args: argparse.Namespace) -> int:
             "Note: no repositories are registered in packrat; run `packrat repo add <owner>/<name>`.\n"
         )
         return _print_search_hit_dicts([], as_json=bool(args.json))
+    return _run_local_search(args, filters)
 
+
+def _run_local_search(args: argparse.Namespace, filters: Any) -> int:
+    """Runs `packrat search` against the local database and prints the hits."""
     store = _open_store(args.db, read_only=True)
     try:
         hits = _lazy("hybrid_rrf_search")(
@@ -1993,10 +2003,8 @@ def cmd_sql(args: argparse.Namespace) -> int:
     cfg = _client_config_for(args)
     db_path = _resolve_db_path(args.db)
     raw = bool(getattr(args, "raw", False))
-    as_of = _local_as_of(args, cfg)
+    as_of = _local_as_of(args, cfg, db_path)
     if as_of is not None:
-        if not db_path.is_file():
-            raise ValueError(f"--as-of needs a local packrat database at {db_path}.")
         return _cmd_sql_local_existing(args, db_path, raw=raw, as_of=as_of)
     with_remote = list(getattr(args, "with_remote", None) or ())
     if with_remote:
