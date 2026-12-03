@@ -9,7 +9,9 @@ Credentials, so no model weights are downloaded.
 
 from __future__ import annotations
 
+import http.client
 import json
+import math
 import os
 import random
 import re
@@ -23,8 +25,12 @@ from typing import Any, Literal
 
 from models import EMBEDDING_DIM, TextChunk, l2_normalize
 
-EmbedderBackend = Literal["auto", "vertex"]
-VALID_EMBEDDER_BACKENDS: tuple[EmbedderBackend, ...] = ("auto", "vertex")
+EmbedderBackend = Literal["auto", "deterministic", "vertex"]
+VALID_EMBEDDER_BACKENDS: tuple[EmbedderBackend, ...] = (
+    "auto",
+    "deterministic",
+    "vertex",
+)
 
 DEFAULT_VERTEX_LOCATION = "us-central1"
 DEFAULT_VERTEX_MODEL = "text-embedding-005"
@@ -32,6 +38,7 @@ DEFAULT_VERTEX_MODEL = "text-embedding-005"
 # Documented per-request limits: 250 texts and 20,000 input tokens (gemini-embedding-001: 1 text).
 MAX_TEXTS_PER_REQUEST = 250
 _SINGLE_TEXT_MODELS = frozenset({"gemini-embedding-001"})
+_TOKEN_LIMIT_HINTS = ("count", "limit", "max", "exceed")
 # ~3 chars per token keeps a full request under the 20,000-token cap; a 400 still splits the batch.
 MAX_CHARS_PER_REQUEST = 60_000
 # The API truncates each text at 2,048 tokens anyway; trimming first bounds the request size.
@@ -73,7 +80,9 @@ def _read_embedder_section(cfg_path: Path) -> Mapping[str, Any]:
     loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
     if not isinstance(loaded, dict):
         raise TypeError(f"Client config {cfg_path} must be a JSON object.")
-    section = loaded.get("embedder") or {}
+    section = loaded.get("embedder")
+    if section is None:
+        return {}
     if not isinstance(section, dict):
         raise TypeError(f"Client config {cfg_path} `embedder` must be a JSON object.")
     return section
@@ -106,7 +115,7 @@ def load_embedder_config(
     project = _pick(env_map, "PACKRAT_VERTEX_PROJECT", section.get("project"))
     return EmbedderConfig(
         backend=backend,  # type: ignore[arg-type]
-        vertex_project=project or str(env_map.get("GOOGLE_CLOUD_PROJECT") or ""),
+        vertex_project=project or _pick(env_map, "GOOGLE_CLOUD_PROJECT", None),
         vertex_location=_pick(
             env_map, "PACKRAT_VERTEX_LOCATION", section.get("location")
         )
@@ -122,12 +131,20 @@ def _urllib_transport(
     import urllib.error
     import urllib.request
 
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        """Surfaces 3xx as errors so the bearer token never follows a redirect."""
+
+        def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
     req = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
+    opener = urllib.request.build_opener(_NoRedirect())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return int(resp.status), resp.read()
     except urllib.error.HTTPError as exc:
-        return int(exc.code), exc.read()
+        with exc:
+            return int(exc.code), exc.read()
 
 
 def _fetch_adc_token() -> str:
@@ -245,7 +262,7 @@ class VertexEmbedder:
             ("location", location, _LOCATION_RE),
             ("model", model, _MODEL_RE),
         ):
-            if not pattern.match(value):
+            if not pattern.fullmatch(value):
                 raise EmbeddingBackendError(f"Invalid Vertex {label} {value!r}.")
         host = (
             "aiplatform.googleapis.com"
@@ -258,7 +275,9 @@ class VertexEmbedder:
             f"/publishers/google/models/{model}:predict"
         )
         self._project = project
-        self._max_texts = 1 if model in _SINGLE_TEXT_MODELS else MAX_TEXTS_PER_REQUEST
+        self.preferred_batch_size = (
+            1 if model in _SINGLE_TEXT_MODELS else MAX_TEXTS_PER_REQUEST
+        )
         self._transport = transport
         self._token_provider = token_provider
         self._sleep = sleep
@@ -290,9 +309,13 @@ class VertexEmbedder:
 
     def _embed(self, texts: Sequence[str], task_type: str) -> list[list[float]]:
         vectors: list[list[float]] = [[0.0] * EMBEDDING_DIM for _ in texts]
-        live = [i for i, t in enumerate(texts) if t.strip()]
-        trimmed = [texts[i][:MAX_CHARS_PER_TEXT] for i in live]
-        for batch in _plan_batches(trimmed, self._max_texts):
+        live: list[int] = []
+        trimmed: list[str] = []
+        for i, text in enumerate(texts):
+            if stripped := text.strip():
+                live.append(i)
+                trimmed.append(stripped[:MAX_CHARS_PER_TEXT])
+        for batch in _plan_batches(trimmed, self.preferred_batch_size):
             batch_vecs = self._predict([trimmed[i] for i in batch], task_type)
             for i, vec in zip(batch, batch_vecs):
                 vectors[live[i]] = vec
@@ -300,8 +323,18 @@ class VertexEmbedder:
 
     def _predict(self, texts: list[str], task_type: str) -> list[list[float]]:
         """Embeds one request, halving the batch when Vertex rejects its token count."""
-        status, body = self._post(texts, task_type)
-        too_many_tokens = status == 400 and "token" in _error_detail(body).lower()
+        status, body, transport_exc = self._post(texts, task_type)
+        if transport_exc is not None:
+            raise EmbeddingBackendError(
+                f"Vertex AI request failed ({transport_exc})."
+            ) from transport_exc
+        detail = _error_detail(body) if status != 200 else ""
+        low = detail.lower()
+        too_many_tokens = (
+            status == 400
+            and "token" in low
+            and any(hint in low for hint in _TOKEN_LIMIT_HINTS)
+        )
         if too_many_tokens and len(texts) > 1:
             mid = len(texts) // 2
             return self._predict(texts[:mid], task_type) + self._predict(
@@ -309,11 +342,14 @@ class VertexEmbedder:
             )
         if status != 200:
             raise EmbeddingBackendError(
-                f"Vertex AI embeddings failed: HTTP {status}: {_error_detail(body)}"
+                f"Vertex AI embeddings failed: HTTP {status}: {detail}"
             )
         return self._parse_predictions(body, len(texts))
 
-    def _post(self, texts: list[str], task_type: str) -> tuple[int, bytes]:
+    def _post(
+        self, texts: list[str], task_type: str
+    ) -> tuple[int, bytes, Exception | None]:
+        """POSTs with retries; a single 401 token refresh does not use up an attempt."""
         payload = json.dumps(
             {
                 "instances": [{"content": t, "task_type": task_type} for t in texts],
@@ -324,8 +360,9 @@ class VertexEmbedder:
             }
         ).encode("utf-8")
         refreshed = False
-        status, body = 0, b""
-        for attempt in range(self._max_attempts):
+        attempt = 0
+        status, body, transport_exc = 0, b"", None
+        while attempt < self._max_attempts:
             token = self._token_provider(force_refresh=status == 401)
             headers = {
                 "Authorization": f"Bearer {token}",
@@ -336,28 +373,36 @@ class VertexEmbedder:
                 status, body = self._transport(
                     self._url, payload, headers, self._timeout_s
                 )
-            except OSError as exc:
-                status, body = 0, str(exc).encode("utf-8")
+                transport_exc = None
+            except (OSError, http.client.HTTPException) as exc:
+                status, body, transport_exc = 0, b"", exc
             if status == 401 and not refreshed:
                 refreshed = True
                 continue
-            if status not in _RETRYABLE_STATUSES and status != 0:
-                return status, body
-            if attempt + 1 < self._max_attempts:
-                self._sleep(min(30.0, 2.0**attempt) + random.uniform(0, 0.5))
-        return status, body
+            if transport_exc is None and status not in _RETRYABLE_STATUSES:
+                return status, body, None
+            attempt += 1
+            if attempt < self._max_attempts:
+                self._sleep(min(30.0, 2.0 ** (attempt - 1)) + random.uniform(0, 0.5))
+        return status, body, transport_exc
 
     @staticmethod
     def _parse_predictions(body: bytes, expected: int) -> list[list[float]]:
         try:
             predictions = json.loads(body)["predictions"]
             raw = [p["embeddings"]["values"] for p in predictions]
+            shape_ok = len(raw) == expected and all(
+                isinstance(v, list) and len(v) == EMBEDDING_DIM for v in raw
+            )
+            vectors = [[float(x) for x in v] for v in raw] if shape_ok else []
         except (ValueError, KeyError, TypeError) as exc:
             raise EmbeddingBackendError(
                 f"Unexpected Vertex AI response ({exc})."
             ) from exc
-        if len(raw) != expected or any(len(v) != EMBEDDING_DIM for v in raw):
+        if not shape_ok:
             raise EmbeddingBackendError(
                 f"Vertex AI returned {len(raw)} vectors (expected {expected} x {EMBEDDING_DIM})."
             )
-        return [list(l2_normalize([float(x) for x in v])) for v in raw]
+        if not all(math.isfinite(x) for vec in vectors for x in vec):
+            raise EmbeddingBackendError("Vertex AI returned non-finite vector values.")
+        return [list(l2_normalize(vec)) for vec in vectors]

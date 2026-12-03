@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import io
 import json
 import math
+import subprocess
+import sys
 import tempfile
+import threading
+import types
 import unittest
 from collections.abc import Mapping, Sequence
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import packrat
+import remote_client
 from db_store import PackratStore
 from embedder import (
     DETERMINISTIC_MODEL_ID,
@@ -28,7 +36,11 @@ from vertex_embedder import (
     MAX_TEXTS_PER_REQUEST,
     EmbedderConfig,
     EmbeddingBackendError,
+    Transport,
     VertexEmbedder,
+    _CachedToken,
+    _fetch_adc_token,
+    _urllib_transport,
     load_embedder_config,
 )
 
@@ -38,7 +50,9 @@ VERTEX_CONFIG = EmbedderConfig(backend="vertex", vertex_project="my-proj-123")
 class FakeTransport:
     """Records POSTs and replays queued `(status, body)` responses or echoes vectors."""
 
-    def __init__(self, responses: Sequence[tuple[int, object]] = ()) -> None:
+    def __init__(
+        self, responses: Sequence[tuple[int, object] | Exception] = ()
+    ) -> None:
         self.responses = list(responses)
         self.calls: list[tuple[str, dict, Mapping[str, str]]] = []
 
@@ -48,7 +62,10 @@ class FakeTransport:
         payload = json.loads(body)
         self.calls.append((url, payload, headers))
         if self.responses:
-            status, resp = self.responses.pop(0)
+            nxt = self.responses.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            status, resp = nxt
             if resp is None:
                 resp = _predictions(len(payload["instances"]))
             return status, json.dumps(resp).encode("utf-8")
@@ -73,17 +90,21 @@ class FakeToken:
 
 
 def _make(
-    transport: FakeTransport, model: str = "text-embedding-005", **kwargs: object
+    transport: Transport,
+    model: str = "text-embedding-005",
+    *,
+    location: str = "us-central1",
+    max_attempts: int = 5,
 ) -> tuple[VertexEmbedder, list[float]]:
     sleeps: list[float] = []
     emb = VertexEmbedder(
         "my-proj-123",
-        "us-central1",
+        location,
         model,
         transport=transport,
         token_provider=FakeToken(),
         sleep=sleeps.append,
-        **kwargs,  # type: ignore[arg-type]
+        max_attempts=max_attempts,
     )
     return emb, sleeps
 
@@ -198,22 +219,106 @@ class TestVertexEmbedderConfig(unittest.TestCase):
             with self.assertRaises(EmbeddingBackendError):
                 VertexEmbedder(**bad)  # type: ignore[arg-type]
 
-    def test_sync_download_model_flag_is_ignored_under_vertex(self) -> None:
+    def test_sync_download_model_flag_only_downloads_under_auto(self) -> None:
+        for backend, expect_download in (
+            ("auto", True),
+            ("deterministic", False),
+            ("vertex", False),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                env = {
+                    "HOME": tmp,
+                    "PACKRAT_EMBEDDER": backend,
+                    "PACKRAT_VERTEX_PROJECT": "p-1234",
+                }
+                with (
+                    mock.patch.dict("os.environ", env),
+                    mock.patch("packrat.ensure_onnx_model") as dl_mock,
+                    mock.patch("sys.stdout", io.StringIO()),
+                    mock.patch("sys.stderr", io.StringIO()),
+                ):
+                    rc = packrat.main(
+                        [
+                            "--db",
+                            str(Path(tmp) / "repos.sqlite"),
+                            "sync",
+                            "--download-model",
+                            "--quiet",
+                        ]
+                    )
+                # No repositories are registered, so sync exits 2 after the download step.
+                self.assertEqual(rc, 2, backend)
+                self.assertEqual(dl_mock.called, expect_download, backend)
+
+    def test_deterministic_backend_and_explicit_model_dir_ignore_user_config(
+        self,
+    ) -> None:
+        det = EmbedderConfig(backend="deterministic")
+        with mock.patch("embedder.ensure_onnx_deps") as deps_mock:
+            self.assertEqual(
+                get_default_embedder_model_id(allow_download=True, config=det),
+                DETERMINISTIC_MODEL_ID,
+            )
+            self.assertIsInstance(
+                get_default_embedder(config=det), DeterministicHashEmbedder
+            )
+            deps_mock.assert_not_called()
+
         with tempfile.TemporaryDirectory() as tmp:
-            db_path = Path(tmp) / "repos.sqlite"
-            with (
-                mock.patch.dict(
-                    "os.environ",
-                    {"PACKRAT_EMBEDDER": "vertex", "PACKRAT_VERTEX_PROJECT": "p-1234"},
-                ),
-                mock.patch("packrat.ensure_onnx_model") as dl_mock,
-                mock.patch("sys.stdout", io.StringIO()),
-                mock.patch("sys.stderr", io.StringIO()),
-            ):
-                packrat.main(
-                    ["--db", str(db_path), "sync", "--download-model", "--quiet"]
+            cfg_dir = Path(tmp) / ".config" / "packrat"
+            cfg_dir.mkdir(parents=True)
+            (cfg_dir / "config.json").write_text(
+                '{"embedder": {"backend": "vertex", "project": "my-proj-123"}}',
+                encoding="utf-8",
+            )
+            with mock.patch.dict("os.environ", {"HOME": tmp}):
+                self.assertIsInstance(get_default_embedder(), VertexEmbedder)
+                self.assertEqual(
+                    get_default_embedder(model_dir=Path(tmp) / "m").model_id,
+                    DETERMINISTIC_MODEL_ID,
                 )
-            dl_mock.assert_not_called()
+                self.assertEqual(
+                    get_default_embedder_model_id(model_dir=Path(tmp) / "m"),
+                    DETERMINISTIC_MODEL_ID,
+                )
+
+    def test_malformed_config_and_untrimmed_identifiers_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            for text, exc_type in (
+                ("{not json", ValueError),
+                ("[]", TypeError),
+                ('{"embedder": []}', TypeError),
+                ('{"embedder": "vertex"}', TypeError),
+            ):
+                cfg_path.write_text(text, encoding="utf-8")
+                with self.assertRaises(exc_type, msg=text):
+                    load_embedder_config(config_path=cfg_path, env={})
+
+            cfg_path.unlink()
+            cfg = load_embedder_config(
+                config_path=cfg_path,
+                env={"PACKRAT_EMBEDDER": "vertex", "GOOGLE_CLOUD_PROJECT": "gcp-p1\n"},
+            )
+            self.assertEqual(cfg.vertex_project, "gcp-p1")
+
+        for bad in (
+            {"project": "my-proj-123\n"},
+            {"project": "my-proj-123", "location": "us-central1\n"},
+            {"project": "my-proj-123", "model": "text-embedding-005\n"},
+        ):
+            with self.assertRaises(EmbeddingBackendError, msg=repr(bad)):
+                VertexEmbedder(**bad)  # type: ignore[arg-type]
+
+        transport = FakeTransport()
+        emb, _ = _make(transport, location="global")
+        emb.embed_query("q")
+        self.assertTrue(
+            transport.calls[0][0].startswith(
+                "https://aiplatform.googleapis.com/v1/projects/my-proj-123"
+                "/locations/global/"
+            )
+        )
 
 
 class TestVertexEmbedderRequests(unittest.TestCase):
@@ -323,14 +428,6 @@ class TestVertexEmbedderRequests(unittest.TestCase):
             emb.embed_texts(["a", "b"])
         self.assertEqual((len(transport.calls), sleeps), (1, []))
 
-        def flaky(*_args: object) -> tuple[int, bytes]:
-            raise OSError("connection reset")
-
-        emb, sleeps = _make(FakeTransport(), max_attempts=2)
-        emb._transport = flaky
-        with self.assertRaisesRegex(EmbeddingBackendError, "connection reset"):
-            emb.embed_query("q")
-
         too_big = {"error": {"message": "input token count is 20345 but max is 20000"}}
         transport = FakeTransport([(400, too_big)])
         emb, _ = _make(transport)
@@ -341,6 +438,193 @@ class TestVertexEmbedderRequests(unittest.TestCase):
         emb, _ = _make(transport)
         with self.assertRaisesRegex(EmbeddingBackendError, "expected 1 x 384"):
             emb.embed_query("q")
+
+    def test_transport_exceptions_are_retried_and_wrapped_with_cause(self) -> None:
+        for exc in (
+            OSError("connection reset"),
+            http.client.IncompleteRead(b"partial"),
+            http.client.BadStatusLine("garbage"),
+        ):
+            transport = FakeTransport([exc, exc, exc])
+            emb, sleeps = _make(transport, max_attempts=3)
+            with self.assertRaises(EmbeddingBackendError) as ctx:
+                emb.embed_query("q")
+            self.assertEqual(len(transport.calls), 3)
+            self.assertEqual(len(sleeps), 2)
+            self.assertIs(ctx.exception.__cause__, exc)
+            self.assertNotIn("HTTP 0", str(ctx.exception))
+
+        transport = FakeTransport([http.client.IncompleteRead(b""), (200, None)])
+        emb, sleeps = _make(transport)
+        self.assertEqual(len(emb.embed_query("q")), EMBEDDING_DIM)
+        self.assertEqual(len(sleeps), 1)
+
+    def test_401_refresh_does_not_consume_attempts(self) -> None:
+        transport = FakeTransport([(401, {}), (200, None)])
+        emb, sleeps = _make(transport, max_attempts=1)
+        self.assertEqual(len(emb.embed_query("q")), EMBEDDING_DIM)
+        self.assertEqual(
+            [c[2]["Authorization"] for c in transport.calls],
+            ["Bearer tok0", "Bearer tok1"],
+        )
+
+        transport = FakeTransport([(401, {}), (429, {}), (200, None)])
+        emb, sleeps = _make(transport, max_attempts=2)
+        emb.embed_query("q")
+        self.assertEqual((len(transport.calls), len(sleeps)), (3, 1))
+
+        expired = {"error": {"message": "Request had invalid authentication"}}
+        transport = FakeTransport([(401, expired), (401, expired)])
+        emb, sleeps = _make(transport)
+        with self.assertRaisesRegex(EmbeddingBackendError, "HTTP 401"):
+            emb.embed_query("q")
+        self.assertEqual((len(transport.calls), sleeps), (2, []))
+
+    def test_400_bisects_only_on_token_limit_errors(self) -> None:
+        bad_param = {"error": {"message": "Invalid token in field task_type"}}
+        transport = FakeTransport([(400, bad_param)])
+        emb, _ = _make(transport)
+        with self.assertRaisesRegex(EmbeddingBackendError, "HTTP 400"):
+            emb.embed_texts(["a", "b", "c", "d"])
+        self.assertEqual(len(transport.calls), 1)
+
+        too_big = {"error": {"message": "input token count exceeds the limit"}}
+        transport = FakeTransport([(400, too_big)])
+        emb, _ = _make(transport)
+        with self.assertRaisesRegex(EmbeddingBackendError, "token count"):
+            emb.embed_texts(["only one"])
+        self.assertEqual(len(transport.calls), 1)
+
+    def test_malformed_predictions_raise_backend_error(self) -> None:
+        good = [1.0] * EMBEDDING_DIM
+        for body in (
+            {"predictions": {"embeddings": {"values": good}}},
+            {"predictions": [{"embeddings": {"values": None}}]},
+            {"predictions": [{"embeddings": {"values": ["x"] * EMBEDDING_DIM}}]},
+            {"predictions": [{"embeddings": {"values": [None] * EMBEDDING_DIM}}]},
+            {"predictions": [{"embeddings": {"values": [float("nan")] + good[1:]}}]},
+            {"predictions": [{"embeddings": {}}]},
+            {"unexpected": True},
+        ):
+            emb, _ = _make(FakeTransport([(200, body)]))
+            with self.assertRaises(EmbeddingBackendError, msg=repr(body)[:80]):
+                emb.embed_query("q")
+
+    def test_whitespace_is_stripped_before_truncation(self) -> None:
+        transport = FakeTransport()
+        emb, _ = _make(transport)
+        vecs = emb.embed_texts([" " * 9_000 + "real text  ", "\n" * 10_000])
+        self.assertEqual(
+            transport.calls[0][1]["instances"],
+            [{"content": "real text", "task_type": "RETRIEVAL_DOCUMENT"}],
+        )
+        self.assertEqual(vecs[1], [0.0] * EMBEDDING_DIM)
+
+    def test_urllib_transport_refuses_redirects(self) -> None:
+        seen: dict[str, list[str | None]] = {"origin": [], "target": []}
+
+        def handler_for(name: str, status: int, location: str = "") -> type:
+            class Handler(BaseHTTPRequestHandler):
+                def do_POST(self) -> None:
+                    seen[name].append(self.headers.get("Authorization"))
+                    self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    self.send_response(status)
+                    if location:
+                        self.send_header("Location", location)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+
+                def log_message(self, format: str, *args: Any) -> None:
+                    pass
+
+            return Handler
+
+        target = HTTPServer(("127.0.0.1", 0), handler_for("target", 200))
+        target_url = f"http://127.0.0.1:{target.server_address[1]}/steal"
+        origin = HTTPServer(
+            ("127.0.0.1", 0), handler_for("origin", 302, location=target_url)
+        )
+        threads = [
+            threading.Thread(target=srv.serve_forever, daemon=True)
+            for srv in (target, origin)
+        ]
+        for th in threads:
+            th.start()
+        try:
+            status, _ = _urllib_transport(
+                f"http://127.0.0.1:{origin.server_address[1]}/predict",
+                b"{}",
+                {"Authorization": "Bearer secret"},
+                5.0,
+            )
+        finally:
+            for srv in (target, origin):
+                srv.shutdown()
+                srv.server_close()
+        self.assertEqual(status, 302)
+        self.assertEqual(seen, {"origin": ["Bearer secret"], "target": []})
+
+    def test_fetch_adc_token_google_auth_and_gcloud_fallback(self) -> None:
+        def run_result(code: int, out: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess([], code, stdout=out, stderr="")
+
+        no_google = {"google": None, "google.auth": None}
+        with (
+            mock.patch.dict(sys.modules, no_google),
+            mock.patch(
+                "subprocess.run", return_value=run_result(0, "fake-access-token\n")
+            ),
+        ):
+            self.assertEqual(_fetch_adc_token(), "fake-access-token")
+        for side_effect, pattern in (
+            ([run_result(1, "")], "Not authenticated"),
+            ([run_result(0, "  \n")], "Not authenticated"),
+            (FileNotFoundError("gcloud"), "Could not run `gcloud`"),
+        ):
+            with (
+                mock.patch.dict(sys.modules, no_google),
+                mock.patch("subprocess.run", side_effect=side_effect),
+                self.assertRaisesRegex(EmbeddingBackendError, pattern),
+            ):
+                _fetch_adc_token()
+
+        creds = mock.Mock(token="ga-token")
+        google_mod = types.ModuleType("google")
+        auth_mod = types.ModuleType("google.auth")
+        transport_mod = types.ModuleType("google.auth.transport")
+        requests_mod = types.ModuleType("google.auth.transport.requests")
+        auth_mod.default = mock.Mock(return_value=(creds, "proj"))  # type: ignore[attr-defined]
+        requests_mod.Request = mock.Mock()  # type: ignore[attr-defined]
+        google_mod.auth = auth_mod  # type: ignore[attr-defined]
+        auth_mod.transport = transport_mod  # type: ignore[attr-defined]
+        transport_mod.requests = requests_mod  # type: ignore[attr-defined]
+        fake_google = {
+            "google": google_mod,
+            "google.auth": auth_mod,
+            "google.auth.transport": transport_mod,
+            "google.auth.transport.requests": requests_mod,
+        }
+        with (
+            mock.patch.dict(sys.modules, fake_google),
+            mock.patch("subprocess.run") as run_mock,
+        ):
+            self.assertEqual(_fetch_adc_token(), "ga-token")
+            creds.refresh.assert_called_once()
+            run_mock.assert_not_called()
+            creds.refresh.side_effect = RuntimeError("no ADC file")
+            with self.assertRaisesRegex(EmbeddingBackendError, "no ADC file"):
+                _fetch_adc_token()
+
+    def test_cached_token_ttl_and_force_refresh(self) -> None:
+        tokens = iter(["t1", "t2", "t3"])
+        cache = _CachedToken(lambda: next(tokens))
+        with mock.patch("vertex_embedder.time.monotonic", return_value=100.0):
+            self.assertEqual(cache(), "t1")
+            self.assertEqual(cache(), "t1")
+            self.assertEqual(cache(force_refresh=True), "t2")
+        with mock.patch("vertex_embedder.time.monotonic", return_value=100.0 + 46 * 60):
+            self.assertEqual(cache(), "t3")
 
 
 class TestVertexEmbedderIntegration(unittest.TestCase):
@@ -421,6 +705,106 @@ class TestVertexEmbedderIntegration(unittest.TestCase):
                     hybrid_rrf_search(
                         store, "token refresh", mode="vector", embedder=failing
                     )
+
+                failing, _ = _make(FakeTransport([(403, {})]))
+                warnings: list[str] = []
+                stderr = io.StringIO()
+                with mock.patch("sys.stderr", stderr):
+                    hits = hybrid_rrf_search(
+                        store,
+                        "token refresh",
+                        mode="hybrid",
+                        embedder=failing,
+                        warnings=warnings,
+                    )
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("vector search skipped", warnings[0])
+                self.assertEqual(stderr.getvalue(), "")
+            finally:
+                store.close()
+
+            failing, _ = _make(FakeTransport([(403, {})]))
+            cfg = remote_client.load_client_config(env={"HOME": tmp})
+            env = remote_client.hybrid_search(
+                "token refresh",
+                cfg,
+                Path(tmp) / "repos.sqlite",
+                mode="hybrid",
+                embedder=failing,
+            )
+            self.assertEqual(len(env["hits"]), 1)
+            self.assertIn("vector search skipped", env["warnings"][0])
+
+    def test_mid_sync_backend_error_invalidates_vector_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PackratStore(Path(tmp) / "repos.sqlite")
+            cache_dir = Path(tmp) / "cache"
+            cache_dir.mkdir()
+            try:
+                repo = store.register_repo("octo-org", "widgets")
+                store.upsert_chunks(
+                    [
+                        _chunk(repo.repo_id, 1, "OAuth token refresh", "Bearer"),
+                        _chunk(repo.repo_id, 2, "SQLite WAL", "Checkpoint"),
+                        _chunk(repo.repo_id, 3, "Frame scheduler", "Jank"),
+                    ]
+                )
+                local = DeterministicHashEmbedder()
+                sync_repo_embeddings(store, repo.repo_id, embedder=local)
+                # Builds the `.mmap` vector cache over the local vectors.
+                hybrid_rrf_search(
+                    store, "token", mode="vector", embedder=local, cache_dir=cache_dir
+                )
+                seq_before = store.vector_cache_watermark()[0]
+
+                vertex, _ = _make(FakeTransport([(200, None), (403, {})]))
+                reporter = mock.Mock()
+                with self.assertRaises(EmbeddingBackendError):
+                    sync_repo_embeddings(
+                        store,
+                        repo.repo_id,
+                        embedder=vertex,
+                        batch_size=1,
+                        reporter=reporter,
+                    )
+                reporter.finish_phase.assert_called_once()
+                self.assertNotEqual(store.vector_cache_watermark()[0], seq_before)
+
+                hits = hybrid_rrf_search(
+                    store, "token", mode="vector", embedder=vertex, cache_dir=cache_dir
+                )
+                self.assertEqual(len(hits), 1)
+                # The query and the stored fake vector are both all-ones; stale
+                # cached local bytes would score well below 1.0.
+                self.assertAlmostEqual(hits[0].cosine_score or 0.0, 1.0, places=2)
+            finally:
+                store.close()
+
+    def test_sync_batches_use_vertex_preferred_batch_size(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PackratStore(Path(tmp) / "repos.sqlite")
+            try:
+                repo = store.register_repo("octo-org", "widgets")
+                store.upsert_chunks(
+                    [_chunk(repo.repo_id, i, f"T{i}", "b") for i in range(300)]
+                )
+                transport = FakeTransport()
+                vertex, _ = _make(transport)
+                res = sync_repo_embeddings(store, repo.repo_id, embedder=vertex)
+                self.assertEqual(res.embedded_count, 300)
+                self.assertEqual(
+                    [len(c[1]["instances"]) for c in transport.calls], [250, 50]
+                )
+
+                store.upsert_chunks(
+                    [_chunk(repo.repo_id, i, f"U{i}", "b") for i in range(20)]
+                )
+                transport.calls.clear()
+                sync_repo_embeddings(store, repo.repo_id, embedder=vertex, batch_size=8)
+                self.assertEqual(
+                    [len(c[1]["instances"]) for c in transport.calls], [8, 8, 4]
+                )
             finally:
                 store.close()
 

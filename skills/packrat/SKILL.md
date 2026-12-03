@@ -362,7 +362,7 @@ Each registered repository has a mode, shown as `repo_mode` in the reader views.
 
 By default, `packrat` embeds chunks locally with `snowflake-arctic-embed-xs` (ONNX, downloaded from Hugging Face on the first sync of the default database, or with `sync --download-model`). When the ONNX runtime or model is missing, it falls back to the zero-network `deterministic-384-v2` embedder.
 
-To use Vertex AI text embeddings instead, select the `vertex` backend in `~/.config/packrat/config.json` (or with `PACKRAT_EMBEDDER`, `PACKRAT_VERTEX_PROJECT`, `PACKRAT_VERTEX_LOCATION`, and `PACKRAT_VERTEX_MODEL`, which override the file). The project falls back to `GOOGLE_CLOUD_PROJECT`, the location defaults to `us-central1`, and the model defaults to `text-embedding-005`:
+Choose the backend with `embedder.backend` in `~/.config/packrat/config.json` or with `PACKRAT_EMBEDDER`, which overrides the file. Valid values are `auto` (the default described above), `deterministic` (always `deterministic-384-v2`, with no network access and no model download), and `vertex`. To use Vertex AI text embeddings, select `vertex` and set the project, either in the file or with `PACKRAT_VERTEX_PROJECT`, `PACKRAT_VERTEX_LOCATION`, and `PACKRAT_VERTEX_MODEL`. The project falls back to `GOOGLE_CLOUD_PROJECT`, the location defaults to `us-central1`, and the model defaults to `text-embedding-005`:
 
 ```json
 {
@@ -370,11 +370,12 @@ To use Vertex AI text embeddings instead, select the `vertex` backend in `~/.con
 }
 ```
 
-- The `vertex` backend never downloads the ONNX model, even with `--download-model`. It calls the Vertex AI `:predict` REST endpoint with `outputDimensionality` `384`, task type `RETRIEVAL_DOCUMENT` for chunks and `RETRIEVAL_QUERY` for searches, and authenticates with Application Default Credentials (`google-auth` when installed, otherwise `gcloud auth application-default print-access-token`). Run `gcloud auth application-default login` first, and enable the Vertex AI API on the project.
+- The `deterministic` and `vertex` backends never download the ONNX model, even with `--download-model`. It calls the Vertex AI `:predict` REST endpoint with `outputDimensionality` `384`, task type `RETRIEVAL_DOCUMENT` for chunks and `RETRIEVAL_QUERY` for searches, and authenticates with Application Default Credentials (`google-auth` when installed, otherwise `gcloud auth application-default print-access-token`). Run `gcloud auth application-default login` first, and enable the Vertex AI API on the project.
 - Vectors are stored under `model_id` `vertex:<model>@384`. Search only compares vectors from the active model, and `sync` re-embeds every chunk whose stored `model_id` differs, so switching backends (or models) re-embeds the whole database. Vertex bills per input character, and `--max-embed-chunks` caps each run.
-- Requests carry up to 250 texts and about 60,000 characters (`gemini-embedding-001` takes one text per request) and retry `429` and `5xx` responses with exponential backoff. A misconfigured or failing backend never falls back to a local embedder. `sync` records the error for each repository and keeps the rest of the run, and hybrid `search` prints a note and returns FTS5 results only (`--mode vector` prints the error and exits `1`).
+- `sync` sends up to 250 chunks per request, capped at about 60,000 characters (`gemini-embedding-001` takes one text per request), and retries `429`, `5xx`, and network errors with exponential backoff.
+- A misconfigured or failing `vertex` backend never falls back to a local embedder. `sync` records the error for each repository and keeps the rest of the run, and hybrid `search` returns FTS5 results only with a note (on stderr locally, or in `warnings` from `packrat serve`). `--mode vector` prints the error and exits `1`, and `POST /api/v1/search` returns `503` `embedding_backend_error`. A malformed `config.json` or an unknown `backend` value exits `2`.
 - Chunk text, including untrusted GitHub prose, is sent to Vertex AI only as embedding input.
-- Set the backend in `config.json` rather than the environment when `packrat auto-sync` or `packrat serve` should use it, since those processes may not inherit your shell variables.
+- Set the backend in `config.json` rather than the environment when `packrat auto-sync` or `packrat serve` should use it, since those processes may not inherit your shell variables. Under systemd or launchd, also make sure the service can find credentials: install `google-auth`, or set `GOOGLE_APPLICATION_CREDENTIALS` in the unit environment, because `gcloud` may not be on its `PATH`.
 
 ## Rate budget
 

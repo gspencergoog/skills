@@ -40,6 +40,7 @@ from models import (
     compute_content_sha256,
 )
 from personal_store import ChangeNotifier, PersonalStore
+from vertex_embedder import EmbeddingBackendError
 
 REQUIRED_SECURITY_HEADERS: dict[str, str] = dict(SECURITY_HEADERS)
 
@@ -1569,6 +1570,39 @@ class TestRoutesVisibilityAndConcurrency(_HttpServerFixture):
             r for r in repos_res["repos"] if r["full_name"] == "flutter/flutter"
         )
         self.assertTrue(flutter_entry["warnings"])
+
+
+
+class _FailingEmbedder(DeterministicHashEmbedder):
+    model_id = "remote-test@384"
+
+    def embed_query(self, query: str) -> list[float]:
+        raise EmbeddingBackendError("backend unavailable")
+
+
+class TestEmbeddingBackendErrors(_HttpServerFixture):
+    def setUp(self) -> None:
+        super().setUp()
+        self.server.embedder = _FailingEmbedder()
+
+    def test_hybrid_search_warns_and_vector_search_returns_503(self) -> None:
+        status, _, env = self.req_json(
+            "POST",
+            "/api/v1/search",
+            body={"query": "scheduler frame race", "mode": "hybrid", "limit": 5},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(env["hits"]), 1)
+        self.assertIn("vector search skipped (backend unavailable)", env["warnings"][0])
+
+        status, _, err = self.req_json(
+            "POST",
+            "/api/v1/search",
+            body={"query": "scheduler frame race", "mode": "vector", "limit": 5},
+        )
+        self.assertEqual(status, 503)
+        self.assertEqual(err["error"]["code"], "embedding_backend_error")
+        self.assertIn("backend unavailable", err["error"]["message"])
 
 
 if __name__ == "__main__":

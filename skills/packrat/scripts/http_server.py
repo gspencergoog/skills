@@ -79,6 +79,7 @@ try:
         repo_watermarks,
     )
     from .service import disk_usage_stats
+    from .vertex_embedder import EmbeddingBackendError
 except ImportError:
     from db_store import PackratStore, mirror_freshness_key  # type: ignore[no-redef]
     from embedder import Embedder  # type: ignore[no-redef]
@@ -133,6 +134,7 @@ except ImportError:
         repo_watermarks,
     )
     from service import disk_usage_stats  # type: ignore[no-redef]
+    from vertex_embedder import EmbeddingBackendError  # type: ignore[no-redef]
 
 MAX_REQUEST_BODY_BYTES = 1 * 1024 * 1024
 MAX_SQL_STDOUT_BYTES = 16 * 1024 * 1024
@@ -1408,6 +1410,10 @@ class _PackratRequestHandler(BaseHTTPRequestHandler):
                 )
             except sqlite3.OperationalError as exc:
                 self._send_api_error(_map_sqlite_error(exc))
+            except EmbeddingBackendError as exc:
+                self._send_api_error(
+                    _ApiError(503, "embedding_backend_error", str(exc), retryable=False)
+                )
             except Exception:  # noqa: BLE001
                 self._send_api_error(
                     _ApiError(500, "internal_error", "Internal server error.")
@@ -2066,6 +2072,7 @@ class PackratHttpServer(ThreadingHTTPServer):
         self, ctx: _RequestContext, body: Mapping[str, Any]
     ) -> SearchResponseEnvelope:
         query, mode, limit, filters = _parse_search_body(body)
+        embed_warnings: list[str] = []
         hits = hybrid_rrf_search(
             ctx.read_store,
             query=query,
@@ -2074,11 +2081,13 @@ class PackratHttpServer(ThreadingHTTPServer):
             limit=limit,
             embedder=self.embedder,
             allow_cache_rebuild=False,
+            warnings=embed_warnings,
         )
         return SearchResponseEnvelope(
             hits=[asdict(h) for h in hits],
             repo_watermarks=repo_watermarks(ctx.read_store),
-            warnings=_search_warnings(ctx.read_store, filters.repo, bool(hits)),
+            warnings=embed_warnings
+            + _search_warnings(ctx.read_store, filters.repo, bool(hits)),
         )
 
     def _handle_sql(

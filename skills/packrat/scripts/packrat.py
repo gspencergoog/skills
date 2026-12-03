@@ -983,21 +983,14 @@ def _sync_single_repo(
             gh_stats = _run_github_sync(
                 store, fresh_repo, args, active_reporter, budget
             )
-    embed_error: str | None = None
-    try:
-        embedding = _lazy("sync_repo_embeddings")(
-            store,
-            repo.repo_id,
-            embedder=embedder,
-            max_chunks=max_embed_chunks,
-            allow_download=allow_download,
-            reporter=active_reporter,
-            repo_label=repo.full_name,
-        )
-    except _lazy("EmbeddingBackendError") as exc:
-        embedding = 0
-        embed_error = f"embedding sync failed ({exc})"
-        active_reporter.error(repo.full_name, embed_error)
+    embedding, embed_errors = _sync_repo_embeddings_guarded(
+        store,
+        repo,
+        embedder,
+        reporter=active_reporter,
+        allow_download=allow_download,
+        max_embed_chunks=max_embed_chunks,
+    )
     if getattr(embedding, "capped", False) and not args.github_only:
         updated_repo = store.get_repo(repo.full_name)
         if updated_repo is not None and updated_repo.parser_fingerprint != prior_fp:
@@ -1006,9 +999,35 @@ def _sync_single_repo(
     merged = _merge_sync_stats(
         repo.full_name, git_stats, gh_stats, embedding, duration_sec=elapsed
     )
-    if embed_error is not None:
-        merged["errors"].append(embed_error)
+    merged["errors"].extend(embed_errors)
     return merged
+
+
+def _sync_repo_embeddings_guarded(
+    store: PackratStore,
+    repo: RepoConfig,
+    embedder: Any,
+    *,
+    reporter: ProgressReporter,
+    allow_download: bool,
+    max_embed_chunks: int | None,
+) -> tuple[Any, list[str]]:
+    """Runs `sync_repo_embeddings`, turning an `EmbeddingBackendError` into a recorded error."""
+    try:
+        embedding = _lazy("sync_repo_embeddings")(
+            store,
+            repo.repo_id,
+            embedder=embedder,
+            max_chunks=max_embed_chunks,
+            allow_download=allow_download,
+            reporter=reporter,
+            repo_label=repo.full_name,
+        )
+    except _lazy("EmbeddingBackendError") as exc:
+        msg = f"embedding sync failed ({exc})"
+        reporter.error(repo.full_name, msg)
+        return 0, [msg]
+    return embedding, []
 
 
 def _sync_single_repo_guarded(
@@ -1675,7 +1694,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
         if (
             getattr(args, "download_model", False)
             and not getattr(args, "no_download_model", False)
-            and _lazy("load_embedder_config")().backend != "vertex"
+            and _lazy("load_embedder_config")().backend == "auto"
         ):
             _lazy("ensure_onnx_model")(allow_download=True, reporter=reporter)
         budget = _rate_budget_for(db_path)
