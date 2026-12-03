@@ -689,6 +689,8 @@ class SearchFilters:
     kinds: tuple[str, ...] = ()
     path_prefix: str | None = None
     state: str | None = None
+    as_of: str | None = None
+    """Normalized UTC cutoff (`as_of.normalize_as_of`); hides chunks created after it."""
 
 
 @dataclass(frozen=True)

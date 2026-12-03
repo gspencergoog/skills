@@ -780,16 +780,26 @@ class TestSaltedPackratAndCli(unittest.TestCase):
         with (
             mock.patch(
                 "prepare_code_review.query_packrat_bundle", return_value=fake_packrat
-            ),
+            ) as bundle_mock,
             mock.patch(
                 "prepare_code_review.security_prescan.generate_untrusted_nonce",
                 return_value="cafebabe",
             ),
             mock.patch("sys.stdout", stdout_buf),
         ):
-            rc = main(["--root", str(repo), "--output", str(out_file)])
+            rc = main(
+                [
+                    "--root",
+                    str(repo),
+                    "--output",
+                    str(out_file),
+                    "--packrat-as-of",
+                    "2026-01-14T12:00:00Z",
+                ]
+            )
 
         self.assertEqual(rc, 0)
+        self.assertEqual(bundle_mock.call_args.kwargs["as_of"], "2026-01-14T12:00:00Z")
         self.assertTrue(out_file.is_file())
         parsed = json.loads(stdout_buf.getvalue())
         self.addCleanup(shutil.rmtree, parsed["diff_dir"], True)
@@ -815,6 +825,7 @@ class TestSaltedPackratAndCli(unittest.TestCase):
             ["--whole-file", "b.py", "--base", "main"],
             ["--diff-file", "a.diff", "--staged"],
             ["--diff-file", "a.diff", "--untracked"],
+            ["--packrat-as-of", "yesterday"],
             ["--not-a-real-flag"],
         )
         with mock.patch("sys.stderr", io.StringIO()):

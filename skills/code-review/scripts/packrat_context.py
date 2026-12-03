@@ -29,7 +29,8 @@ import sys
 import tempfile
 import urllib.parse
 from collections.abc import Iterable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +59,9 @@ _REMOTE_SECTION_RE = re.compile(r'^\s*\[\s*remote\s+"([^"]+)"\s*\]\s*(?:[#;].*)?
 _SECTION_HEADER_RE = re.compile(r"^\s*\[.*\]\s*(?:[#;].*)?$")
 _SCP_REMOTE_RE = re.compile(r"^(?:[^@/\s]+@)?([A-Za-z0-9._-]+):([^\s]+)$")
 _SQL_BATCH_SIZE = 400
+_AS_OF_REMOTE_WARNING = (
+    "as_of needs a local packrat mirror; the remote reader was skipped."
+)
 
 
 @dataclass(frozen=True)
@@ -122,7 +126,8 @@ class HistoricalThread:
         pr_number: Pull request number where the review thread appeared.
         file_path: Repository-relative file path.
         line: Anchored line number, if recorded.
-        is_resolved: Whether the thread was marked resolved on GitHub.
+        is_resolved: Whether the thread was marked resolved on GitHub, or `None`
+            under `as_of`, where the resolution time is unknown.
         reviewer: Reviewer handle, coerced to `"unknown"` when null or blank.
         untrusted_excerpt: Sanitized excerpt wrapped in `<untrusted_repo_content>`.
     """
@@ -130,7 +135,7 @@ class HistoricalThread:
     pr_number: int
     file_path: str
     line: int | None
-    is_resolved: bool
+    is_resolved: bool | None
     reviewer: str
     untrusted_excerpt: str
 
@@ -1073,6 +1078,131 @@ def _normalize_changed_paths(changed_files: Sequence[str]) -> list[str]:
     return normalized
 
 
+def normalize_as_of(raw: str) -> str:
+    """Returns ISO-8601 `raw` as second-precision UTC `YYYY-MM-DDTHH:MM:SSZ`.
+
+    Raises:
+        ValueError: If `raw` is not an ISO-8601 date or datetime.
+    """
+    text = raw.strip()
+    candidate = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+    moment = datetime.fromisoformat(candidate)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _as_of_views(as_of: str) -> dict[str, tuple[str, dict[str, str]]]:
+    """Returns `{table: (row filter, column overrides)}` showing each table at `as_of`.
+
+    Mirrors the `packrat sql --as-of` views (packrat/scripts/as_of.py) for the
+    tables and columns this script reads.
+    """
+    t = f"'{normalize_as_of(as_of)}'"
+    kept = (
+        "FROM json_each(src.comments_json) "
+        f"WHERE json_extract(value, '$.createdAt') <= {t}"
+    )
+    later = (
+        "COALESCE((SELECT MAX(json_extract(value, '$.createdAt')) "
+        f"FROM json_each(src.comments_json)), '') > {t}"
+    )
+    thread_body = (
+        "(SELECT group_concat(trim(COALESCE(NULLIF(json_extract(value, '$.author.login'), ''), "
+        "'reviewer') || ': ' || COALESCE(json_extract(value, '$.body'), '')), "
+        f"char(10) || '---' || char(10)) {kept} "
+        "AND trim(COALESCE(json_extract(value, '$.body'), '')) <> '')"
+    )
+    timeline_link = (
+        "EXISTS (SELECT 1 FROM main.timeline_events te "
+        f"WHERE te.repo_id = src.repo_id AND te.created_at <= {t} "
+        "AND (te.event_type = 'ClosedEvent') = (src.link_type = 'closed_by') "
+        "AND ((te.item_kind = 'issue' AND te.item_number = src.issue_number "
+        "AND te.subject LIKE ('%#' || src.pr_number)) "
+        "OR (te.item_kind = 'pr' AND te.item_number = src.pr_number "
+        "AND te.subject LIKE ('%#' || src.issue_number))))"
+    )
+    updated = {"updated_at": f"CASE WHEN src.updated_at <= {t} THEN src.updated_at END"}
+    return {
+        "issues": (
+            f"src.created_at <= {t}",
+            {
+                "state": (
+                    f"CASE WHEN src.updated_at <= {t} THEN src.state "
+                    f"WHEN src.closed_at <= {t} THEN 'CLOSED' ELSE 'OPEN' END"
+                ),
+                **updated,
+            },
+        ),
+        "pull_requests": (
+            f"src.created_at <= {t}",
+            {
+                "state": (
+                    f"CASE WHEN src.updated_at <= {t} THEN src.state "
+                    f"WHEN src.merged_at <= {t} THEN 'MERGED' "
+                    f"WHEN src.closed_at <= {t} THEN 'CLOSED' ELSE 'OPEN' END"
+                ),
+                **updated,
+            },
+        ),
+        "pr_files": (
+            (
+                "EXISTS (SELECT 1 FROM main.pull_requests p WHERE p.repo_id = src.repo_id "
+                f"AND p.number = src.pr_number AND p.created_at <= {t} "
+                f"AND (p.updated_at <= {t} OR p.merged_at <= {t}))"
+            ),
+            {},
+        ),
+        "commits": (f"src.committed_at <= {t}", {}),
+        "commit_files": (
+            (
+                "EXISTS (SELECT 1 FROM main.commits c WHERE c.repo_id = src.repo_id "
+                f"AND c.sha = src.sha AND c.committed_at <= {t})"
+            ),
+            {},
+        ),
+        "review_threads": (
+            f"src.created_at <= {t}",
+            {
+                "comments_json": (
+                    f"CASE WHEN {later} THEN (SELECT json_group_array(json(value)) "
+                    f"{kept}) ELSE src.comments_json END"
+                ),
+                "body": f"CASE WHEN {later} THEN COALESCE({thread_body}, '') ELSE src.body END",
+                "is_resolved": "NULL",
+                **updated,
+            },
+        ),
+        "issue_pr_links": (
+            (
+                "EXISTS (SELECT 1 FROM main.issues i WHERE i.repo_id = src.repo_id "
+                f"AND i.number = src.issue_number AND i.created_at <= {t}) "
+                "AND EXISTS (SELECT 1 FROM main.pull_requests p "
+                f"WHERE p.repo_id = src.repo_id AND p.number = src.pr_number "
+                f"AND p.created_at <= {t}) "
+                f"AND (src.link_type IN ('closes', 'references') OR {timeline_link})"
+            ),
+            {},
+        ),
+    }
+
+
+def _install_as_of_views(conn: sqlite3.Connection, as_of: str) -> None:
+    """Shadows the tables this script reads with TEMP views of their rows at `as_of`."""
+    for table, (where, overrides) in _as_of_views(as_of).items():
+        columns = [str(r[1]) for r in conn.execute(f"PRAGMA main.table_info({table})")]
+        if not columns:
+            continue
+        select = ", ".join(
+            f"{overrides[col]} AS {col}" if col in overrides else f"src.{col}"
+            for col in columns
+        )
+        conn.execute(
+            f"CREATE TEMP VIEW {table} AS SELECT {select} "
+            f"FROM main.{table} AS src WHERE {where}"
+        )
+
+
 def _find_excluded_prs(
     conn: sqlite3.Connection,
     repo_id: int,
@@ -1214,7 +1344,9 @@ def _row_to_historical_thread(row: sqlite3.Row) -> dict[str, Any]:
             pr_number=pr_num,
             file_path=str(row["file_path"]),
             line=line_val,
-            is_resolved=bool(row["is_resolved"]),
+            is_resolved=None
+            if row["is_resolved"] is None
+            else bool(row["is_resolved"]),
             reviewer=reviewer,
             untrusted_excerpt=excerpt,
         )
@@ -1498,6 +1630,7 @@ def _query_local_sqlite_context(
     max_threads: int,
     max_items: int,
     active_probe: PackratProbeResult,
+    as_of: str | None = None,
 ) -> dict[str, Any]:
     try:
         conn = _connect_readonly(resolved_db)
@@ -1511,7 +1644,14 @@ def _query_local_sqlite_context(
         if repo_row is None:
             return _empty_context_payload(active_probe)
         repo_id = int(repo_row["repo_id"])
+        # Match the PR under review on its current head before as-of views hide it.
         excluded_prs = _find_excluded_prs(conn, repo_id, exclude_pr, head_sha)
+        if as_of is not None:
+            try:
+                _install_as_of_views(conn, as_of)
+            except sqlite3.Error:
+                # Unfiltered rows would leak post-cutoff history.
+                return _empty_context_payload(active_probe)
         hotspots = _build_hotspots(conn, repo_id, clean_files, excluded_prs)
         threads = _query_prior_threads(
             conn, repo_id, clean_files, excluded_prs, max_threads
@@ -1612,6 +1752,7 @@ def _query_context_with_probe(
     effective_root: Path,
     local_checkout: Path | None,
     packrat_cmd: Sequence[str] | None,
+    as_of: str | None = None,
 ) -> dict[str, Any]:
     if probe.status != "ready" or not clean_files:
         return _empty_context_payload(probe)
@@ -1625,7 +1766,10 @@ def _query_context_with_probe(
             max_threads=max_threads,
             max_items=max_items,
             active_probe=probe,
+            as_of=as_of,
         )
+    if as_of is not None:
+        return _empty_context_payload(_with_as_of_remote_warning(probe))
     resolved_cmd = discover_packrat_cmd(packrat_cmd) or probe.packrat_cmd
     if _should_use_remote_reader(db_path, resolved_cmd, packrat_cmd or resolved_cmd):
         assert resolved_cmd is not None
@@ -1658,6 +1802,7 @@ def _query_context_without_probe(
     effective_root: Path,
     local_checkout: Path | None,
     packrat_cmd: Sequence[str] | None,
+    as_of: str | None = None,
 ) -> dict[str, Any]:
     if clean_files:
         resolved_cmd = discover_packrat_cmd(packrat_cmd)
@@ -1686,8 +1831,11 @@ def _query_context_without_probe(
                 max_threads=max_threads,
                 max_items=max_items,
                 active_probe=local_probe,
+                as_of=as_of,
             )
-        if _should_use_remote_reader(db_path, resolved_cmd, packrat_cmd):
+        if as_of is None and _should_use_remote_reader(
+            db_path, resolved_cmd, packrat_cmd
+        ):
             assert resolved_cmd is not None
             return _query_remote_context(
                 resolved_cmd,
@@ -1710,7 +1858,13 @@ def _query_context_without_probe(
         db_path=db_path,
         packrat_cmd=packrat_cmd,
     )
+    if as_of is not None and active_probe.status == "ready":
+        active_probe = _with_as_of_remote_warning(active_probe)
     return _empty_context_payload(active_probe)
+
+
+def _with_as_of_remote_warning(probe: PackratProbeResult) -> PackratProbeResult:
+    return replace(probe, warnings=[*probe.warnings, _AS_OF_REMOTE_WARNING])
 
 
 def query_changed_files_context(
@@ -1726,6 +1880,7 @@ def query_changed_files_context(
     root: Path | None = None,
     local_checkout: Path | None = None,
     packrat_cmd: Sequence[str] | None = None,
+    as_of: str | None = None,
 ) -> dict[str, Any]:
     """Queries historical hotspots, review threads, and related items for changed files.
 
@@ -1748,6 +1903,8 @@ def query_changed_files_context(
         root: Optional checkout path used when `probe` or `exclude_head_sha` is omitted.
         local_checkout: Optional persistent local clone path when `root` is temporary.
         packrat_cmd: Optional override command argv for `packrat`.
+        as_of: Optional ISO-8601 UTC cutoff. Hides rows created after it and
+            reads only the local mirror; see `packrat sql --as-of`.
 
     Returns:
         A dict with keys `"probe"`, `"hotspots"`, `"prior_review_threads"`, and
@@ -1775,6 +1932,7 @@ def query_changed_files_context(
             effective_root=effective_root,
             local_checkout=local_checkout,
             packrat_cmd=packrat_cmd,
+            as_of=as_of,
         )
     return _query_context_without_probe(
         db_path,
@@ -1788,6 +1946,7 @@ def query_changed_files_context(
         effective_root=effective_root,
         local_checkout=local_checkout,
         packrat_cmd=packrat_cmd,
+        as_of=as_of,
     )
 
 
@@ -1912,6 +2071,11 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         help="Commit SHA whose matching PRs should be excluded.",
     )
     parser.add_argument(
+        "--as-of",
+        default=None,
+        help="Only use history that existed at this ISO-8601 UTC time (local mirror only).",
+    )
+    parser.add_argument(
         "--packrat-db",
         default=None,
         help="Override path to packrat repos.sqlite.",
@@ -1997,7 +2161,7 @@ def _try_single_remote_context_cli(
     cmd_override: Sequence[str] | None,
     changed_files: list[str],
 ) -> dict[str, Any] | None:
-    if not changed_files or not _is_default_db_path(db_path):
+    if not changed_files or not _is_default_db_path(db_path) or args.as_of:
         return None
     repo_slug, checkout_root = resolve_github_repo(root, args.repo)
     if repo_slug is None:
@@ -2060,6 +2224,7 @@ def _run_context_cli(
             root=root,
             local_checkout=local_checkout,
             packrat_cmd=cmd_override,
+            as_of=args.as_of,
         )
     return _empty_context_payload(probe)
 
@@ -2069,6 +2234,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         args = _parse_args(sys.argv[1:] if argv is None else argv)
         _validate_nonce(args.nonce)
+        if args.as_of is not None:
+            args.as_of = normalize_as_of(args.as_of)
     except (argparse.ArgumentError, SystemExit, ValueError):
         print(__doc__, file=sys.stderr)
         return 2

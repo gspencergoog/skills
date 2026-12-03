@@ -13,6 +13,8 @@ git diff --no-ext-diff --no-textconv --name-only "$base_sha...$head_sha" \
 
 When reviewing a remote pull request inside a temporary `pr-review-*` directory while a persistent local clone also exists, pass `--local-checkout <local-clone-dir>`.
 
+When replaying a review of a past pull request, for example to backtest a reviewer, pass `--as-of <ISO-8601 UTC>` (or `--packrat-as-of` to `prepare_code_review.py`) so the context only uses history that existed then. It reads the local mirror only and skips the remote reader; `is_resolved` is `null` and `unresolved_thread_count` is `0` because GitHub records no resolution time. Add the same `--as-of` to the follow-up `packrat search` and `packrat sql` queries below. See [Point-in-Time Queries](../../packrat/references/schema_and_recipes.md#point-in-time-queries---as-of).
+
 ## Prompt Markdown and Salted Fences
 
 Pass `--markdown --nonce <hex>` to render the optional `600`-byte `Historical Context (packrat, upstream/main)` block for [`reviewer_brief.md`](reviewer_brief.md). Use the run's `untrusted_nonce` as `<hex>`. The markdown wraps each historical excerpt in `<untrusted_repo_content_<nonce> source="...">...</untrusted_repo_content_<nonce>>` and escapes any `untrusted_repo_content` tag inside the excerpt, so external text cannot end the fence early. The JSON output keeps the unsalted `<untrusted_repo_content source="...">` tags that `packrat` readers expect.

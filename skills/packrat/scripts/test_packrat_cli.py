@@ -1617,6 +1617,63 @@ class TestWave4Cli(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("Parser Error", err)
 
+    def test_sql_as_of_points_kb_at_temporary_views(self) -> None:
+        init_texts: list[str] = []
+        init_paths: list[Path] = []
+
+        def fake_run(argv: list[str], **_kw: Any) -> Any:
+            init_path = Path(argv[argv.index("-init") + 1])
+            init_paths.append(init_path)
+            init_texts.append(init_path.read_text(encoding="utf-8"))
+            return mock.Mock(returncode=0, stdout="[]", stderr="")
+
+        with mock.patch("packrat.subprocess.run", side_effect=fake_run):
+            rc, _, err = self._run(
+                "sql", "--as-of", "2026-03-02T14:00:00+02:00", "SELECT 1"
+            )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("AS kb_src (TYPE SQLITE, READ_ONLY);", init_texts[0])
+        self.assertNotIn("AS kb (TYPE SQLITE", init_texts[0])
+        self.assertIn('CREATE OR REPLACE VIEW kb."issues"', init_texts[0])
+        self.assertIn("'2026-03-02T12:00:00Z'", init_texts[0])
+        self.assertFalse(init_paths[0].exists())
+        self.assertFalse((self.db_path.parent / packrat.INIT_SQL_FILENAME).exists())
+
+    def test_as_of_rejects_bad_timestamps_and_remote_routing(self) -> None:
+        cases = (
+            (("sql", "--as-of", "yesterday", "SELECT 1"), "ISO-8601"),
+            (("search", "widget", "--as-of", "soon"), "ISO-8601"),
+            (
+                (
+                    "sql",
+                    "--as-of",
+                    "2026-03-02",
+                    "--with-remote",
+                    "r=SELECT 1",
+                    "SELECT 1",
+                ),
+                "local database",
+            ),
+            (
+                (
+                    "search",
+                    "widget",
+                    "--as-of",
+                    "2026-03-02",
+                    "--remote",
+                    "--remote-url",
+                    "http://127.0.0.1:9",
+                ),
+                "local database",
+            ),
+        )
+        for argv, message in cases:
+            with self.subTest(argv=argv), mock.patch("packrat.subprocess.run") as run:
+                rc, _, err = self._run(*argv)
+                run.assert_not_called()
+            self.assertEqual(rc, 2)
+            self.assertIn(message, err)
+
     def test_repo_list_mode_filter(self) -> None:
         rc, out, _ = self._run("repo", "list", "--json", "--mode", "items")
         self.assertEqual(rc, 0)

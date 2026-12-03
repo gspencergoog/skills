@@ -15,6 +15,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Sequence
@@ -43,6 +44,8 @@ if TYPE_CHECKING:
     from sync_runtime import AutoSyncRunRecord, LockMode, SyncLockInfo
 
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
+    "normalize_as_of": ("as_of", "normalize_as_of"),
+    "render_as_of_init_sql": ("as_of", "render_as_of_init_sql"),
     "AutoSyncStatus": ("auto_sync", "AutoSyncStatus"),
     "disable_auto_sync": ("auto_sync", "disable_auto_sync"),
     "enable_auto_sync": ("auto_sync", "enable_auto_sync"),
@@ -53,6 +56,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "ImportAbortedError": ("db_store", "ImportAbortedError"),
     "ImportIntegrityError": ("db_store", "ImportIntegrityError"),
     "PackratStore": ("db_store", "PackratStore"),
+    "render_init_sql": ("db_store", "render_init_sql"),
     "preview_import_database": ("db_store", "preview_import_database"),
     "validate_import_preflight": ("db_store", "validate_import_preflight"),
     "ensure_onnx_model": ("embedder", "ensure_onnx_model"),
@@ -1708,18 +1712,36 @@ def _print_search_hit_dicts(
     return 0
 
 
+def _local_as_of(args: argparse.Namespace, cfg: Any) -> str | None:
+    """Returns the normalized `--as-of` cutoff, which only the local database supports.
+
+    Raises:
+        ValueError: If the cutoff is malformed or the command must run remotely.
+    """
+    raw = getattr(args, "as_of", None)
+    if raw is None:
+        return None
+    if cfg.mode == "remote" or getattr(args, "with_remote", None):
+        raise ValueError("--as-of works only with the local database.")
+    return str(_lazy("normalize_as_of")(raw))
+
+
 def cmd_search(args: argparse.Namespace) -> int:
     """Handles `packrat search`."""
     cfg = _client_config_for(args)
     db_path = _resolve_db_path(args.db)
+    as_of = _local_as_of(args, cfg)
     kinds = tuple(k.strip() for k in (args.kind or "").split(",") if k.strip())
     filters = _lazy("SearchFilters")(
         repo=args.repo,
         kinds=kinds,
         path_prefix=args.path,
         state=args.state,
+        as_of=as_of,
     )
-    if cfg.mode == "remote" or (cfg.mode == "auto" and cfg.remote_url):
+    if as_of is None and (
+        cfg.mode == "remote" or (cfg.mode == "auto" and cfg.remote_url)
+    ):
         _, custom_emb = _resolve_active_embedder_id()
         env = _lazy("hybrid_search")(
             args.query,
@@ -1896,18 +1918,39 @@ def _parse_duckdb_json(stdout: str) -> list[dict[str, Any]]:
     return rows
 
 
+def _run_duckdb_as_of(
+    args: argparse.Namespace, db_path: Path, as_of: str, fmt_flag: str
+) -> subprocess.CompletedProcess[str] | None:
+    """Runs the query with every `kb.*` table replaced by its view at `as_of`."""
+    store = _open_store(args.db, read_only=True)
+    try:
+        table_columns = store.table_columns()
+    finally:
+        store.close()
+    init_sql = _lazy("render_as_of_init_sql")(
+        _lazy("render_init_sql")(db_path), as_of, table_columns
+    )
+    with tempfile.TemporaryDirectory(prefix="packrat-as-of-") as tmp:
+        init_sql_path = Path(tmp) / INIT_SQL_FILENAME
+        init_sql_path.write_text(init_sql, encoding="utf-8")
+        return _run_duckdb(init_sql_path, fmt_flag, args.query)
+
+
 def _cmd_sql_local_existing(
-    args: argparse.Namespace, db_path: Path, *, raw: bool
+    args: argparse.Namespace, db_path: Path, *, raw: bool, as_of: str | None = None
 ) -> int:
-    init_sql_path = db_path.parent / INIT_SQL_FILENAME
-    if not init_sql_path.exists():
-        store = _open_store(args.db, read_only=True)
-        try:
-            init_sql_path = store.write_init_sql()
-        finally:
-            store.close()
     fmt_flag = f"-{args.format}" if raw else "-json"
-    proc = _run_duckdb(init_sql_path, fmt_flag, args.query)
+    if as_of is not None:
+        proc = _run_duckdb_as_of(args, db_path, as_of, fmt_flag)
+    else:
+        init_sql_path = db_path.parent / INIT_SQL_FILENAME
+        if not init_sql_path.exists():
+            store = _open_store(args.db, read_only=True)
+            try:
+                init_sql_path = store.write_init_sql()
+            finally:
+                store.close()
+        proc = _run_duckdb(init_sql_path, fmt_flag, args.query)
     if proc is None:
         return 2
     if proc.stderr:
@@ -1948,6 +1991,11 @@ def cmd_sql(args: argparse.Namespace) -> int:
     cfg = _client_config_for(args)
     db_path = _resolve_db_path(args.db)
     raw = bool(getattr(args, "raw", False))
+    as_of = _local_as_of(args, cfg)
+    if as_of is not None:
+        if not db_path.is_file():
+            raise ValueError(f"--as-of needs a local packrat database at {db_path}.")
+        return _cmd_sql_local_existing(args, db_path, raw=raw, as_of=as_of)
     with_remote = list(getattr(args, "with_remote", None) or ())
     if with_remote:
         res = _lazy("run_sql_with_remote")(
@@ -3110,6 +3158,16 @@ def _add_reader_and_auth_parsers(sub: Any) -> None:
     p_auth_link.set_defaults(func=cmd_auth)
 
 
+def _add_as_of_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--as-of",
+        dest="as_of",
+        metavar="TIMESTAMP",
+        default=None,
+        help="Show the knowledge base as of an ISO-8601 UTC time (local database only).",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Constructs the argparse CLI parser for packrat."""
     parser = argparse.ArgumentParser(
@@ -3262,6 +3320,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--limit", type=int, default=12, help="Max results to return."
     )
     p_search.add_argument("--json", action="store_true", help="Emit JSON output.")
+    _add_as_of_arg(p_search)
     _add_routing_args(p_search, include_mode=False)
     p_search.set_defaults(func=cmd_search)
 
@@ -3288,6 +3347,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Stage a remote /api/v1/sql subquery as a local DuckDB temp view (repeatable).",
     )
+    _add_as_of_arg(p_sql)
     _add_routing_args(p_sql)
     p_sql.set_defaults(func=cmd_sql)
 

@@ -13,6 +13,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -241,6 +242,62 @@ def _seed_standard_db(db_path: Path) -> None:
             "INSERT INTO repos (repo_id, owner, name, full_name, default_branch, "
             "prs_backfill_cursor) VALUES (2, 'octo-org', 'packrat', 'octo-org/packrat', "
             "'main', 'cursor_abc')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _seed_as_of_db(db_path: Path) -> None:
+    """Extends the standard mirror with creation times around 2026-01-14T12:00:00Z."""
+    _seed_standard_db(db_path)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            ALTER TABLE pull_requests ADD COLUMN created_at TEXT;
+            ALTER TABLE pull_requests ADD COLUMN merged_at TEXT;
+            ALTER TABLE pull_requests ADD COLUMN closed_at TEXT;
+            ALTER TABLE issues ADD COLUMN created_at TEXT;
+            ALTER TABLE issues ADD COLUMN closed_at TEXT;
+            CREATE TABLE timeline_events (
+              event_id TEXT PRIMARY KEY, repo_id INTEGER, item_kind TEXT,
+              item_number INTEGER, event_type TEXT, created_at TEXT, subject TEXT
+            );
+            UPDATE pull_requests SET created_at = '2026-01-10T00:00:00Z',
+              merged_at = '2026-01-15T00:00:00Z', closed_at = '2026-01-15T00:00:00Z'
+              WHERE number = 12;
+            UPDATE pull_requests SET created_at = '2026-02-10T00:00:00Z' WHERE number = 99;
+            UPDATE issues SET created_at = '2026-01-05T00:00:00Z', state = 'CLOSED',
+              closed_at = '2026-01-15T00:00:00Z', updated_at = '2026-01-15T00:00:00Z';
+            INSERT INTO issues VALUES (1, 8, 'OPEN', 'Filed later', '2026-01-20T00:00:00Z',
+              '2026-01-20T00:00:00Z', NULL);
+            INSERT INTO issue_pr_links VALUES (1, 8, 12, 'references');
+            INSERT INTO commits VALUES (1, 'eeee', '2026-01-20T00:00:00Z', 'Later', NULL);
+            INSERT INTO commit_files VALUES (1, 'eeee', 'src/widget.py');
+            INSERT INTO review_threads VALUES ('t_late', 1, 12, 'src/widget.py', 60, 0,
+              'carol', '2026-01-16T00:00:00Z', '2026-01-16T00:00:00Z', 'Late thread.', '[]');
+            """
+        )
+        conn.execute(
+            "UPDATE review_threads SET comments_json = ?, updated_at = ? WHERE thread_id = 't1'",
+            (
+                json.dumps(
+                    [
+                        {
+                            "body": "Guard null state",
+                            "createdAt": "2026-01-14T00:00:00Z",
+                            "author": {"login": "bob"},
+                        },
+                        {
+                            "body": "Done later",
+                            "createdAt": "2026-01-15T00:00:00Z",
+                            "author": {"login": "alice"},
+                        },
+                    ]
+                ),
+                "2026-01-15T00:00:00Z",
+            ),
         )
         conn.commit()
     finally:
@@ -634,6 +691,83 @@ class ContextQueryAndSanitizationTests(unittest.TestCase):
             self.assertEqual(ctx_excl_12["related_items"], [])
             self.assertEqual(ctx_excl_12["hotspots"][0]["review_thread_count"], 0)
             self.assertEqual(ctx_excl_12["hotspots"][0]["commit_count"], 3)
+
+    def test_as_of_hides_history_created_after_cutoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "repos.sqlite"
+            _seed_as_of_db(db_path)
+
+            def context(as_of: str | None) -> dict[str, Any]:
+                return query_changed_files_context(
+                    db_path,
+                    "octo-org/widgets",
+                    ["src/widget.py"],
+                    exclude_pr=99,
+                    as_of=as_of,
+                )
+
+            latest = context(None)
+            self.assertEqual(latest["hotspots"][0]["commit_count"], 4)
+            self.assertEqual(len(latest["prior_review_threads"]), 3)
+            self.assertIn(
+                ("issue", 8),
+                {(i["kind"], i["number"]) for i in latest["related_items"]},
+            )
+
+            past = context("2026-01-14T12:00:00Z")
+            self.assertEqual(
+                past["hotspots"],
+                [
+                    {
+                        "file_path": "src/widget.py",
+                        "commit_count": 3,
+                        "review_thread_count": 2,
+                        "unresolved_thread_count": 0,
+                    }
+                ],
+            )
+            threads = {t["line"]: t for t in past["prior_review_threads"]}
+            self.assertEqual(sorted(threads), [18, 42])
+            self.assertIsNone(threads[42]["is_resolved"])
+            self.assertIn("bob: Guard null state", threads[42]["untrusted_excerpt"])
+            self.assertNotIn("Done later", threads[42]["untrusted_excerpt"])
+            self.assertEqual(
+                {(i["kind"], i["number"], i["state"]) for i in past["related_items"]},
+                {("issue", 7, "OPEN"), ("pr", 12, "OPEN")},
+            )
+
+    def test_as_of_cli_skips_remote_reader_and_rejects_bad_timestamps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            db_path = base / "repos.sqlite"
+            _seed_as_of_db(db_path)
+            repo_dir = _write_git_repo(
+                base / "widgets", {"origin": "https://github.com/octo-org/widgets.git"}
+            )
+            out = io.StringIO()
+            with (
+                mock.patch("sys.stdout", out),
+                mock.patch.object(packrat_context, "_invoke_packrat_reader") as reader,
+            ):
+                rc = main(
+                    [
+                        "--root",
+                        str(repo_dir),
+                        "--packrat-db",
+                        str(db_path),
+                        "--as-of",
+                        "2026-01-14T14:00:00+02:00",
+                        "src/widget.py",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            reader.assert_not_called()
+            self.assertEqual(
+                json.loads(out.getvalue())["hotspots"][0]["commit_count"], 3
+            )
+
+            with mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(main(["--as-of", "yesterday", "src/widget.py"]), 2)
 
     def test_github_only_mirror_preserves_thread_hotspots_with_zero_commits(
         self,
