@@ -89,7 +89,8 @@ def _read_embedder_section(cfg_path: Path) -> Mapping[str, Any]:
 
 
 def _pick(env_map: Mapping[str, str], env_key: str, section_value: Any) -> str:
-    return str(env_map.get(env_key) or section_value or "").strip()
+    env_value = str(env_map.get(env_key) or "").strip()
+    return env_value or str(section_value or "").strip()
 
 
 def load_embedder_config(
@@ -160,12 +161,18 @@ def _fetch_adc_token() -> str:
                 scopes=["https://www.googleapis.com/auth/cloud-platform"]
             )
             creds.refresh(google.auth.transport.requests.Request())
-            return str(creds.token)
         except Exception as exc:
             raise EmbeddingBackendError(
                 f"Application Default Credentials unavailable ({exc}); "
                 "run `gcloud auth application-default login`."
             ) from exc
+        token = creds.token.strip() if isinstance(creds.token, str) else ""
+        if not token:
+            raise EmbeddingBackendError(
+                "Application Default Credentials returned an empty token; "
+                "run `gcloud auth application-default login`."
+            )
+        return token
     try:
         proc = subprocess.run(
             ["gcloud", "auth", "application-default", "print-access-token"],
@@ -196,9 +203,14 @@ class _CachedToken:
         self._token = ""
         self._expires_at = 0.0
 
-    def __call__(self, *, force_refresh: bool = False) -> str:
+    def __call__(self, *, stale_token: str = "") -> str:
+        """Returns the cached token, refetching it if expired or equal to `stale_token`.
+
+        Comparing against the rejected token lets concurrent 401s share one refresh.
+        """
         with self._lock:
-            if force_refresh or not self._token or time.monotonic() >= self._expires_at:
+            rejected = bool(stale_token) and stale_token == self._token
+            if rejected or not self._token or time.monotonic() >= self._expires_at:
                 self._token = self._fetch()
                 self._expires_at = time.monotonic() + _TOKEN_TTL_SEC
             return self._token
@@ -362,8 +374,9 @@ class VertexEmbedder:
         refreshed = False
         attempt = 0
         status, body, transport_exc = 0, b"", None
+        token = ""
         while attempt < self._max_attempts:
-            token = self._token_provider(force_refresh=status == 401)
+            token = self._token_provider(stale_token=token if status == 401 else "")
             headers = {
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json; charset=utf-8",

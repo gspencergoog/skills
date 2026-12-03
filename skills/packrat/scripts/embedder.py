@@ -1654,23 +1654,31 @@ def _embed_and_persist_batch(
     now: str,
     *,
     is_final_batch: bool,
-    has_unbumped_rows: bool,
 ) -> int:
-    """Embeds and upserts one batch, bumping `vector_cache_seq` if it fails after earlier commits.
-
-    Earlier batches commit with `allow_seq_bump=False`, so without the bump a
-    failure would leave their rows invisible to the `.mmap` vector cache watermark.
-    """
-    try:
-        vectors = _embed_chunk_batch(embedder, batch)
-        records = _build_embedding_records(batch, vectors, embedder.model_id, now)
-        _upsert_embedding_batch(store, records, allow_seq_bump=is_final_batch)
-    except BaseException:
-        bump = getattr(store, "bump_vector_cache_seq", None)
-        if has_unbumped_rows and callable(bump):
-            bump()
-        raise
+    """Embeds and upserts one batch, bumping `vector_cache_seq` only on the final batch."""
+    vectors = _embed_chunk_batch(embedder, batch)
+    records = _build_embedding_records(batch, vectors, embedder.model_id, now)
+    _upsert_embedding_batch(store, records, allow_seq_bump=is_final_batch)
     return len(records)
+
+
+@dataclass
+class _VectorCacheGuard:
+    """Tracks rows committed without a `vector_cache_seq` bump during one sync run."""
+
+    pending: bool = False
+
+    def invalidate_if_pending(
+        self, store: PackratStore, reporter: ProgressReporter
+    ) -> None:
+        """Bumps `vector_cache_seq` so `.mmap` caches never score stale vectors."""
+        bump = getattr(store, "bump_vector_cache_seq", None)
+        if not self.pending or not callable(bump):
+            return
+        try:
+            bump()
+        except Exception as exc:  # noqa: BLE001 - must not mask the original error
+            reporter.warn("packrat", f"could not invalidate the vector cache ({exc})")
 
 
 @dataclass(frozen=True)
@@ -1760,6 +1768,7 @@ def _sync_embedding_page(
     total_pending: int | None,
     now: str,
     reporter: ProgressReporter,
+    guard: _VectorCacheGuard,
 ) -> tuple[list[TextChunk], bool, int, int | None, bool]:
     """Embeds and persists all slices of one page, returning updated loop state."""
     page_len = len(current_page)
@@ -1795,14 +1804,14 @@ def _sync_embedding_page(
                 supports_paging=supports_paging,
                 last_chunk_id=last_chunk_id,
             )
-        total_embedded += _embed_and_persist_batch(
-            store,
-            active_embedder,
-            batch,
-            now,
-            is_final_batch=capped or (hit_page_end and not next_page),
-            has_unbumped_rows=total_embedded > 0,
+        reached_cap = (
+            max_chunks is not None and total_embedded + len(batch) >= max_chunks
         )
+        is_final_batch = capped or reached_cap or (hit_page_end and not next_page)
+        total_embedded += _embed_and_persist_batch(
+            store, active_embedder, batch, now, is_final_batch=is_final_batch
+        )
+        guard.pending = not is_final_batch
         reporter.advance(total_embedded, total_pending)
         if capped:
             return [], supports_paging, total_embedded, total_pending, True
@@ -1844,8 +1853,9 @@ def sync_repo_embeddings(
         return EmbeddingSyncResult(embedded_count=0, capped=False)
 
     preferred = getattr(active_embedder, "preferred_batch_size", None)
+    raw_batch_size = batch_size if batch_size is not None else preferred
     effective_batch_size = max(
-        1, int(batch_size or preferred or DEFAULT_EMBED_BATCH_SIZE)
+        1, int(DEFAULT_EMBED_BATCH_SIZE if raw_batch_size is None else raw_batch_size)
     )
     now = utc_now_iso()
     total_pending = _resolve_total_pending(
@@ -1862,6 +1872,7 @@ def sync_repo_embeddings(
     reporter.start_phase(
         repo_label, f"embeddings ({active_embedder.model_id})", total=total_pending
     )
+    guard = _VectorCacheGuard()
     try:
         while current_page and not capped:
             current_page, supports_paging, total_embedded, total_pending, capped = (
@@ -1878,8 +1889,12 @@ def sync_repo_embeddings(
                     total_pending=total_pending,
                     now=now,
                     reporter=reporter,
+                    guard=guard,
                 )
             )
+    except BaseException:
+        guard.invalidate_if_pending(store, reporter)
+        raise
     finally:
         reporter.finish_phase()
     return EmbeddingSyncResult(embedded_count=total_embedded, capped=capped)

@@ -19,6 +19,8 @@ from unittest import mock
 from db_store import PackratStore
 from embedder import DeterministicHashEmbedder
 from http_server import (
+    EMBEDDING_FALLBACK_WARNING,
+    EMBEDDING_UNAVAILABLE_MESSAGE,
     SECURITY_HEADERS,
     ApiError,
     DuckDbSqlSandbox,
@@ -1572,18 +1574,19 @@ class TestRoutesVisibilityAndConcurrency(_HttpServerFixture):
         self.assertTrue(flutter_entry["warnings"])
 
 
-
 class _FailingEmbedder(DeterministicHashEmbedder):
     model_id = "remote-test@384"
 
     def embed_query(self, query: str) -> list[float]:
-        raise EmbeddingBackendError("backend unavailable")
+        raise EmbeddingBackendError("/srv/creds/adc.json is missing")
 
 
 class TestEmbeddingBackendErrors(_HttpServerFixture):
     def setUp(self) -> None:
         super().setUp()
         self.server.embedder = _FailingEmbedder()
+        self.logged: list[str] = []
+        self.server.access_log = self.logged.append
 
     def test_hybrid_search_warns_and_vector_search_returns_503(self) -> None:
         status, _, env = self.req_json(
@@ -1593,7 +1596,7 @@ class TestEmbeddingBackendErrors(_HttpServerFixture):
         )
         self.assertEqual(status, 200)
         self.assertEqual(len(env["hits"]), 1)
-        self.assertIn("vector search skipped (backend unavailable)", env["warnings"][0])
+        self.assertEqual(env["warnings"][0], EMBEDDING_FALLBACK_WARNING)
 
         status, _, err = self.req_json(
             "POST",
@@ -1602,7 +1605,20 @@ class TestEmbeddingBackendErrors(_HttpServerFixture):
         )
         self.assertEqual(status, 503)
         self.assertEqual(err["error"]["code"], "embedding_backend_error")
-        self.assertIn("backend unavailable", err["error"]["message"])
+        self.assertEqual(err["error"]["message"], EMBEDDING_UNAVAILABLE_MESSAGE)
+        # Backend details stay in the server log and never reach the client.
+        self.assertNotIn("adc.json", json.dumps([env, err]))
+        detail = "/srv/creds/adc.json is missing"
+        self.assertEqual(
+            [line for line in self.logged if "embedding_backend_error" in line],
+            [
+                (
+                    f"embedding_backend_error: vector search skipped ({detail}); "
+                    "FTS5 results only."
+                ),
+                f"embedding_backend_error: {detail}",
+            ],
+        )
 
 
 if __name__ == "__main__":

@@ -182,6 +182,12 @@ _AGENT_ENV_KEYS: tuple[str, ...] = (
 )
 
 
+EMBEDDING_UNAVAILABLE_MESSAGE = "Embedding backend is unavailable."
+EMBEDDING_FALLBACK_WARNING = (
+    "Vector search skipped (embedding backend unavailable); FTS5 results only."
+)
+
+
 class _ApiError(Exception):
     """Structured HTTP v1 API exception mapped directly to an error response."""
 
@@ -1411,8 +1417,14 @@ class _PackratRequestHandler(BaseHTTPRequestHandler):
             except sqlite3.OperationalError as exc:
                 self._send_api_error(_map_sqlite_error(exc))
             except EmbeddingBackendError as exc:
+                self.server.log_embedding_error(str(exc))
                 self._send_api_error(
-                    _ApiError(503, "embedding_backend_error", str(exc), retryable=False)
+                    _ApiError(
+                        503,
+                        "embedding_backend_error",
+                        EMBEDDING_UNAVAILABLE_MESSAGE,
+                        retryable=False,
+                    )
                 )
             except Exception:  # noqa: BLE001
                 self._send_api_error(
@@ -2083,12 +2095,20 @@ class PackratHttpServer(ThreadingHTTPServer):
             allow_cache_rebuild=False,
             warnings=embed_warnings,
         )
+        for detail in embed_warnings:
+            self.log_embedding_error(detail)
+        client_warnings = [EMBEDDING_FALLBACK_WARNING] if embed_warnings else []
         return SearchResponseEnvelope(
             hits=[asdict(h) for h in hits],
             repo_watermarks=repo_watermarks(ctx.read_store),
-            warnings=embed_warnings
+            warnings=client_warnings
             + _search_warnings(ctx.read_store, filters.repo, bool(hits)),
         )
+
+    def log_embedding_error(self, detail: str) -> None:
+        """Logs embedding backend details server-side; clients only get a fixed message."""
+        if self.access_log is not None:
+            self.access_log(f"embedding_backend_error: {detail}")
 
     def _handle_sql(
         self, ctx: _RequestContext, body: Mapping[str, Any]

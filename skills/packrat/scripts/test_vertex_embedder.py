@@ -7,6 +7,7 @@ import http.client
 import io
 import json
 import math
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -29,7 +30,14 @@ from embedder import (
     get_default_embedder_model_id,
     sync_repo_embeddings,
 )
-from models import EMBEDDING_DIM, TextChunk, compute_content_sha256, utc_now_iso
+from models import (
+    EMBEDDING_DIM,
+    ClientConfig,
+    HttpHelperError,
+    TextChunk,
+    compute_content_sha256,
+    utc_now_iso,
+)
 from search_engine import hybrid_rrf_search
 from vertex_embedder import (
     MAX_CHARS_PER_REQUEST,
@@ -84,8 +92,8 @@ class FakeToken:
     def __init__(self) -> None:
         self.refreshes = 0
 
-    def __call__(self, *, force_refresh: bool = False) -> str:
-        self.refreshes += int(force_refresh)
+    def __call__(self, *, stale_token: str = "") -> str:
+        self.refreshes += int(bool(stale_token))
         return f"tok{self.refreshes}"
 
 
@@ -271,7 +279,15 @@ class TestVertexEmbedderConfig(unittest.TestCase):
                 '{"embedder": {"backend": "vertex", "project": "my-proj-123"}}',
                 encoding="utf-8",
             )
-            with mock.patch.dict("os.environ", {"HOME": tmp}):
+            clean_env = {
+                "HOME": tmp,
+                "PACKRAT_EMBEDDER": "",
+                "PACKRAT_VERTEX_PROJECT": "",
+                "PACKRAT_VERTEX_LOCATION": "",
+                "PACKRAT_VERTEX_MODEL": "",
+                "GOOGLE_CLOUD_PROJECT": "",
+            }
+            with mock.patch.dict("os.environ", clean_env):
                 self.assertIsInstance(get_default_embedder(), VertexEmbedder)
                 self.assertEqual(
                     get_default_embedder(model_dir=Path(tmp) / "m").model_id,
@@ -294,6 +310,18 @@ class TestVertexEmbedderConfig(unittest.TestCase):
                 cfg_path.write_text(text, encoding="utf-8")
                 with self.assertRaises(exc_type, msg=text):
                     load_embedder_config(config_path=cfg_path, env={})
+
+            cfg_path.write_text(
+                '{"embedder": {"backend": "vertex", "project": "file-proj"}}',
+                encoding="utf-8",
+            )
+            blank = load_embedder_config(
+                config_path=cfg_path,
+                env={"PACKRAT_EMBEDDER": "  ", "PACKRAT_VERTEX_PROJECT": " "},
+            )
+            self.assertEqual(
+                (blank.backend, blank.vertex_project), ("vertex", "file-proj")
+            )
 
             cfg_path.unlink()
             cfg = load_embedder_config(
@@ -612,6 +640,10 @@ class TestVertexEmbedderRequests(unittest.TestCase):
             self.assertEqual(_fetch_adc_token(), "ga-token")
             creds.refresh.assert_called_once()
             run_mock.assert_not_called()
+            for empty in (None, "", "  "):
+                creds.token = empty
+                with self.assertRaisesRegex(EmbeddingBackendError, "empty token"):
+                    _fetch_adc_token()
             creds.refresh.side_effect = RuntimeError("no ADC file")
             with self.assertRaisesRegex(EmbeddingBackendError, "no ADC file"):
                 _fetch_adc_token()
@@ -622,7 +654,9 @@ class TestVertexEmbedderRequests(unittest.TestCase):
         with mock.patch("vertex_embedder.time.monotonic", return_value=100.0):
             self.assertEqual(cache(), "t1")
             self.assertEqual(cache(), "t1")
-            self.assertEqual(cache(force_refresh=True), "t2")
+            self.assertEqual(cache(stale_token="t1"), "t2")
+            # A second 401 for the already-replaced token reuses the new one.
+            self.assertEqual(cache(stale_token="t1"), "t2")
         with mock.patch("vertex_embedder.time.monotonic", return_value=100.0 + 46 * 60):
             self.assertEqual(cache(), "t3")
 
@@ -838,6 +872,143 @@ class TestVertexEmbedderIntegration(unittest.TestCase):
                 )
             self.assertEqual(rc, 1)
             self.assertIn("PACKRAT_VERTEX_PROJECT", stderr.getvalue())
+
+    def _store_with_local_vectors(
+        self, tmp: str, count: int
+    ) -> tuple[PackratStore, int, str]:
+        store = PackratStore(Path(tmp) / "repos.sqlite")
+        repo = store.register_repo("octo-org", "widgets")
+        store.upsert_chunks(
+            [_chunk(repo.repo_id, i, f"Title {i}", "Body") for i in range(count)]
+        )
+        sync_repo_embeddings(store, repo.repo_id, embedder=DeterministicHashEmbedder())
+        return store, repo.repo_id, store.vector_cache_watermark()[0]
+
+    def test_page_aligned_cap_and_inter_batch_errors_invalidate_vector_cache(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store, repo_id, seq = self._store_with_local_vectors(tmp, 4)
+            try:
+                vertex, _ = _make(FakeTransport())
+                res = sync_repo_embeddings(
+                    store,
+                    repo_id,
+                    embedder=vertex,
+                    batch_size=2,
+                    page_size=2,
+                    max_chunks=2,
+                )
+                self.assertEqual((res.embedded_count, res.capped), (2, True))
+                self.assertNotEqual(store.vector_cache_watermark()[0], seq)
+            finally:
+                store.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store, repo_id, seq = self._store_with_local_vectors(tmp, 3)
+            try:
+                vertex, _ = _make(FakeTransport())
+                reporter = mock.Mock()
+                reporter.advance.side_effect = RuntimeError("progress pipe closed")
+                with self.assertRaisesRegex(RuntimeError, "progress pipe closed"):
+                    sync_repo_embeddings(
+                        store, repo_id, embedder=vertex, batch_size=1, reporter=reporter
+                    )
+                self.assertNotEqual(store.vector_cache_watermark()[0], seq)
+            finally:
+                store.close()
+
+    def test_failed_cache_bump_does_not_mask_the_backend_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store, repo_id, _ = self._store_with_local_vectors(tmp, 3)
+            try:
+                vertex, _ = _make(FakeTransport([(200, None), (403, {})]))
+                reporter = mock.Mock()
+                with (
+                    mock.patch.object(
+                        store,
+                        "bump_vector_cache_seq",
+                        side_effect=sqlite3.OperationalError("database is locked"),
+                    ),
+                    self.assertRaisesRegex(EmbeddingBackendError, "HTTP 403"),
+                ):
+                    sync_repo_embeddings(
+                        store, repo_id, embedder=vertex, batch_size=1, reporter=reporter
+                    )
+                reporter.warn.assert_called_once()
+                self.assertIn("database is locked", reporter.warn.call_args[0][1])
+            finally:
+                store.close()
+
+    def test_batch_size_zero_clamps_to_one(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store, repo_id, _ = self._store_with_local_vectors(tmp, 3)
+            try:
+                transport = FakeTransport()
+                vertex, _ = _make(transport)
+                sync_repo_embeddings(store, repo_id, embedder=vertex, batch_size=0)
+                self.assertEqual(
+                    [len(c[1]["instances"]) for c in transport.calls], [1, 1, 1]
+                )
+            finally:
+                store.close()
+
+    def test_auto_mode_merges_local_embedding_warning_with_remote_results(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "repos.sqlite"
+            store = PackratStore(db_path)
+            try:
+                repo = store.register_repo("octo-org", "widgets")
+                store.upsert_chunks(
+                    [_chunk(repo.repo_id, 1, "OAuth token refresh", "Bearer")]
+                )
+            finally:
+                store.close()
+            cfg = ClientConfig(mode="auto", remote_url="https://example.test")
+            remote_env = {"hits": [], "repo_watermarks": {}, "warnings": ["remote"]}
+            for remote, expected_tail in (
+                (mock.Mock(return_value=remote_env), "remote"),
+                (
+                    mock.Mock(side_effect=HttpHelperError("down", "remote down", 503)),
+                    "Remote search unavailable",
+                ),
+            ):
+                failing, _ = _make(FakeTransport([(403, {})]))
+                with mock.patch("remote_client.remote_search", remote):
+                    env = remote_client.hybrid_search(
+                        "token refresh",
+                        cfg,
+                        db_path,
+                        mode="hybrid",
+                        embedder=failing,
+                    )
+                self.assertEqual(len(env["hits"]), 1)
+                self.assertEqual(len(env["warnings"]), 2)
+                self.assertIn("vector search skipped", env["warnings"][0])
+                self.assertIn(expected_tail, env["warnings"][1])
+
+    def test_cli_exits_2_on_bad_embedder_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "repos.sqlite"
+            PackratStore(db_path).close()
+            cfg_dir = Path(tmp) / ".config" / "packrat"
+            cfg_dir.mkdir(parents=True)
+            for env, cfg_text in (
+                ({"PACKRAT_EMBEDDER": "openai"}, "{}"),
+                ({"PACKRAT_EMBEDDER": ""}, '{"embedder": "vertex"}'),
+            ):
+                (cfg_dir / "config.json").write_text(cfg_text, encoding="utf-8")
+                stderr = io.StringIO()
+                with (
+                    mock.patch.dict("os.environ", {"HOME": tmp, **env}),
+                    mock.patch("sys.stdout", io.StringIO()),
+                    mock.patch("sys.stderr", stderr),
+                ):
+                    rc = packrat.main(["--db", str(db_path), "status"])
+                self.assertEqual(rc, 2, cfg_text)
+                self.assertIn("Error:", stderr.getvalue())
 
     def test_sync_records_embedding_backend_error_without_aborting(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
