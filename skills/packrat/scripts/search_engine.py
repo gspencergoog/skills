@@ -22,6 +22,7 @@ from models import (
     normalize_utc_iso,
     wrap_untrusted_text,
 )
+from vertex_embedder import EmbeddingBackendError
 
 SearchMode = Literal["hybrid", "fts", "vector"]
 VALID_SEARCH_MODES: tuple[SearchMode, ...] = ("hybrid", "fts", "vector")
@@ -638,19 +639,27 @@ def hybrid_rrf_search(
     vec_ranks: dict[str, int] = {}
     vec_scores: dict[str, float] = {}
     if mode in ("hybrid", "vector"):
-        active_embedder = embedder or get_default_embedder()
-        q_vec = active_embedder.embed_query(query)
-        for cid, rank, sim in search_vector_cosine(
-            store,
-            q_vec,
-            active_filters,
-            limit=candidate_pool,
-            model_id=active_embedder.model_id,
-            cache_dir=cache_dir,
-            allow_cache_rebuild=allow_cache_rebuild,
-        ):
-            vec_ranks[cid] = rank
-            vec_scores[cid] = sim
+        try:
+            active_embedder = embedder or get_default_embedder()
+            q_vec = active_embedder.embed_query(query)
+        except EmbeddingBackendError as exc:
+            if mode == "vector":
+                raise
+            sys.stderr.write(
+                f"Note: vector search skipped ({exc}); FTS5 results only.\n"
+            )
+        else:
+            for cid, rank, sim in search_vector_cosine(
+                store,
+                q_vec,
+                active_filters,
+                limit=candidate_pool,
+                model_id=active_embedder.model_id,
+                cache_dir=cache_dir,
+                allow_cache_rebuild=allow_cache_rebuild,
+            ):
+                vec_ranks[cid] = rank
+                vec_scores[cid] = sim
 
     rrf_scores = _compute_rrf_scores(fts_ranks, vec_ranks, rrf_k)
     if not rrf_scores:

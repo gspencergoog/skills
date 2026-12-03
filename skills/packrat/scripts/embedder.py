@@ -5,6 +5,8 @@ FLOAT32 vectors:
 1. OnnxArcticEmbedder: local Snowflake/snowflake-arctic-embed-xs via onnxruntime + tokenizers.
 2. DeterministicHashEmbedder: zero-network 384-dim semantic cluster + feature-hash
    embedder ported from inflight's src/arcs/embedder.ts.
+
+The opt-in `vertex` backend (`vertex_embedder.py`) replaces both when configured.
 """
 
 from __future__ import annotations
@@ -31,6 +33,12 @@ from models import (
     utc_now_iso,
 )
 from progress import NULL_REPORTER, ProgressReporter
+from vertex_embedder import (
+    EmbedderConfig,
+    VertexEmbedder,
+    load_embedder_config,
+    vertex_model_id,
+)
 
 DEFAULT_MODEL_DIR = DEFAULT_DATA_DIR / "models" / "snowflake-arctic-embed-xs"
 ARCTIC_MODEL_ID = "snowflake-arctic-embed-xs"
@@ -1424,8 +1432,12 @@ def get_default_embedder_model_id(
     allow_download: bool = False,
     *,
     reporter: ProgressReporter = NULL_REPORTER,
+    config: EmbedderConfig | None = None,
 ) -> str:
     """Resolves the active embedder model_id without constructing an ONNX InferenceSession."""
+    cfg = config or load_embedder_config()
+    if cfg.backend == "vertex":
+        return vertex_model_id(cfg.vertex_model)
     if prefer_onnx and ensure_onnx_deps():
         if _find_onnx_model_files(model_dir) is None and allow_download:
             ensure_onnx_model(
@@ -1442,13 +1454,22 @@ def get_default_embedder(
     allow_download: bool = False,
     *,
     reporter: ProgressReporter = NULL_REPORTER,
+    config: EmbedderConfig | None = None,
 ) -> Embedder:
-    """Returns OnnxArcticEmbedder when model files and runtime exist, else DeterministicHashEmbedder."""
+    """Returns VertexEmbedder when configured, else OnnxArcticEmbedder or DeterministicHashEmbedder.
+
+    Raises:
+        EmbeddingBackendError: The `vertex` backend is selected but misconfigured.
+    """
+    cfg = config or load_embedder_config()
+    if cfg.backend == "vertex":
+        return VertexEmbedder.from_config(cfg)
     model_id = get_default_embedder_model_id(
         model_dir=model_dir,
         prefer_onnx=prefer_onnx,
         allow_download=allow_download,
         reporter=reporter,
+        config=cfg,
     )
     if model_id == ARCTIC_MODEL_ID:
         try:
