@@ -59,6 +59,8 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "get_default_embedder": ("embedder", "get_default_embedder"),
     "get_default_embedder_model_id": ("embedder", "get_default_embedder_model_id"),
     "sync_repo_embeddings": ("embedder", "sync_repo_embeddings"),
+    "EmbeddingBackendError": ("vertex_embedder", "EmbeddingBackendError"),
+    "load_embedder_config": ("vertex_embedder", "load_embedder_config"),
     "run_gh_command": ("gh_transport", "run_gh_command"),
     "sync_git_codebase": ("git_indexer", "sync_git_codebase"),
     "check_remote": ("managed_git", "check_remote"),
@@ -981,23 +983,51 @@ def _sync_single_repo(
             gh_stats = _run_github_sync(
                 store, fresh_repo, args, active_reporter, budget
             )
-    embedding = _lazy("sync_repo_embeddings")(
+    embedding, embed_errors = _sync_repo_embeddings_guarded(
         store,
-        repo.repo_id,
-        embedder=embedder,
-        max_chunks=max_embed_chunks,
-        allow_download=allow_download,
+        repo,
+        embedder,
         reporter=active_reporter,
-        repo_label=repo.full_name,
+        allow_download=allow_download,
+        max_embed_chunks=max_embed_chunks,
     )
     if getattr(embedding, "capped", False) and not args.github_only:
         updated_repo = store.get_repo(repo.full_name)
         if updated_repo is not None and updated_repo.parser_fingerprint != prior_fp:
             store.set_parser_fingerprint(repo.repo_id, prior_fp)
     elapsed = max(0.0, time.monotonic() - started)
-    return _merge_sync_stats(
+    merged = _merge_sync_stats(
         repo.full_name, git_stats, gh_stats, embedding, duration_sec=elapsed
     )
+    merged["errors"].extend(embed_errors)
+    return merged
+
+
+def _sync_repo_embeddings_guarded(
+    store: PackratStore,
+    repo: RepoConfig,
+    embedder: Any,
+    *,
+    reporter: ProgressReporter,
+    allow_download: bool,
+    max_embed_chunks: int | None,
+) -> tuple[Any, list[str]]:
+    """Runs `sync_repo_embeddings`, turning an `EmbeddingBackendError` into a recorded error."""
+    try:
+        embedding = _lazy("sync_repo_embeddings")(
+            store,
+            repo.repo_id,
+            embedder=embedder,
+            max_chunks=max_embed_chunks,
+            allow_download=allow_download,
+            reporter=reporter,
+            repo_label=repo.full_name,
+        )
+    except _lazy("EmbeddingBackendError") as exc:
+        msg = f"embedding sync failed ({exc})"
+        reporter.error(repo.full_name, msg)
+        return 0, [msg]
+    return embedding, []
 
 
 def _sync_single_repo_guarded(
@@ -1661,8 +1691,10 @@ def cmd_sync(args: argparse.Namespace) -> int:
             return _handle_contended_sync_lock(
                 args, db_path, lock_info, lock_mode, started
             )
-        if getattr(args, "download_model", False) and not getattr(
-            args, "no_download_model", False
+        if (
+            getattr(args, "download_model", False)
+            and not getattr(args, "no_download_model", False)
+            and _lazy("load_embedder_config")().backend == "auto"
         ):
             _lazy("ensure_onnx_model")(allow_download=True, reporter=reporter)
         budget = _rate_budget_for(db_path)
@@ -3596,6 +3628,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (
         _lazy("ExportIntegrityError"),
         _lazy("ImportIntegrityError"),
+        _lazy("EmbeddingBackendError"),
         sqlite3.DatabaseError,
         OSError,
     ) as exc:

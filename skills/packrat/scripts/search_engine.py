@@ -22,6 +22,7 @@ from models import (
     normalize_utc_iso,
     wrap_untrusted_text,
 )
+from vertex_embedder import EmbeddingBackendError
 
 SearchMode = Literal["hybrid", "fts", "vector"]
 VALID_SEARCH_MODES: tuple[SearchMode, ...] = ("hybrid", "fts", "vector")
@@ -606,6 +607,27 @@ def _build_search_hits(
     return hits
 
 
+def _embed_query_or_warn(
+    query: str,
+    embedder: Embedder | None,
+    mode: SearchMode,
+    warnings: list[str] | None,
+) -> tuple[Embedder, list[float]] | None:
+    """Embeds `query`, or returns None with a note when `hybrid` can fall back to FTS5."""
+    try:
+        active_embedder = embedder or get_default_embedder()
+        return active_embedder, active_embedder.embed_query(query)
+    except EmbeddingBackendError as exc:
+        if mode == "vector":
+            raise
+        note = f"vector search skipped ({exc}); FTS5 results only."
+        if warnings is None:
+            sys.stderr.write(f"Note: {note}\n")
+        else:
+            warnings.append(note)
+        return None
+
+
 def hybrid_rrf_search(
     store: PackratStore,
     query: str,
@@ -617,8 +639,13 @@ def hybrid_rrf_search(
     *,
     cache_dir: Path | None = None,
     allow_cache_rebuild: bool = True,
+    warnings: list[str] | None = None,
 ) -> list[SearchHit]:
-    """Runs FTS5 BM25, 384-dim cosine, or Reciprocal Rank Fusion hybrid search."""
+    """Runs FTS5 BM25, 384-dim cosine, or Reciprocal Rank Fusion hybrid search.
+
+    In `hybrid` mode an `EmbeddingBackendError` degrades to FTS5 only and appends a
+    note to `warnings` (or writes it to stderr when `warnings` is None).
+    """
     if mode not in VALID_SEARCH_MODES:
         raise ValueError(
             f"Unknown search mode {mode!r}; expected one of {VALID_SEARCH_MODES}."
@@ -637,9 +664,13 @@ def hybrid_rrf_search(
 
     vec_ranks: dict[str, int] = {}
     vec_scores: dict[str, float] = {}
-    if mode in ("hybrid", "vector"):
-        active_embedder = embedder or get_default_embedder()
-        q_vec = active_embedder.embed_query(query)
+    embedded = (
+        _embed_query_or_warn(query, embedder, mode, warnings)
+        if mode in ("hybrid", "vector")
+        else None
+    )
+    if embedded is not None:
+        active_embedder, q_vec = embedded
         for cid, rank, sim in search_vector_cosine(
             store,
             q_vec,

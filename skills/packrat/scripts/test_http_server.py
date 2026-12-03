@@ -19,6 +19,8 @@ from unittest import mock
 from db_store import PackratStore
 from embedder import DeterministicHashEmbedder
 from http_server import (
+    EMBEDDING_FALLBACK_WARNING,
+    EMBEDDING_UNAVAILABLE_MESSAGE,
     SECURITY_HEADERS,
     ApiError,
     DuckDbSqlSandbox,
@@ -40,6 +42,7 @@ from models import (
     compute_content_sha256,
 )
 from personal_store import ChangeNotifier, PersonalStore
+from vertex_embedder import EmbeddingBackendError
 
 REQUIRED_SECURITY_HEADERS: dict[str, str] = dict(SECURITY_HEADERS)
 
@@ -1569,6 +1572,53 @@ class TestRoutesVisibilityAndConcurrency(_HttpServerFixture):
             r for r in repos_res["repos"] if r["full_name"] == "flutter/flutter"
         )
         self.assertTrue(flutter_entry["warnings"])
+
+
+class _FailingEmbedder(DeterministicHashEmbedder):
+    model_id = "remote-test@384"
+
+    def embed_query(self, query: str) -> list[float]:
+        raise EmbeddingBackendError("/srv/creds/adc.json is missing")
+
+
+class TestEmbeddingBackendErrors(_HttpServerFixture):
+    def setUp(self) -> None:
+        super().setUp()
+        self.server.embedder = _FailingEmbedder()
+        self.logged: list[str] = []
+        self.server.access_log = self.logged.append
+
+    def test_hybrid_search_warns_and_vector_search_returns_503(self) -> None:
+        status, _, env = self.req_json(
+            "POST",
+            "/api/v1/search",
+            body={"query": "scheduler frame race", "mode": "hybrid", "limit": 5},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(env["hits"]), 1)
+        self.assertEqual(env["warnings"][0], EMBEDDING_FALLBACK_WARNING)
+
+        status, _, err = self.req_json(
+            "POST",
+            "/api/v1/search",
+            body={"query": "scheduler frame race", "mode": "vector", "limit": 5},
+        )
+        self.assertEqual(status, 503)
+        self.assertEqual(err["error"]["code"], "embedding_backend_error")
+        self.assertEqual(err["error"]["message"], EMBEDDING_UNAVAILABLE_MESSAGE)
+        # Backend details stay in the server log and never reach the client.
+        self.assertNotIn("adc.json", json.dumps([env, err]))
+        detail = "/srv/creds/adc.json is missing"
+        self.assertEqual(
+            [line for line in self.logged if "embedding_backend_error" in line],
+            [
+                (
+                    f"embedding_backend_error: vector search skipped ({detail}); "
+                    "FTS5 results only."
+                ),
+                f"embedding_backend_error: {detail}",
+            ],
+        )
 
 
 if __name__ == "__main__":
