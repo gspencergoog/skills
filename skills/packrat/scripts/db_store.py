@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from .as_of import chunk_visible_sql, issue_state_sql, pr_state_sql, quote_ident
     from .db_import import (
         ImportAbortedError,
         ImportIntegrityError,
@@ -80,6 +81,12 @@ try:
         format_bytes,
     )
 except ImportError:
+    from as_of import (  # type: ignore[no-redef]
+        chunk_visible_sql,
+        issue_state_sql,
+        pr_state_sql,
+        quote_ident,
+    )
     from db_import import (  # type: ignore[no-redef]
         ImportAbortedError,
         ImportIntegrityError,
@@ -561,6 +568,23 @@ class PackratStore(LiveStoreMixin):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(render_init_sql(self.db_path), encoding="utf-8")
         return target
+
+    def table_columns(self) -> dict[str, list[str]]:
+        """Returns `{table: [column, ...]}` for every table but FTS5 shadow tables and SQLite internals."""
+        names = [
+            str(row[0])
+            for row in self.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
+            )
+            if not str(row[0]).startswith(("chunks_fts", "sqlite_"))
+        ]
+        return {
+            name: [
+                str(col[1])
+                for col in self.conn.execute(f"PRAGMA table_info({quote_ident(name)})")
+            ]
+            for name in names
+        }
 
     def _bump_vector_cache_seq_in_tx(
         self,
@@ -2641,22 +2665,29 @@ class PackratStore(LiveStoreMixin):
             params.extend([filters.path_prefix, f"{filters.path_prefix}\uffff"])
 
         if filters.state:
+            issue_state, pr_state = "i.state", "p.state"
+            if filters.as_of:
+                issue_state = issue_state_sql("i", filters.as_of)
+                pr_state = pr_state_sql("p", filters.as_of)
             clauses.append(
-                """(
+                f"""(
                   (c.source_kind = 'issue' AND EXISTS (
                     SELECT 1 FROM issues i
                     WHERE i.repo_id = c.repo_id AND i.number = c.item_number
-                      AND UPPER(i.state) = UPPER(?)
+                      AND UPPER({issue_state}) = UPPER(?)
                   ))
                   OR
                   (c.source_kind = 'pr' AND EXISTS (
                     SELECT 1 FROM pull_requests p
                     WHERE p.repo_id = c.repo_id AND p.number = c.item_number
-                      AND UPPER(p.state) = UPPER(?)
+                      AND UPPER({pr_state}) = UPPER(?)
                   ))
                 )"""
             )
             params.extend([filters.state, filters.state])
+
+        if filters.as_of:
+            clauses.append(chunk_visible_sql(filters.as_of, dialect="sqlite"))
 
         if not clauses:
             return "", params

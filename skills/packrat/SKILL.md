@@ -153,6 +153,12 @@ python3 <skill-dir>/scripts/packrat.py install-cli
      "SELECT r.item_key, r.author, r.state FROM remote_prs r ORDER BY r.item_key;"
    ```
 
+   To see the knowledge base as it was at a past moment, for example when backtesting a review agent on an old PR, pass `--as-of <ISO-8601 UTC>` to `search` or `sql`. Rows created later are hidden and state columns that changed later are `NULL` or derived from timestamps; `sql` points every `kb.*` name at a filtered view, so the same queries and `v_*` views work. `--as-of` is local-only. Titles and bodies still hold their latest edit (`edited_after_as_of` flags them), and code symbols and doc sections are hidden. See [Point-in-Time Queries](references/schema_and_recipes.md#point-in-time-queries---as-of) for the per-table rules.
+
+   ```bash
+   python3 <skill-dir>/scripts/packrat.py search "retry backoff" --repo <owner>/<name> --as-of 2026-01-31T12:00:00Z
+   ```
+
 6. Run the live GitHub service. `packrat serve` is a long-running process that keeps leased PRs, the viewer's own PRs and issues, notifications, and mirror repositories current. Each GitHub call is checked against the shared rate budget first (see [Rate budget](#rate-budget)).
 
    ```bash

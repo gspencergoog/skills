@@ -453,7 +453,11 @@ def _search_vector_numpy(
         q_f32 = np.asarray(q_norm, dtype=np.float32)
 
         has_filters = bool(
-            filters.repo or filters.kinds or filters.path_prefix or filters.state
+            filters.repo
+            or filters.kinds
+            or filters.path_prefix
+            or filters.state
+            or filters.as_of
         )
         has_pending_delete = bool(store.pending_delete_repo_ids())
         needs_model_filter = bool(

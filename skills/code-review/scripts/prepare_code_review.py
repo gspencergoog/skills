@@ -888,12 +888,13 @@ def query_packrat_bundle(
     *,
     pull_number: int | None = None,
     exclude_head_sha: str | None = None,
+    as_of: str | None = None,
 ) -> dict[str, Any] | None:
     """Queries `packrat_context` read-only in-process and degrades to `None` on errors."""
     try:
         repo_slug, _ = packrat_context.resolve_github_repo(repo_dir)
         if repo_slug is None:
-            probe = packrat_context.probe_packrat(repo_dir)
+            probe = packrat_context.probe_packrat(repo_dir, allow_remote=as_of is None)
             return packrat_context._empty_context_payload(probe)
         return packrat_context.query_changed_files_context(
             None,
@@ -902,6 +903,7 @@ def query_packrat_bundle(
             exclude_pr=pull_number,
             exclude_head_sha=exclude_head_sha,
             root=repo_dir,
+            as_of=as_of,
         )
     except (
         OSError,
@@ -1009,6 +1011,7 @@ def prepare_review_bundle(
     pull_number: int | None = None,
     scratch_dir: Path | None = None,
     untrusted_nonce: str | None = None,
+    packrat_as_of: str | None = None,
     _mkdtemp: Callable[..., str] | None = None,
     _stage_fn: Callable[[Path, Path, str | None, str], str | None] | None = None,
     _packrat_fn: Callable[[Sequence[str], Path, int | None], dict[str, Any] | None]
@@ -1026,9 +1029,14 @@ def prepare_review_bundle(
         pull_number: Optional PR number to exclude from `packrat` history.
         scratch_dir: Optional conversation scratch directory to record and store diffs.
         untrusted_nonce: Optional pre-generated hex nonce for salted fencing.
+        packrat_as_of: Optional ISO-8601 UTC cutoff that hides `packrat` history
+            created after it, for replaying reviews of past pull requests.
 
     Returns:
         A JSON-serializable `code_review_prep.json` dictionary.
+
+    Raises:
+        ValueError: If `packrat_as_of` is not an ISO-8601 timestamp.
     """
     root_path = Path(repo_dir)
     scratch_path = Path(scratch_dir) if scratch_dir is not None else None
@@ -1041,6 +1049,11 @@ def prepare_review_bundle(
         else security_prescan.generate_untrusted_nonce()
     )
     security_prescan.wrap_salted_untrusted("validate", "", nonce=nonce)
+    as_of = (
+        packrat_context.normalize_as_of(packrat_as_of)
+        if packrat_as_of is not None
+        else None
+    )
 
     diff_text, base_sha, head_sha, stage_base_ref = _resolve_diff_input(
         root_path,
@@ -1077,6 +1090,7 @@ def prepare_review_bundle(
             changed_files,
             pull_number=pull_number,
             exclude_head_sha=head_sha,
+            as_of=as_of,
         )
     if packrat is None:
         warnings.append("packrat_context.py unavailable or failed")
@@ -1139,6 +1153,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Pull request number to exclude from packrat.",
     )
     parser.add_argument(
+        "--packrat-as-of",
+        default=None,
+        help="Only use packrat history that existed at this ISO-8601 UTC time.",
+    )
+    parser.add_argument(
         "--scratch-dir",
         default=None,
         help="Conversation scratch directory for storing generated diffs and metadata.",
@@ -1168,6 +1187,13 @@ def _validate_cli_args(args: argparse.Namespace) -> None:
         )
     if args.staged and args.base:
         raise argparse.ArgumentError(None, "cannot specify both --staged and --base")
+    if args.packrat_as_of is not None:
+        try:
+            packrat_context.normalize_as_of(args.packrat_as_of)
+        except ValueError:
+            raise argparse.ArgumentError(
+                None, "--packrat-as-of expects an ISO-8601 UTC timestamp"
+            ) from None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1191,6 +1217,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             include_untracked=args.untracked,
             whole_file=Path(args.whole_file) if args.whole_file else None,
             pull_number=args.pr,
+            packrat_as_of=args.packrat_as_of,
             scratch_dir=Path(args.scratch_dir) if args.scratch_dir else None,
         )
     except (OSError, ValueError, RuntimeError) as exc:
