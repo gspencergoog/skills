@@ -143,12 +143,12 @@ When running `packrat sql "<query>"` (or `duckdb -batch -dark-mode -init ~/.loca
 
 | Table | At the cutoff |
 | :--- | :--- |
-| `issues`, `pull_requests`, `comments`, `discussions` | Rows with `created_at` after the cutoff are hidden. `updated_at`, `closed_at`, and `merged_at` after the cutoff are `NULL`. When `updated_at` is after the cutoff, `state` comes from `merged_at` and `closed_at` (`MERGED`, `CLOSED`, or `OPEN`); `labels_json`, `assignees_json`, `is_draft`, `review_decision`, `mergeable`, `answer_body`, and the live PR columns are `NULL`; `head_sha`, `additions`, `deletions`, and `changed_files` are kept only for PRs merged by then. An added `edited_after_as_of` column is true when the row changed after the cutoff |
+| `issues`, `pull_requests`, `comments`, `discussions` | Rows with `created_at` after the cutoff are hidden. `updated_at`, `closed_at`, and `merged_at` after the cutoff are `NULL`, as is `merge_commit_sha` unless merged by then. When `updated_at` is after the cutoff, `state` comes from `merged_at` and `closed_at` (`MERGED`, `CLOSED`, or `OPEN`); `labels_json`, `assignees_json`, `is_draft`, `review_decision`, `mergeable`, `merge_state_status`, `auto_merge_enabled_at`, `live_fetched_at`, and `answer_body` are `NULL`; `head_sha`, `head_committed_date`, `additions`, `deletions`, and `changed_files` are kept only for PRs merged by then. `head_repo_owner`, `is_cross_repository`, and `author_type` don't change and are kept. An added `edited_after_as_of` column is true when the row changed after the cutoff and false otherwise |
 | `reviews`, `timeline_events` | Rows submitted or created after the cutoff are hidden |
 | `review_threads` | Threads created after the cutoff are hidden. `comments_json` keeps only comments created by then, and `body` and `participants_json` are rebuilt from those comments. `is_resolved` and `is_outdated` are always `NULL`, since GitHub records no time for either |
 | `pr_files` | Kept only for PRs that existed and whose diff was final by the cutoff (unchanged since, or merged) |
 | `commits`, `commit_files` | Commits with `committed_at` after the cutoff are hidden |
-| `issue_pr_links` | Both items must exist at the cutoff. `closed_by` and `xref` links also need the timeline event that created them on or before the cutoff |
+| `issue_pr_links` | Both items must exist at the cutoff. A `closed_by` link also needs the issue's `ClosedEvent` naming the PR, and an `xref` link a cross-reference, connect, or disconnect event pairing the two, on or before the cutoff and with a subject in the same repository |
 | `chunks`, `chunk_embeddings` | Issue, PR, comment, and discussion chunks follow their source row's `created_at`; discussion chunks with an accepted answer also need the discussion unchanged since. Review-thread chunks need every comment in the thread created by then. Commit chunks follow the commit time. `code_symbol` and `doc_section` chunks are hidden |
 | `code_symbols`, `doc_sections`, `indexed_files` | Empty. They describe `last_indexed_sha`, not the cutoff; check out the base commit and use `sem` or `rg` instead |
 | `pr_rollup`, `check_runs`, `review_requests`, `latest_reviews`, `latest_opinionated_reviews`, `thread_activity` | Empty. They hold only the current live state; use `timeline_events` for history |
@@ -159,6 +159,7 @@ Known limits:
 - `title`, `body`, and other prose hold the latest edit; GitHub keeps no earlier text. Check `edited_after_as_of` before trusting them, and prefer comments and review threads, which are rarely edited. `closes` and `references` links come from the latest PR body for the same reason.
 - `state` ignores reopen cycles, a review dismissed after the cutoff still shows `DISMISSED`, and review-thread `line` anchors follow the latest diff.
 - Rows with a `NULL` creation time are hidden.
+- `updated_at` after the cutoff is `NULL` so later activity doesn't leak; sort by `COALESCE(updated_at, created_at)` when you need a recency key.
 
 ## Analytical SQL Recipes
 

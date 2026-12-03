@@ -894,7 +894,7 @@ def query_packrat_bundle(
     try:
         repo_slug, _ = packrat_context.resolve_github_repo(repo_dir)
         if repo_slug is None:
-            probe = packrat_context.probe_packrat(repo_dir)
+            probe = packrat_context.probe_packrat(repo_dir, allow_remote=as_of is None)
             return packrat_context._empty_context_payload(probe)
         return packrat_context.query_changed_files_context(
             None,
@@ -1034,6 +1034,9 @@ def prepare_review_bundle(
 
     Returns:
         A JSON-serializable `code_review_prep.json` dictionary.
+
+    Raises:
+        ValueError: If `packrat_as_of` is not an ISO-8601 timestamp.
     """
     root_path = Path(repo_dir)
     scratch_path = Path(scratch_dir) if scratch_dir is not None else None
@@ -1046,6 +1049,11 @@ def prepare_review_bundle(
         else security_prescan.generate_untrusted_nonce()
     )
     security_prescan.wrap_salted_untrusted("validate", "", nonce=nonce)
+    as_of = (
+        packrat_context.normalize_as_of(packrat_as_of)
+        if packrat_as_of is not None
+        else None
+    )
 
     diff_text, base_sha, head_sha, stage_base_ref = _resolve_diff_input(
         root_path,
@@ -1082,7 +1090,7 @@ def prepare_review_bundle(
             changed_files,
             pull_number=pull_number,
             exclude_head_sha=head_sha,
-            as_of=packrat_as_of,
+            as_of=as_of,
         )
     if packrat is None:
         warnings.append("packrat_context.py unavailable or failed")

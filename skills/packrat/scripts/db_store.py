@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from .as_of import chunk_visible_sql, issue_state_sql, pr_state_sql
+    from .as_of import chunk_visible_sql, issue_state_sql, pr_state_sql, quote_ident
     from .db_import import (
         ImportAbortedError,
         ImportIntegrityError,
@@ -85,6 +85,7 @@ except ImportError:
         chunk_visible_sql,
         issue_state_sql,
         pr_state_sql,
+        quote_ident,
     )
     from db_import import (  # type: ignore[no-redef]
         ImportAbortedError,
@@ -579,7 +580,8 @@ class PackratStore(LiveStoreMixin):
         ]
         return {
             name: [
-                str(col[1]) for col in self.conn.execute(f'PRAGMA table_info("{name}")')
+                str(col[1])
+                for col in self.conn.execute(f"PRAGMA table_info({quote_ident(name)})")
             ]
             for name in names
         }

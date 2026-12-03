@@ -918,6 +918,7 @@ def probe_packrat(
     local_checkout: Path | None = None,
     db_path: Path | None = None,
     packrat_cmd: Sequence[str] | None = None,
+    allow_remote: bool = True,
 ) -> PackratProbeResult:
     """Probes whether `packrat` has indexed context for the target repository.
 
@@ -931,6 +932,7 @@ def probe_packrat(
         local_checkout: Optional persistent local clone path when `root` is temporary.
         db_path: Optional override path to `repos.sqlite`.
         packrat_cmd: Optional override command argv for `packrat`.
+        allow_remote: Whether to fall back to `packrat reader` (off under `as_of`).
 
     Returns:
         A `PackratProbeResult` describing readiness, counts, warnings, and user notes.
@@ -972,7 +974,7 @@ def probe_packrat(
     if local_result is not None and local_result.synced:
         return local_result
 
-    if _should_use_remote_reader(db_path, resolved_cmd, packrat_cmd):
+    if allow_remote and _should_use_remote_reader(db_path, resolved_cmd, packrat_cmd):
         assert resolved_cmd is not None
         resp, err = _invoke_packrat_reader(
             resolved_cmd, {"repo_probe": {"repo": repo_slug}}
@@ -1081,12 +1083,21 @@ def _normalize_changed_paths(changed_files: Sequence[str]) -> list[str]:
 def normalize_as_of(raw: str) -> str:
     """Returns ISO-8601 `raw` as second-precision UTC `YYYY-MM-DDTHH:MM:SSZ`.
 
+    Dates mean midnight UTC, and datetimes without an offset are read as UTC.
+    Same rules as `normalize_as_of` in packrat/scripts/as_of.py.
+
     Raises:
         ValueError: If `raw` is not an ISO-8601 date or datetime.
     """
     text = raw.strip()
     candidate = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
-    moment = datetime.fromisoformat(candidate)
+    try:
+        moment = datetime.fromisoformat(candidate)
+    except ValueError:
+        raise ValueError(
+            "--as-of expects an ISO-8601 UTC timestamp such as "
+            f"2026-01-31T12:00:00Z, got {raw!r}."
+        ) from None
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=UTC)
     return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1096,16 +1107,15 @@ def _as_of_views(as_of: str) -> dict[str, tuple[str, dict[str, str]]]:
     """Returns `{table: (row filter, column overrides)}` showing each table at `as_of`.
 
     Mirrors the `packrat sql --as-of` views (packrat/scripts/as_of.py) for the
-    tables and columns this script reads.
+    tables and columns this script reads; `test_code_review_sqlite_rules_match_duckdb_views`
+    in packrat/scripts/test_as_of.py keeps the two in step.
     """
     t = f"'{normalize_as_of(as_of)}'"
-    kept = (
-        "FROM json_each(src.comments_json) "
-        f"WHERE json_extract(value, '$.createdAt') <= {t}"
-    )
+    comments = "COALESCE(NULLIF(src.comments_json, ''), '[]')"
+    kept = f"FROM json_each({comments}) WHERE json_extract(value, '$.createdAt') <= {t}"
     later = (
         "COALESCE((SELECT MAX(json_extract(value, '$.createdAt')) "
-        f"FROM json_each(src.comments_json)), '') > {t}"
+        f"FROM json_each({comments})), '') > {t}"
     )
     thread_body = (
         "(SELECT group_concat(trim(COALESCE(NULLIF(json_extract(value, '$.author.login'), ''), "
@@ -1113,15 +1123,7 @@ def _as_of_views(as_of: str) -> dict[str, tuple[str, dict[str, str]]]:
         f"char(10) || '---' || char(10)) {kept} "
         "AND trim(COALESCE(json_extract(value, '$.body'), '')) <> '')"
     )
-    timeline_link = (
-        "EXISTS (SELECT 1 FROM main.timeline_events te "
-        f"WHERE te.repo_id = src.repo_id AND te.created_at <= {t} "
-        "AND (te.event_type = 'ClosedEvent') = (src.link_type = 'closed_by') "
-        "AND ((te.item_kind = 'issue' AND te.item_number = src.issue_number "
-        "AND te.subject LIKE ('%#' || src.pr_number)) "
-        "OR (te.item_kind = 'pr' AND te.item_number = src.pr_number "
-        "AND te.subject LIKE ('%#' || src.issue_number))))"
-    )
+    timeline_link = _timeline_link_sql(t)
     updated = {"updated_at": f"CASE WHEN src.updated_at <= {t} THEN src.updated_at END"}
     return {
         "issues": (
@@ -1187,6 +1189,37 @@ def _as_of_views(as_of: str) -> dict[str, tuple[str, dict[str, str]]]:
     }
 
 
+def _timeline_link_sql(t: str) -> str:
+    """Returns a predicate requiring the same-repo timeline event that derived link `src`.
+
+    Mirrors `_derived_issue_pr_link` in packrat/scripts/db_store.py.
+    """
+
+    def subject_is(kind: str, number_col: str) -> str:
+        return (
+            f"te.subject_type = '{kind}' "
+            f"AND lower(te.subject) = lower(r.full_name || '#' || {number_col})"
+        )
+
+    on_issue = "te.item_kind = 'issue' AND te.item_number = src.issue_number"
+    on_pr = "te.item_kind = 'pr' AND te.item_number = src.pr_number"
+    return (
+        "EXISTS (SELECT 1 FROM main.timeline_events te "
+        "JOIN main.repos r ON r.repo_id = te.repo_id "
+        f"WHERE te.repo_id = src.repo_id AND te.created_at <= {t} "
+        "AND ((src.link_type = 'closed_by' AND te.event_type = 'ClosedEvent' "
+        f"AND {on_issue} AND {subject_is('PullRequest', 'src.pr_number')}) "
+        "OR (src.link_type = 'xref' AND te.event_type IN "
+        "('CrossReferencedEvent', 'ConnectedEvent', 'DisconnectedEvent') "
+        f"AND (({on_issue} AND {subject_is('PullRequest', 'src.pr_number')}) "
+        f"OR ({on_pr} AND {subject_is('Issue', 'src.issue_number')})))))"
+    )
+
+
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
 def _install_as_of_views(conn: sqlite3.Connection, as_of: str) -> None:
     """Shadows the tables this script reads with TEMP views of their rows at `as_of`."""
     for table, (where, overrides) in _as_of_views(as_of).items():
@@ -1194,7 +1227,9 @@ def _install_as_of_views(conn: sqlite3.Connection, as_of: str) -> None:
         if not columns:
             continue
         select = ", ".join(
-            f"{overrides[col]} AS {col}" if col in overrides else f"src.{col}"
+            f"{overrides[col]} AS {_quote_ident(col)}"
+            if col in overrides
+            else f"src.{_quote_ident(col)}"
             for col in columns
         )
         conn.execute(
@@ -1649,9 +1684,16 @@ def _query_local_sqlite_context(
         if as_of is not None:
             try:
                 _install_as_of_views(conn, as_of)
-            except sqlite3.Error:
+            except sqlite3.Error as exc:
                 # Unfiltered rows would leak post-cutoff history.
-                return _empty_context_payload(active_probe)
+                failed_probe = replace(
+                    active_probe,
+                    warnings=[
+                        *active_probe.warnings,
+                        f"as_of view setup failed ({exc}); context omitted.",
+                    ],
+                )
+                return _empty_context_payload(failed_probe)
         hotspots = _build_hotspots(conn, repo_id, clean_files, excluded_prs)
         threads = _query_prior_threads(
             conn, repo_id, clean_files, excluded_prs, max_threads
@@ -1769,7 +1811,9 @@ def _query_context_with_probe(
             as_of=as_of,
         )
     if as_of is not None:
-        return _empty_context_payload(_with_as_of_remote_warning(probe))
+        return _empty_context_payload(
+            _with_as_of_remote_warning(probe, remote_used=True)
+        )
     resolved_cmd = discover_packrat_cmd(packrat_cmd) or probe.packrat_cmd
     if _should_use_remote_reader(db_path, resolved_cmd, packrat_cmd or resolved_cmd):
         assert resolved_cmd is not None
@@ -1857,13 +1901,27 @@ def _query_context_without_probe(
         local_checkout=local_checkout,
         db_path=db_path,
         packrat_cmd=packrat_cmd,
+        allow_remote=as_of is None,
     )
-    if as_of is not None and active_probe.status == "ready":
-        active_probe = _with_as_of_remote_warning(active_probe)
+    if as_of is not None:
+        active_probe = _with_as_of_remote_warning(active_probe, db_path, packrat_cmd)
     return _empty_context_payload(active_probe)
 
 
-def _with_as_of_remote_warning(probe: PackratProbeResult) -> PackratProbeResult:
+def _with_as_of_remote_warning(
+    probe: PackratProbeResult,
+    db_path: Path | None = None,
+    packrat_cmd: Sequence[str] | None = None,
+    *,
+    remote_used: bool | None = None,
+) -> PackratProbeResult:
+    """Notes on `probe` that `as_of` skipped a remote reader that would otherwise run."""
+    if remote_used is None:
+        remote_used = _should_use_remote_reader(
+            db_path, discover_packrat_cmd(packrat_cmd), packrat_cmd
+        )
+    if not remote_used or _AS_OF_REMOTE_WARNING in probe.warnings:
+        return probe
     return replace(probe, warnings=[*probe.warnings, _AS_OF_REMOTE_WARNING])
 
 
@@ -1910,6 +1968,7 @@ def query_changed_files_context(
         A dict with keys `"probe"`, `"hotspots"`, `"prior_review_threads"`, and
         `"related_items"`.
     """
+    as_of = normalize_as_of(as_of) if as_of is not None else None
     effective_root = root or Path(".")
     effective_db = db_path if db_path is not None else _default_db_path()
     resolved_db = effective_db.expanduser()
@@ -2208,6 +2267,7 @@ def _run_context_cli(
         local_checkout=local_checkout,
         db_path=db_path,
         packrat_cmd=cmd_override,
+        allow_remote=args.as_of is None,
     )
     head_sha = args.exclude_head_sha
     if head_sha is None and probe.checkout_root is not None:
@@ -2226,6 +2286,8 @@ def _run_context_cli(
             packrat_cmd=cmd_override,
             as_of=args.as_of,
         )
+    if args.as_of is not None:
+        probe = _with_as_of_remote_warning(probe, db_path, cmd_override)
     return _empty_context_payload(probe)
 
 

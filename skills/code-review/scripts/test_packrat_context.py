@@ -262,7 +262,8 @@ def _seed_as_of_db(db_path: Path) -> None:
             ALTER TABLE issues ADD COLUMN closed_at TEXT;
             CREATE TABLE timeline_events (
               event_id TEXT PRIMARY KEY, repo_id INTEGER, item_kind TEXT,
-              item_number INTEGER, event_type TEXT, created_at TEXT, subject TEXT
+              item_number INTEGER, event_type TEXT, created_at TEXT, subject TEXT,
+              subject_type TEXT
             );
             UPDATE pull_requests SET created_at = '2026-01-10T00:00:00Z',
               merged_at = '2026-01-15T00:00:00Z', closed_at = '2026-01-15T00:00:00Z'
@@ -277,6 +278,27 @@ def _seed_as_of_db(db_path: Path) -> None:
             INSERT INTO commit_files VALUES (1, 'eeee', 'src/widget.py');
             INSERT INTO review_threads VALUES ('t_late', 1, 12, 'src/widget.py', 60, 0,
               'carol', '2026-01-16T00:00:00Z', '2026-01-16T00:00:00Z', 'Late thread.', '[]');
+            INSERT INTO review_threads VALUES ('t_blank', 1, 12, 'src/widget.py', 70, 0,
+              'erin', '2026-01-12T00:00:00Z', '2026-01-12T00:00:00Z', 'Legacy note.', '');
+            -- Issue 9's xref came from a same-repo event after the cutoff; the earlier
+            -- cross-repo and label events only share the `#12` / `#9` suffix.
+            INSERT INTO issues VALUES (1, 9, 'OPEN', 'Linked later', '2026-01-05T00:00:00Z',
+              '2026-01-05T00:00:00Z', NULL);
+            INSERT INTO issue_pr_links VALUES (1, 9, 12, 'xref');
+            INSERT INTO timeline_events VALUES
+              ('e_other', 1, 'issue', 9, 'CrossReferencedEvent', '2026-01-08T00:00:00Z',
+               'other-org/elsewhere#12', 'PullRequest'),
+              ('e_label', 1, 'pr', 12, 'LabeledEvent', '2026-01-08T00:00:00Z',
+               'octo-org/widgets#9', 'Label'),
+              ('e_late', 1, 'issue', 9, 'CrossReferencedEvent', '2026-01-16T00:00:00Z',
+               'octo-org/widgets#12', 'PullRequest');
+            -- Issue 6's xref event predates the cutoff.
+            INSERT INTO issues VALUES (1, 6, 'OPEN', 'Linked early', '2026-01-04T00:00:00Z',
+              '2026-01-04T00:00:00Z', NULL);
+            INSERT INTO issue_pr_links VALUES (1, 6, 12, 'xref');
+            INSERT INTO timeline_events VALUES
+              ('e_early', 1, 'issue', 6, 'CrossReferencedEvent', '2026-01-11T00:00:00Z',
+               'Octo-Org/Widgets#12', 'PullRequest');
             """
         )
         conn.execute(
@@ -708,11 +730,9 @@ class ContextQueryAndSanitizationTests(unittest.TestCase):
 
             latest = context(None)
             self.assertEqual(latest["hotspots"][0]["commit_count"], 4)
-            self.assertEqual(len(latest["prior_review_threads"]), 3)
-            self.assertIn(
-                ("issue", 8),
-                {(i["kind"], i["number"]) for i in latest["related_items"]},
-            )
+            self.assertEqual(len(latest["prior_review_threads"]), 4)
+            latest_items = {(i["kind"], i["number"]) for i in latest["related_items"]}
+            self.assertLessEqual({("issue", 8), ("issue", 9)}, latest_items)
 
             past = context("2026-01-14T12:00:00Z")
             self.assertEqual(
@@ -721,20 +741,110 @@ class ContextQueryAndSanitizationTests(unittest.TestCase):
                     {
                         "file_path": "src/widget.py",
                         "commit_count": 3,
-                        "review_thread_count": 2,
+                        "review_thread_count": 3,
                         "unresolved_thread_count": 0,
                     }
                 ],
             )
             threads = {t["line"]: t for t in past["prior_review_threads"]}
-            self.assertEqual(sorted(threads), [18, 42])
+            self.assertEqual(sorted(threads), [18, 42, 70])
+            self.assertIn("Legacy note.", threads[70]["untrusted_excerpt"])
             self.assertIsNone(threads[42]["is_resolved"])
             self.assertIn("bob: Guard null state", threads[42]["untrusted_excerpt"])
             self.assertNotIn("Done later", threads[42]["untrusted_excerpt"])
             self.assertEqual(
                 {(i["kind"], i["number"], i["state"]) for i in past["related_items"]},
-                {("issue", 7, "OPEN"), ("pr", 12, "OPEN")},
+                {("issue", 6, "OPEN"), ("issue", 7, "OPEN"), ("pr", 12, "OPEN")},
             )
+            self.assertEqual(past["probe"]["warnings"], latest["probe"]["warnings"])
+
+    def test_as_of_is_validated_before_any_lookup(self) -> None:
+        with self.assertRaisesRegex(ValueError, "ISO-8601"):
+            query_changed_files_context(
+                Path("/nonexistent/repos.sqlite"), "octo-org/widgets", [], as_of="soon"
+            )
+
+    def test_as_of_view_failure_omits_context_with_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "repos.sqlite"
+            _seed_as_of_db(db_path)
+            with mock.patch.object(
+                packrat_context,
+                "_install_as_of_views",
+                side_effect=sqlite3.OperationalError("boom"),
+            ):
+                ctx = query_changed_files_context(
+                    db_path,
+                    "octo-org/widgets",
+                    ["src/widget.py"],
+                    as_of="2026-01-14T12:00:00Z",
+                )
+            self.assertEqual(ctx["hotspots"], [])
+            self.assertEqual(ctx["prior_review_threads"], [])
+            self.assertIn(
+                "as_of view setup failed (boom); context omitted.",
+                ctx["probe"]["warnings"],
+            )
+
+    def test_as_of_without_local_mirror_never_calls_remote_reader(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo_dir = _write_git_repo(
+                base / "widgets", {"origin": "https://github.com/octo-org/widgets.git"}
+            )
+            remote_probe = {
+                "repo_probe": {"repo": "octo-org/widgets", "status": "ready"},
+                "context": {"hotspots": [], "threads": [], "related": []},
+            }
+            with (
+                mock.patch.object(
+                    packrat_context, "DEFAULT_DB_PATH", base / "unsynced.sqlite"
+                ),
+                mock.patch.dict(os.environ, {"PACKRAT_URL": "https://packrat.test"}),
+                mock.patch.object(
+                    packrat_context,
+                    "_invoke_packrat_reader",
+                    return_value=(remote_probe, ""),
+                ) as reader,
+            ):
+                kwargs: dict[str, Any] = {"root": repo_dir, "packrat_cmd": ["packrat"]}
+                query_changed_files_context(
+                    None, "octo-org/widgets", ["src/widget.py"], **kwargs
+                )
+                self.assertTrue(reader.called)
+                reader.reset_mock()
+
+                ctx = query_changed_files_context(
+                    None,
+                    "octo-org/widgets",
+                    ["src/widget.py"],
+                    as_of="2026-01-14T12:00:00Z",
+                    **kwargs,
+                )
+                reader.assert_not_called()
+                self.assertIn(
+                    packrat_context._AS_OF_REMOTE_WARNING, ctx["probe"]["warnings"]
+                )
+
+                out = io.StringIO()
+                with mock.patch("sys.stdout", out):
+                    rc = main(
+                        [
+                            "--root",
+                            str(repo_dir),
+                            "--packrat-cmd",
+                            "packrat",
+                            "--as-of",
+                            "2026-01-14",
+                            "src/widget.py",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                reader.assert_not_called()
+                self.assertIn(
+                    packrat_context._AS_OF_REMOTE_WARNING,
+                    json.loads(out.getvalue())["probe"]["warnings"],
+                )
 
     def test_as_of_cli_skips_remote_reader_and_rejects_bad_timestamps(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

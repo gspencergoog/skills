@@ -9,7 +9,9 @@ from __future__ import annotations
 import io
 import json
 import shutil
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,8 +20,10 @@ from unittest import mock
 
 import packrat
 from as_of import (
+    AS_OF_SOURCE_ALIAS,
     EMPTY_TABLES,
     PASSTHROUGH_TABLES,
+    duckdb_shadow_sql,
     normalize_as_of,
     render_as_of_init_sql,
     shadow_specs,
@@ -43,6 +47,7 @@ from models import (
 )
 from search_engine import hybrid_rrf_search
 
+CODE_REVIEW_SCRIPTS = Path(__file__).resolve().parents[2] / "code-review" / "scripts"
 REPO = "octo-org/widgets"
 AS_OF = "2026-03-02T12:00:00Z"
 SHA_OLD = "a" * 40
@@ -112,6 +117,32 @@ def _prs(repo_id: int) -> list[PrRecord]:
         comments_json=json.dumps([_thread_comment("carol", "late", "12:45")]),
         participants_json='["carol"]',
     )
+    thread_early = ReviewThreadRecord(
+        thread_id="RT_early",
+        repo_id=repo_id,
+        pr_number=1,
+        file_path="src/a.py",
+        reviewer="dave",
+        created_at=_at("10:40"),
+        updated_at=_at("10:40"),
+        body="dave: settled before noon",
+        comments_json=json.dumps(
+            [_thread_comment("dave", "settled before noon", "10:40")]
+        ),
+        participants_json='["dave"]',
+    )
+    # Legacy rows can hold '' instead of '[]'.
+    thread_blank = ReviewThreadRecord(
+        thread_id="RT_blank",
+        repo_id=repo_id,
+        pr_number=1,
+        file_path="src/a.py",
+        reviewer="erin",
+        created_at=_at("10:50"),
+        updated_at=_at("10:50"),
+        body="erin: legacy note",
+        comments_json="",
+    )
     return [
         PrRecord(
             repo_id=repo_id,
@@ -135,7 +166,7 @@ def _prs(repo_id: int) -> list[PrRecord]:
                     repo_id, "R_late", 1, "APPROVED", "carol", submitted_at=_at("12:30")
                 ),
             ),
-            review_threads=(thread_old, thread_new),
+            review_threads=(thread_old, thread_new, thread_early, thread_blank),
             comments=(
                 CommentRecord(
                     repo_id, "C_early", "pr", 1, "early note", created_at=_at("10:20")
@@ -218,6 +249,9 @@ def _seed(store: PackratStore, repo_id: int) -> None:
             DiscussionRecord(
                 repo_id, 6, "Opened later", _at("13:00"), created_at=_at("13:00")
             ),
+            DiscussionRecord(
+                repo_id, 7, "Unanswered", _at("13:00"), created_at=_at("09:00")
+            ),
         ]
     )
     store.upsert_commits(
@@ -250,6 +284,38 @@ def _seed(store: PackratStore, repo_id: int) -> None:
                 "CrossReferencedEvent",
                 _at("10:30"),
                 subject=f"{REPO}#1",
+                subject_type="PullRequest",
+            ),
+            # Earlier events ending in `#2` / `#11` that must not stand in for
+            # the post-cutoff E_xref_late link event.
+            TimelineEventRecord(
+                "E_xref_other_repo",
+                repo_id,
+                "issue",
+                11,
+                "CrossReferencedEvent",
+                _at("09:30"),
+                subject="other-org/elsewhere#2",
+                subject_type="PullRequest",
+            ),
+            TimelineEventRecord(
+                "E_label",
+                repo_id,
+                "pr",
+                2,
+                "LabeledEvent",
+                _at("09:45"),
+                subject=f"{REPO}#11",
+                subject_type="Label",
+            ),
+            TimelineEventRecord(
+                "E_xref_late",
+                repo_id,
+                "issue",
+                11,
+                "CrossReferencedEvent",
+                _at("13:00"),
+                subject=f"{REPO}#2",
                 subject_type="PullRequest",
             ),
             TimelineEventRecord(
@@ -287,6 +353,7 @@ def _seed(store: PackratStore, repo_id: int) -> None:
             _chunk("issue", "#issue:10", 10, "retry storm issue", repo_id=repo_id),
             _chunk("issue", "#issue:12", 12, "retry storm late issue", repo_id=repo_id),
             _chunk("pr", "#pr:1", 1, "retry storm fix", repo_id=repo_id),
+            _chunk("pr", "#pr:2", 2, "retry storm feature", repo_id=repo_id),
             _chunk("pr", "#pr:3", 3, "retry storm late pr", repo_id=repo_id),
             _chunk(
                 "comment",
@@ -310,7 +377,28 @@ def _seed(store: PackratStore, repo_id: int) -> None:
                 repo_id=repo_id,
             ),
             _chunk(
+                "review_thread",
+                "#thread:RT_early",
+                1,
+                "retry storm settled",
+                repo_id=repo_id,
+            ),
+            _chunk(
+                "review_thread",
+                "#thread:RT_blank",
+                1,
+                "retry storm legacy",
+                repo_id=repo_id,
+            ),
+            _chunk(
                 "discussion", "#discussion:5", 5, "retry storm answer", repo_id=repo_id
+            ),
+            _chunk(
+                "discussion",
+                "#discussion:7",
+                7,
+                "retry storm unanswered",
+                repo_id=repo_id,
             ),
             _chunk(
                 "commit",
@@ -347,7 +435,11 @@ def _seed(store: PackratStore, repo_id: int) -> None:
 VISIBLE_CHUNKS = {
     f"{REPO}#issue:10",
     f"{REPO}#pr:1",
+    f"{REPO}#pr:2",
     f"{REPO}#comment:C_early",
+    f"{REPO}#thread:RT_early",
+    f"{REPO}#thread:RT_blank",
+    f"{REPO}#discussion:7",
     f"{REPO}@commit:{SHA_OLD[:12]}",
 }
 """Chunks whose whole text existed at `AS_OF`."""
@@ -416,7 +508,7 @@ class SearchAsOfTest(AsOfFixture):
         return {h.chunk_id for h in hits}
 
     def test_default_search_returns_every_chunk(self) -> None:
-        self.assertEqual(len(self._search_ids(SearchFilters())), 11)
+        self.assertEqual(len(self._search_ids(SearchFilters())), 15)
 
     def test_fts_and_vector_hide_chunks_created_after_cutoff(self) -> None:
         for mode in ("fts", "vector"):
@@ -430,6 +522,65 @@ class SearchAsOfTest(AsOfFixture):
         self.assertEqual(self._search_ids(filters), {f"{REPO}#issue:10"})
         closed = SearchFilters(as_of=AS_OF, state="CLOSED", kinds=("issue",))
         self.assertEqual(self._search_ids(closed), set())
+        merged = SearchFilters(as_of=AS_OF, state="MERGED", kinds=("pr",))
+        self.assertEqual(self._search_ids(merged), {f"{REPO}#pr:1"})
+        open_prs = SearchFilters(as_of=AS_OF, state="OPEN", kinds=("pr",))
+        self.assertEqual(self._search_ids(open_prs), {f"{REPO}#pr:2"})
+        merged_now = SearchFilters(state="MERGED", kinds=("pr",))
+        self.assertEqual(self._search_ids(merged_now), {f"{REPO}#pr:1", f"{REPO}#pr:2"})
+
+
+def _duckdb_json(init_file: Path, query: str) -> list[dict[str, Any]]:
+    """Runs `query` through the `duckdb` CLI after `init_file` and returns JSON rows."""
+    res = subprocess.run(
+        [
+            "duckdb",
+            "-batch",
+            "-no-stdin",
+            "-dark-mode",
+            "-json",
+            "-init",
+            str(init_file),
+            "-c",
+            query,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out = res.stdout.strip()
+    return json.loads(out) if out else []
+
+
+@unittest.skipUnless(shutil.which("duckdb"), "duckdb CLI not installed")
+class ShadowSqlQuotingTest(unittest.TestCase):
+    def test_identifiers_with_double_quotes_cannot_break_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "snapshot.sqlite"
+            marker = Path(tmp) / "pwned"
+            evil_table = f"x\"; COPY (SELECT 1) TO '{marker}'; --"
+            evil_col = 'c"; DROP SCHEMA kb CASCADE; --'
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                f'CREATE TABLE "{evil_table.replace(chr(34), chr(34) * 2)}" '
+                f'("{evil_col.replace(chr(34), chr(34) * 2)}" TEXT)'
+            )
+            conn.execute("CREATE TABLE repos (repo_id INTEGER, full_name TEXT)")
+            conn.commit()
+            conn.close()
+            init = Path(tmp) / "init.sql"
+            init.write_text(
+                "INSTALL sqlite; LOAD sqlite;\n"
+                f"ATTACH '{db_path}' AS {AS_OF_SOURCE_ALIAS} (TYPE SQLITE, READ_ONLY);\n"
+                + duckdb_shadow_sql(
+                    AS_OF, {evil_table: [evil_col], "repos": ["repo_id", "full_name"]}
+                ),
+                encoding="utf-8",
+            )
+            q_table = evil_table.replace('"', '""')
+            rows = _duckdb_json(init, f'SELECT COUNT(*) AS n FROM kb."{q_table}"')
+            self.assertEqual(rows, [{"n": 0}])
+            self.assertFalse(marker.exists())
 
 
 @unittest.skipUnless(shutil.which("duckdb"), "duckdb CLI not installed")
@@ -451,25 +602,7 @@ class DuckDbAsOfTest(AsOfFixture):
         )
 
     def _query(self, query: str, *, as_of: bool = True) -> list[dict[str, Any]]:
-        init_file = self.as_of_init if as_of else self.plain_init
-        res = subprocess.run(
-            [
-                "duckdb",
-                "-batch",
-                "-no-stdin",
-                "-dark-mode",
-                "-json",
-                "-init",
-                str(init_file),
-                "-c",
-                query,
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        out = res.stdout.strip()
-        return json.loads(out) if out else []
+        return _duckdb_json(self.as_of_init if as_of else self.plain_init, query)
 
     def _column(self, query: str, *, as_of: bool = True) -> list[Any]:
         return [next(iter(row.values())) for row in self._query(query, as_of=as_of)]
@@ -555,17 +688,22 @@ class DuckDbAsOfTest(AsOfFixture):
         self.assertEqual(self._column("SELECT sha FROM kb.commits"), [SHA_OLD])
         self.assertEqual(self._column("SELECT sha FROM kb.commit_files"), [SHA_OLD])
         self.assertEqual(
-            self._column("SELECT event_id FROM kb.timeline_events"), ["E_xref"]
+            self._column("SELECT event_id FROM kb.timeline_events ORDER BY event_id"),
+            ["E_label", "E_xref", "E_xref_other_repo"],
         )
 
     def test_review_thread_comments_filtered_per_comment(self) -> None:
-        rows = self._query(
-            "SELECT thread_id, body, comments_json, participants_json, is_resolved, "
-            "updated_at FROM v_review_threads"
-        )
-        self.assertEqual(len(rows), 1)
-        row = rows[0]
-        self.assertEqual(row["thread_id"], "RT_old")
+        rows = {
+            row["thread_id"]: row
+            for row in self._query(
+                "SELECT thread_id, body, comments_json, participants_json, "
+                "is_resolved, updated_at FROM v_review_threads"
+            )
+        }
+        self.assertEqual(sorted(rows), ["RT_blank", "RT_early", "RT_old"])
+        self.assertEqual(rows["RT_early"]["body"], "dave: settled before noon")
+        self.assertEqual(rows["RT_blank"]["body"], "erin: legacy note")
+        row = rows["RT_old"]
         self.assertEqual(row["body"], "bob: retry storm here")
         self.assertEqual(
             [c["body"] for c in json.loads(row["comments_json"])], ["retry storm here"]
@@ -576,10 +714,35 @@ class DuckDbAsOfTest(AsOfFixture):
 
     def test_discussion_answer_hidden_when_changed_later(self) -> None:
         rows = self._query(
-            "SELECT number, answer_body, edited_after_as_of FROM kb.discussions"
+            "SELECT number, answer_body, edited_after_as_of FROM kb.discussions ORDER BY number"
         )
         self.assertEqual(
-            rows, [{"number": 5, "answer_body": None, "edited_after_as_of": True}]
+            rows,
+            [
+                {"number": 5, "answer_body": None, "edited_after_as_of": True},
+                {"number": 7, "answer_body": None, "edited_after_as_of": True},
+            ],
+        )
+
+    def test_edited_after_as_of_is_false_without_updated_at(self) -> None:
+        rows = self._query(
+            "SELECT comment_id, updated_at, edited_after_as_of FROM kb.comments"
+        )
+        self.assertEqual(
+            rows,
+            [
+                {
+                    "comment_id": "C_early",
+                    "updated_at": None,
+                    "edited_after_as_of": False,
+                }
+            ],
+        )
+        self.assertEqual(
+            self._column(
+                "SELECT comment_id FROM kb.comments WHERE NOT edited_after_as_of"
+            ),
+            ["C_early"],
         )
 
     def test_issue_pr_links_need_both_items_and_the_linking_event(self) -> None:
@@ -594,11 +757,19 @@ class DuckDbAsOfTest(AsOfFixture):
                 {"issue_number": 11, "pr_number": 2, "link_type": "references"},
             ],
         )
-        all_links = self._column(
-            "SELECT COUNT(*) FROM kb.issue_pr_links WHERE link_type = 'closed_by'",
+        all_links = self._query(
+            "SELECT issue_number, pr_number FROM kb.issue_pr_links "
+            "WHERE link_type IN ('closed_by', 'xref') ORDER BY ALL",
             as_of=False,
         )
-        self.assertEqual(all_links, [1])
+        self.assertEqual(
+            all_links,
+            [
+                {"issue_number": 10, "pr_number": 2},
+                {"issue_number": 11, "pr_number": 1},
+                {"issue_number": 11, "pr_number": 2},
+            ],
+        )
 
     def test_chunks_and_embeddings_join_back_to_sources(self) -> None:
         self.assertEqual(
@@ -637,12 +808,72 @@ class DuckDbAsOfTest(AsOfFixture):
             [{"number": 10, "state": "OPEN"}, {"number": 11, "state": "OPEN"}],
         )
 
+    def test_cli_search_as_of_needs_local_database(self) -> None:
+        err = io.StringIO()
+        missing = self.tmp_dir / "missing" / "repos.sqlite"
+        with mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", err):
+            rc = packrat.main(
+                ["--db", str(missing), "search", "retry", "--as-of", AS_OF]
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("needs a local packrat database", err.getvalue())
+
+    @unittest.skipUnless(CODE_REVIEW_SCRIPTS.is_dir(), "code-review skill not present")
+    def test_code_review_sqlite_rules_match_duckdb_views(self) -> None:
+        """Keeps code-review's SQLite copy of the rules in step with `as_of.py`."""
+        sys.path.insert(0, str(CODE_REVIEW_SCRIPTS))
+        try:
+            import packrat_context
+        finally:
+            sys.path.remove(str(CODE_REVIEW_SCRIPTS))
+        keys = {
+            "issues": ("repo_id", "number"),
+            "pull_requests": ("repo_id", "number"),
+            "pr_files": ("repo_id", "pr_number", "file_path"),
+            "commits": ("repo_id", "sha"),
+            "commit_files": ("repo_id", "sha", "file_path"),
+            "review_threads": ("thread_id",),
+            "issue_pr_links": ("repo_id", "issue_number", "pr_number", "link_type"),
+        }
+        views = packrat_context._as_of_views(AS_OF)
+        self.assertEqual(sorted(views), sorted(keys))
+        conn = sqlite3.connect(f"{self.db_path.as_uri()}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            packrat_context._install_as_of_views(conn, AS_OF)
+            for table, (_where, overrides) in views.items():
+                cols = [*keys[table], *overrides]
+                query = (
+                    f"SELECT {', '.join(cols)} FROM {table} "
+                    f"ORDER BY {', '.join(keys[table])}"
+                )
+                with self.subTest(table=table):
+                    sqlite_rows = [_normalize_row(dict(r)) for r in conn.execute(query)]
+                    duck_rows = [
+                        _normalize_row(r)
+                        for r in self._query(
+                            query.replace(f"FROM {table}", f"FROM kb.{table}")
+                        )
+                    ]
+                    self.assertTrue(sqlite_rows)
+                    self.assertEqual(sqlite_rows, duck_rows)
+        finally:
+            conn.close()
+
     def test_untimed_tables_pass_through(self) -> None:
         self.assertEqual(self._column("SELECT full_name FROM kb.repos"), [REPO])
         self.assertEqual(
             self._column("SELECT file_path FROM v_file_hotspots ORDER BY file_path"),
             ["src/a.py"],
         )
+
+
+def _normalize_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Parses JSON text so both engines' serializations compare equal."""
+    out = dict(row)
+    if out.get("comments_json"):
+        out["comments_json"] = json.loads(out["comments_json"])
+    return out
 
 
 if __name__ == "__main__":

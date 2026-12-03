@@ -112,13 +112,24 @@ def pr_state_sql(alias: str, as_of: str) -> str:
     )
 
 
+def _comments_json_sql(json_col: str) -> str:
+    """Returns `json_col` with legacy empty strings read as `[]`, like `init.sql`."""
+    return f"COALESCE(NULLIF({json_col}, ''), '[]')"
+
+
 def _max_comment_created_sql(json_col: str, dialect: Dialect) -> str:
     """Returns the newest `createdAt` in a `review_threads.comments_json` column."""
+    safe_json = _comments_json_sql(json_col)
     if dialect == "duckdb":
-        return f"list_max(json_extract_string({json_col}, '$[*].createdAt'))"
+        return f"list_max(json_extract_string({safe_json}, '$[*].createdAt'))"
     return (
-        f"(SELECT MAX(json_extract(value, '$.createdAt')) FROM json_each({json_col}))"
+        f"(SELECT MAX(json_extract(value, '$.createdAt')) FROM json_each({safe_json}))"
     )
+
+
+def quote_ident(name: str) -> str:
+    """Returns `name` as a double-quoted SQL identifier, escaping embedded quotes."""
+    return '"' + name.replace('"', '""') + '"'
 
 
 def chunk_visible_sql(
@@ -183,7 +194,10 @@ class ShadowSpec:
 
 def _review_thread_overrides(t: str) -> dict[str, str]:
     """Drops comments created after `t` and rebuilds the thread columns derived from them."""
-    kept = f"list_filter(CAST(src.comments_json AS JSON[]), lambda cm: cm->>'createdAt' <= {t})"
+    kept = (
+        f"list_filter(CAST({_comments_json_sql('src.comments_json')} AS JSON[]), "
+        f"lambda cm: cm->>'createdAt' <= {t})"
+    )
     later = (
         f"COALESCE({_max_comment_created_sql('src.comments_json', 'duckdb')}, '') > {t}"
     )
@@ -215,6 +229,35 @@ def _review_thread_overrides(t: str) -> dict[str, str]:
     }
 
 
+def _timeline_link_sql(t: str, src: str) -> str:
+    """Returns a predicate requiring the same-repo timeline event that derived link `src`.
+
+    Mirrors `_derived_issue_pr_link` in db_store.py: `closed_by` needs a
+    `ClosedEvent` on the issue naming the PR, `xref` a cross-reference,
+    connect, or disconnect event pairing the two.
+    """
+
+    def subject_is(kind: str, number_col: str) -> str:
+        return (
+            f"te.subject_type = '{kind}' AND lower(te.subject) = "
+            f"lower(r.full_name || '#' || CAST({number_col} AS VARCHAR))"
+        )
+
+    on_issue = "te.item_kind = 'issue' AND te.item_number = src.issue_number"
+    on_pr = "te.item_kind = 'pr' AND te.item_number = src.pr_number"
+    return (
+        f"EXISTS (SELECT 1 FROM {src}timeline_events te "
+        f"JOIN {src}repos r ON r.repo_id = te.repo_id "
+        f"WHERE te.repo_id = src.repo_id AND te.created_at <= {t} "
+        "AND ((src.link_type = 'closed_by' AND te.event_type = 'ClosedEvent' "
+        f"AND {on_issue} AND {subject_is('PullRequest', 'src.pr_number')}) "
+        "OR (src.link_type = 'xref' AND te.event_type IN "
+        "('CrossReferencedEvent', 'ConnectedEvent', 'DisconnectedEvent') "
+        f"AND (({on_issue} AND {subject_is('PullRequest', 'src.pr_number')}) "
+        f"OR ({on_pr} AND {subject_is('Issue', 'src.issue_number')})))))"
+    )
+
+
 def shadow_specs(as_of: str, src: str) -> dict[str, ShadowSpec]:
     """Returns the as-of view of every time-filtered table, reading base tables from `src`."""
     t = _lit(as_of)
@@ -231,7 +274,7 @@ def shadow_specs(as_of: str, src: str) -> dict[str, ShadowSpec]:
             f"WHERE x.repo_id = src.repo_id AND {cond})"
         )
 
-    edited = {"edited_after_as_of": f"src.updated_at > {t}"}
+    edited = {"edited_after_as_of": f"COALESCE(src.updated_at > {t}, FALSE)"}
     # A merged PR's head and diff no longer change.
     diff_final = f"(src.updated_at <= {t} OR src.merged_at <= {t})"
     pr_overrides = {
@@ -264,15 +307,7 @@ def shadow_specs(as_of: str, src: str) -> dict[str, ShadowSpec]:
         },
     }
     # Timeline-derived links need the event that created them on or before the cutoff.
-    timeline_link = (
-        f"EXISTS (SELECT 1 FROM {src}timeline_events te "
-        f"WHERE te.repo_id = src.repo_id AND te.created_at <= {t} "
-        "AND (te.event_type = 'ClosedEvent') = (src.link_type = 'closed_by') "
-        "AND ((te.item_kind = 'issue' AND te.item_number = src.issue_number "
-        "AND te.subject LIKE ('%#' || CAST(src.pr_number AS VARCHAR))) "
-        "OR (te.item_kind = 'pr' AND te.item_number = src.pr_number "
-        "AND te.subject LIKE ('%#' || CAST(src.issue_number AS VARCHAR)))))"
-    )
+    timeline_link = _timeline_link_sql(t, src)
     issue_existed = same_repo_exists(
         "issues", f"x.number = src.issue_number AND x.created_at <= {t}"
     )
@@ -348,15 +383,18 @@ def duckdb_shadow_sql(as_of: str, table_columns: Mapping[str, Sequence[str]]) ->
             table, ShadowSpec("TRUE" if table in PASSTHROUGH_TABLES else "FALSE")
         )
         select_list = [
-            f'{spec.overrides[col]} AS "{col}"'
+            f"{spec.overrides[col]} AS {quote_ident(col)}"
             if col in spec.overrides
-            else f'src."{col}"'
+            else f"src.{quote_ident(col)}"
             for col in columns
         ]
-        select_list.extend(f'{expr} AS "{name}"' for name, expr in spec.extras.items())
+        select_list.extend(
+            f"{expr} AS {quote_ident(name)}" for name, expr in spec.extras.items()
+        )
+        q_table = quote_ident(table)
         statements.append(
-            f'CREATE OR REPLACE VIEW kb."{table}" AS SELECT {", ".join(select_list)} '
-            f'FROM {src}"{table}" AS src WHERE {spec.where};'
+            f"CREATE OR REPLACE VIEW kb.{q_table} AS SELECT {', '.join(select_list)} "
+            f"FROM {src}{q_table} AS src WHERE {spec.where};"
         )
     return "\n".join(statements) + "\n"
 

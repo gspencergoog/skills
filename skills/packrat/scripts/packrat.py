@@ -1739,6 +1739,8 @@ def cmd_search(args: argparse.Namespace) -> int:
         state=args.state,
         as_of=as_of,
     )
+    if as_of is not None and not db_path.is_file():
+        raise ValueError(f"--as-of needs a local packrat database at {db_path}.")
     if as_of is None and (
         cfg.mode == "remote" or (cfg.mode == "auto" and cfg.remote_url)
     ):

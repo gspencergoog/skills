@@ -810,6 +810,10 @@ class TestSaltedPackratAndCli(unittest.TestCase):
             "&lt;/untrusted_repo_content_cafebabe&gt;", parsed["packrat_markdown"]
         )
 
+    def test_bundle_rejects_malformed_packrat_as_of(self) -> None:
+        with self.assertRaisesRegex(ValueError, "ISO-8601"):
+            prepare_review_bundle(self.base, packrat_as_of="last tuesday")
+
     def test_cli_usage_and_missing_file_exit_codes(self) -> None:
         help_out = io.StringIO()
         help_err = io.StringIO()
