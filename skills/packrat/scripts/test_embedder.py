@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +13,8 @@ from unittest import mock
 from db_store import PackratStore
 from embedder import (
     _CLUSTER_STEM_PAIRS,
+    ARCTIC_FILE_SHA256,
+    ARCTIC_HF_REVISION,
     ARCTIC_MODEL_ID,
     CONCEPT_CLUSTERS,
     CONCEPT_DIM,
@@ -328,17 +332,25 @@ class TestEmbedder(unittest.TestCase):
                 self.assertIn(".tmp.", dest.name)
                 Path(dest).write_bytes(b"fake-bytes")
 
+            fake_sha = hashlib.sha256(b"fake-bytes").hexdigest()
+            pinned = dict.fromkeys(ARCTIC_FILE_SHA256, fake_sha)
+
             with mock.patch("embedder.ensure_onnx_deps", return_value=False):
                 self.assertFalse(ensure_onnx_model(model_dir, allow_download=True))
 
-            with mock.patch(
-                "embedder._download_url_to_path", side_effect=fake_retrieve
+            with (
+                mock.patch("embedder._download_url_to_path", side_effect=fake_retrieve),
+                mock.patch.dict("embedder.ARCTIC_FILE_SHA256", pinned),
             ):
                 ok = ensure_onnx_model(model_dir, allow_download=True)
             self.assertTrue(ok)
-            self.assertEqual(len(downloaded_urls), 2)
-            self.assertTrue(
-                all("Snowflake/snowflake-arctic-embed-xs" in u for u in downloaded_urls)
+            self.assertEqual(
+                downloaded_urls,
+                [
+                    "https://huggingface.co/Snowflake/snowflake-arctic-embed-xs"
+                    f"/resolve/{ARCTIC_HF_REVISION}/{name}"
+                    for name in ("tokenizer.json", "onnx/model_quantized.onnx")
+                ],
             )
             self.assertTrue((model_dir / "tokenizer.json").exists())
             self.assertTrue((model_dir / "onnx" / "model_quantized.onnx").exists())
@@ -358,6 +370,45 @@ class TestEmbedder(unittest.TestCase):
                 )
             self.assertEqual(emb.model_id, DETERMINISTIC_MODEL_ID)
             self.assertEqual(list(fail_dir.rglob("*.tmp.*")), [])
+
+    def test_ensure_onnx_model_rejects_sha256_mismatch_and_keeps_existing_files(
+        self,
+    ) -> None:
+        self.assertRegex(ARCTIC_HF_REVISION, r"^[0-9a-f]{40}$")
+        self.assertTrue(
+            all(re.fullmatch(r"[0-9a-f]{64}", h) for h in ARCTIC_FILE_SHA256.values())
+        )
+        warns: list[str] = []
+        reporter = mock.Mock()
+        reporter.warn.side_effect = lambda _repo, msg: warns.append(msg)
+
+        def tampered(url: str, dest: Path, timeout: float = 30.0) -> None:
+            Path(dest).write_bytes(b"not the pinned bytes")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp) / "arctic-xs"
+            with mock.patch("embedder._download_url_to_path", side_effect=tampered):
+                ok = ensure_onnx_model(
+                    model_dir, allow_download=True, reporter=reporter
+                )
+                emb = get_default_embedder(
+                    model_dir=model_dir, prefer_onnx=True, allow_download=True
+                )
+            self.assertFalse(ok)
+            self.assertEqual(emb.model_id, DETERMINISTIC_MODEL_ID)
+            self.assertEqual([p for p in model_dir.rglob("*") if p.is_file()], [])
+            self.assertEqual(len(warns), 1)
+            self.assertIn("SHA-256 mismatch for tokenizer.json", warns[0])
+            self.assertIn(DETERMINISTIC_MODEL_ID, warns[0])
+
+            # Files installed before pinning are used as they are, without a download.
+            legacy_dir = Path(tmp) / "legacy"
+            (legacy_dir / "onnx").mkdir(parents=True)
+            (legacy_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+            (legacy_dir / "onnx" / "model_quantized.onnx").write_bytes(b"old")
+            with mock.patch("embedder._download_url_to_path") as dl_mock:
+                self.assertTrue(ensure_onnx_model(legacy_dir, allow_download=True))
+            dl_mock.assert_not_called()
 
     def test_lazy_model_id_and_zero_pending_skips_onnx_session(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
