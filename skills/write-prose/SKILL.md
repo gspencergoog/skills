@@ -105,6 +105,8 @@ When the user asks to review, audit, or critique an existing document, PR descri
    python3 ./scripts/analyze_prose.py <path-to-file | -> [--threshold 5] [--engine auto|stdlib|spacy] [--profile general|technical]
    ```
 
+   Exits `0` when no non-advisory violations are found and `1` on errors or violations.
+
 2. Inspect runtime capabilities and output metrics:
 
    - Check `summary.capabilities` to see which NLP backend ran (`stdlib` vs `spacy`) and whether optional packages (`wordfreq`, `spacy`, `en_core_web_sm`) were missing.

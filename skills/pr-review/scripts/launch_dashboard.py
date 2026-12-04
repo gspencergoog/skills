@@ -31,6 +31,7 @@ from dashboard_net import (
 )
 from diff_parser import (
     _clean_overview_text,
+    _normalize_file_path,
     _strip_file_links,
     normalize_findings_payload,
 )
@@ -122,6 +123,8 @@ def _normalize_finding(finding: dict) -> dict:
     item = dict(finding)
     # Every finding starts approved in the dashboard; the user unchecks any to omit.
     item["approved"] = True
+    if item.get("file_path"):
+        item["file_path"] = _normalize_file_path(str(item["file_path"]))
     description = _strip_file_links((item.get("description") or "").strip())
     comment = _strip_file_links(
         (item.get("draft_comment") or item.get("comment_body") or "").strip()

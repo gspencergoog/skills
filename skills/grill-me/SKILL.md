@@ -4,7 +4,7 @@ description: >-
   Runs a focused alignment session before work continues: finds unverified
   assumptions, API or schema details that need tuning, architectural forks,
   scope and edge-case triage, state-machine failure modes, and rollout ordering,
-  then asks about them through genui surfaces when the a2ui-pane plugin is
+  then asks about them through sideshow surfaces when the sideshow plugin is
   installed or the host's question tool otherwise. Use when returning to a task
   after a break, when a task feels stalled or misaligned, before a costly
   architectural pivot, before transitioning to /plan, or when the user runs
@@ -14,7 +14,7 @@ description: >-
 
 # Grill-Me
 
-`grill-me` runs a focused alignment session. It decides *what* to ask and *which shape* the question has; the `genui` skill (shipped by the `a2ui-pane` plugin) decides how to draw it. Read `genui` before rendering.
+`grill-me` runs a focused alignment session. It decides *what* to ask and *which shape* the question has; the `sideshow` skill (shipped by the `sideshow` plugin) decides how to draw it. Read `sideshow` before rendering.
 
 ## 1. Identify the blind spots
 
@@ -35,9 +35,9 @@ Scale the visual weight of the surface to the complexity of each question.
 
 ### Single-shape batches and specialized workflows
 
-Use a named `genui` template when every item in the turn shares one uniform shape:
+Use a named `sideshow` template when every item in the turn shares one uniform shape:
 
-| Shape of the decision | `genui` template | Surface |
+| Shape of the decision | `sideshow` template | Surface |
 | :--- | :--- | :--- |
 | Confirm 2 to 5 inferred facts by exception | `assumption_ledger` | inline |
 | Batch of short decisions with per-item options (Yes/No/Defer or named choices) | `decision_batch` | inline (<=3 items) or pane (>=4) |
@@ -58,7 +58,7 @@ Templates and bespoke A2UI Express (`dsl` without `template`) are co-equal peers
 | **Tier 2: Consequence-Aware Decision** (`ConsequenceCard`) | Choices between 2 to 5 named alternatives with downstream blast radius (API contracts, cross-SDK parity, test churn, migration cost). | Header row with semantic impact `Badge`, `ChoiceCards($/q2/options, $/q2/choice)` with `{value, label, description, badge?, tone?}` cards plus a quiet `{value: "defer", label: "Defer", quiet: true}` option (use `"multipleSelection"` when options can combine), and a `Collapsible("Affected files & blast radius", Text(trace, "caption"), summary)` disclosure. |
 | **Tier 3: Complex Architectural Fork** (`ForkCards` / `CriteriaTable` / `ParameterTuner`) | Competing strategies with multi-dimensional tradeoffs, orthogonal axes, live layout previews, or tunable numeric parameters. | Vertically stacked option `Card`s (`Column(_template($/q3/options, ...), _, "stretch")`), a dense `Table` with `kind: "badge"` cells, `Tabs` layout previews, or `Slider` + `CheckBox` controls above `"multipleSelection"` or per-axis `ChoicePicker` chips (use a 1-by-1 `Stepper` pane deck when >4 deep forks exist). |
 
-End the worksheet with a single shared `TextField("Overall notes or overrides", $/notes)` and one primary `Button(Text("Submit Decisions"), "primary", Event("submit_alignment", ...))`. Copy-pasteable Express block recipes are in `genui`'s `references/templates.md`.
+End the worksheet with a single shared `TextField("Overall notes or overrides", $/notes)` and one primary `Button(Text("Submit Decisions"), "primary", Event("submit_alignment", ...))`. Copy-pasteable Express block recipes are in `sideshow`'s `references/templates.md`.
 
 ## 3. Prepare the context and defaults
 
@@ -70,8 +70,8 @@ End the worksheet with a single shared `TextField("Overall notes or overrides", 
 
 ## 4. Render
 
-- With the plugin: follow `genui`. Call `a2ui_instructions` once per session, then `render_a2ui({ conversationId, template, surfaceId, mode, dsl })` with your own conversation ID. After a pane render include `[A2UI Pane](sidecar://a2ui-pane/a2ui-pane/)` in the reply; after an inline render include the `<agent-embed>` tag. End the turn and wait.
-- Without the plugin (`render_a2ui` is neither a native tool nor a lazily loaded MCP tool of the `a2ui-pane` server reachable through `call_mcp_tool`): present the same questions in one batch using your host's interactive question tool (`ask_question` in Jetski/Antigravity, `AskUserQuestion` in Claude Code) or as a numbered list in chat (ending your turn to wait for a reply). Put thought into selecting the recommended option, list it first with `(Recommended)`, add a `"Let's come back to this"` option, and put the consequence text in the chat message as a short table.
+- With the plugin: follow `sideshow`. Call `sideshow_instructions` once per session, then `render_sideshow({ conversationId, template, surfaceId, mode, dsl })` with your own conversation ID. After a pane render include `[Sideshow](sidecar://sideshow/sideshow/)` in the reply; after an inline render include the `<agent-embed>` tag. End the turn and wait.
+- Without the plugin (`render_sideshow` is neither a native tool nor a lazily loaded MCP tool of the `sideshow` server reachable through `call_mcp_tool`): present the same questions in one batch using your host's interactive question tool (`ask_question` in Jetski/Antigravity, `AskUserQuestion` in Claude Code) or as a numbered list in chat (ending your turn to wait for a reply). Put thought into selecting the recommended option, list it first with `(Recommended)`, add a `"Let's come back to this"` option, and put the consequence text in the chat message as a short table.
 
 ## 5. Handle the answer
 

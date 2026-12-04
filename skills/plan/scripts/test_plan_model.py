@@ -482,7 +482,7 @@ class ShellSegmentTest(unittest.TestCase):
         )
 
     def test_split_shell_segments_strips_env_prefix_and_handles_nested_cd(self):
-        cmd = "cd sub && cd nested && A2UI_PANE_PYTHON=~/venv/bin/python3 python3 -m unittest"
+        cmd = "cd sub && cd nested && SIDESHOW_PYTHON=~/venv/bin/python3 python3 -m unittest"
         segments = split_shell_segments(cmd)
         self.assertEqual(
             segments,

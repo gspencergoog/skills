@@ -477,6 +477,8 @@ def build_raw_pr(
         "headRefOid": _row_get(live, "head_sha"),
         "headRefName": _row_get(live, "head_ref"),
         "baseRefName": _row_get(live, "base_ref"),
+        "additions": _row_get(live, "additions"),
+        "deletions": _row_get(live, "deletions"),
         "mergeable": _row_get(live, "mergeable"),
         "mergeStateStatus": _row_get(live, "merge_state_status"),
         "reviewDecision": _row_get(live, "review_decision"),

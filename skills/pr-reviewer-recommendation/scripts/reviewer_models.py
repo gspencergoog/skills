@@ -40,6 +40,7 @@ KNOWN_BOT_LOGINS: frozenset[str] = frozenset(
         "renovate-bot",
         "github-actions",
         "copilot-pull-request-reviewer",
+        "gemini-code-assist",
         "noreply",
     }
 )
@@ -88,7 +89,9 @@ def normalize_scope_path(scope_path: str, is_directory: bool) -> str:
             raise ValueError(f"Invalid directory scope_path: {scope_path!r}")
         return cleaned
     if cleaned.endswith(("/", "/*")):
-        raise ValueError(f"File scope_path must not end with '/' or '/*': {scope_path!r}")
+        raise ValueError(
+            f"File scope_path must not end with '/' or '/*': {scope_path!r}"
+        )
     return cleaned
 
 
@@ -121,7 +124,9 @@ class BlameLineTouch:
     line_count: int
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "file_path", normalize_scope_path(self.file_path, False))
+        object.__setattr__(
+            self, "file_path", normalize_scope_path(self.file_path, False)
+        )
 
 
 @dataclass(frozen=True)
@@ -288,7 +293,9 @@ def is_bot_identity(login_or_email: str) -> bool:
     if "[bot]" in cleaned or cleaned in KNOWN_BOT_EMAILS:
         return True
     candidate = (
-        _extract_email_candidate_handle(cleaned) if "@" in cleaned else cleaned.removeprefix("app/")
+        _extract_email_candidate_handle(cleaned)
+        if "@" in cleaned
+        else cleaned.removeprefix("app/")
     )
     return candidate in KNOWN_BOT_LOGINS
 
@@ -394,7 +401,9 @@ class IdentityResolver:
         self._excluded_norms: set[str] = set()
 
         self._load_known_logins(packrat_result, known_logins, collaborator_logins)
-        self._load_identity_maps(packrat_result, sha_to_login, email_to_login, name_to_login)
+        self._load_identity_maps(
+            packrat_result, sha_to_login, email_to_login, name_to_login
+        )
         self._known_by_norm = _index_unambiguous_norms(self._known_by_lower.values())
 
         if packrat_result and packrat_result.target_pr_author:
@@ -520,7 +529,9 @@ class IdentityResolver:
         email_lower = email.strip().lower()
         self._excluded_emails.add(email_lower)
         self._excluded_keys.add(f"git:{email_lower}")
-        mapped = self._email_to_login.get(email_lower) or parse_github_noreply_login(email_lower)
+        mapped = self._email_to_login.get(email_lower) or parse_github_noreply_login(
+            email_lower
+        )
         if mapped:
             self._excluded_keys.add(mapped.lower())
             self._excluded_norms.add(normalize_handle(mapped))
@@ -538,14 +549,18 @@ class IdentityResolver:
             return None
         return self._canonicalize_login(cleaned)
 
-    def _record_metadata(self, canonical_key: str, clean_email: str, clean_name: str) -> None:
+    def _record_metadata(
+        self, canonical_key: str, clean_email: str, clean_name: str
+    ) -> None:
         """Tracks observed git emails and display names for ``canonical_key``."""
         if clean_email:
             self._observed_emails.setdefault(canonical_key, set()).add(clean_email)
         if clean_name:
             self._observed_names.setdefault(canonical_key, set()).add(clean_name)
 
-    def _match_packrat_maps(self, sha_lower: str, email_lower: str, clean_name: str) -> str | None:
+    def _match_packrat_maps(
+        self, sha_lower: str, email_lower: str, clean_name: str
+    ) -> str | None:
         """Step 1: Checks unambiguous SHA, email, and multi-token name maps."""
         if sha_lower and sha_lower in self._sha_to_login:
             return self._sha_to_login[sha_lower]
@@ -752,7 +767,9 @@ class IdentityResolver:
         if is_bot_identity(cleaned) or cleaned.lower() in self._excluded_keys:
             return True
         norm = normalize_handle(cleaned)
-        return bool(norm and is_multi_token_name(cleaned) and norm in self._excluded_norms)
+        return bool(
+            norm and is_multi_token_name(cleaned) and norm in self._excluded_norms
+        )
 
     def is_excluded(
         self,

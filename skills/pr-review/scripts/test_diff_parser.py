@@ -536,6 +536,51 @@ await client.send();
             "Check `node.properties` in `gen.mjs` before spreading.",
         )
 
+    def test_normalize_file_path_strips_markdown_and_file_links_and_tags_in_diff(self):
+        from diff_parser import DiffHunk, _normalize_file_path, tag_findings_with_hunk_status
+
+        self.assertEqual(
+            _normalize_file_path(
+                "[vertex_embedder.py](file:///tmp/pr-review-kaqt06gp/skills/packrat/scripts/vertex_embedder.py)"
+            ),
+            "skills/packrat/scripts/vertex_embedder.py",
+        )
+        self.assertEqual(
+            _normalize_file_path(
+                "[skills/packrat/scripts/vertex_embedder.py](https://github.com/o/r/blob/abc/skills/packrat/scripts/vertex_embedder.py#L248)"
+            ),
+            "skills/packrat/scripts/vertex_embedder.py",
+        )
+
+        hunks = {
+            "skills/packrat/scripts/vertex_embedder.py": [
+                DiffHunk(
+                    file_path="skills/packrat/scripts/vertex_embedder.py",
+                    old_start=245,
+                    old_count=5,
+                    new_start=245,
+                    new_count=10,
+                    header="@@ -245,5 +245,10 @@",
+                )
+            ]
+        }
+        findings = [
+            {
+                "id": "M1",
+                "file_path": "[vertex_embedder.py](file:///tmp/pr-review-kaqt06gp/skills/packrat/scripts/vertex_embedder.py)",
+                "line_start": 248,
+                "line_end": 248,
+                "severity": "medium",
+                "description": "Test",
+            }
+        ]
+        tagged = tag_findings_with_hunk_status(findings, hunks)
+        self.assertEqual(
+            tagged[0]["file_path"],
+            "skills/packrat/scripts/vertex_embedder.py",
+        )
+        self.assertTrue(tagged[0]["is_diff_hunk"])
+
 
 if __name__ == "__main__":
     unittest.main()

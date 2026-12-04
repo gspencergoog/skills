@@ -82,10 +82,10 @@ conn.execute("PRAGMA busy_timeout = 2000")
 
 
 class LintDesignReviewTests(unittest.TestCase):
-    """Tests structural validation, severity caps, prose gates, and genui JSON export."""
+    """Tests structural validation, severity caps, prose gates, and sideshow JSON export."""
 
     def test_valid_report_passes_and_exports_numeric_only_scorecard(self) -> None:
-        """Validates a full report with N/A principle and checks genui JSON contract."""
+        """Validates a full report with N/A principle and checks sideshow JSON contract."""
         parsed = ldr.parse_design_review(VALID_REPORT_WITH_NA)
         violations = ldr.check_design_review(parsed)
         self.assertEqual(violations, [])

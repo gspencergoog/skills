@@ -14,6 +14,7 @@ CREATE TABLE v_pr_live (
   title TEXT, url TEXT, state TEXT, is_draft INTEGER, author TEXT, author_type TEXT,
   base_ref TEXT, head_ref TEXT, head_sha TEXT, head_committed_date TEXT, head_repo_owner TEXT,
   is_cross_repository INTEGER, mergeable TEXT, merge_state_status TEXT, review_decision TEXT,
+  additions INTEGER, deletions INTEGER,
   auto_merge_enabled_at TEXT, created_at TEXT, updated_at TEXT, merged_at TEXT, closed_at TEXT,
   live_fetched_at TEXT, rollup_state TEXT, rollup_total INTEGER, rollup_fetched_at TEXT
 );

@@ -12,9 +12,10 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 
 @dataclass
@@ -275,6 +276,63 @@ INTERNAL_SUMMARY_RE = re.compile(
 )
 
 FILE_LINK_RE = re.compile(r"\[([^\]]+)\]\(file://[^)\s]+\)")
+MARKDOWN_LINK_EXACT_RE = re.compile(r"^\[([^\]]+)\]\(([^)\s]+)\)$")
+TEMP_REVIEW_CHECKOUT_RE = re.compile(r"^.*/pr-review-[^/]+/(.+)$")
+
+
+def _extract_repo_relative_path(
+    fs_path: str,
+    repo_dir: Optional[str] = None,
+    known_paths: Optional[Iterable[str]] = None,
+) -> Optional[str]:
+    """Converts a local filesystem path into a repo-relative POSIX path when possible."""
+    if repo_dir:
+        try:
+            root = os.path.realpath(repo_dir)
+            candidate = os.path.realpath(fs_path)
+            if os.path.commonpath([root, candidate]) == root:
+                rel = os.path.relpath(candidate, root).replace(os.sep, "/")
+                if rel != ".":
+                    return rel
+        except ValueError:
+            pass
+    temp_match = TEMP_REVIEW_CHECKOUT_RE.match(fs_path)
+    if temp_match:
+        return temp_match.group(1).removeprefix("./")
+    if known_paths:
+        normalized_fs = fs_path.replace("\\", "/")
+        matches = [
+            kp for kp in known_paths if normalized_fs.endswith("/" + kp.removeprefix("./"))
+        ]
+        if len(matches) == 1:
+            return matches[0].removeprefix("./")
+    return None
+
+
+def _normalize_file_path(
+    raw: str,
+    repo_dir: Optional[str] = None,
+    known_paths: Optional[Iterable[str]] = None,
+) -> str:
+    """Extracts a clean repo-relative file path from plain text or a Markdown/file:// link."""
+    text = raw.strip().strip("`").strip()
+    if not text:
+        return ""
+    match = MARKDOWN_LINK_EXACT_RE.match(text)
+    if match:
+        label = match.group(1).strip().strip("`").strip()
+        target = match.group(2).strip()
+        if target.startswith("file://"):
+            fs_path = urllib.parse.unquote(target[len("file://") :].split("#", 1)[0])
+            rel = _extract_repo_relative_path(fs_path, repo_dir, known_paths)
+            if rel:
+                return rel
+        return label.removeprefix("./")
+    if text.startswith("file://"):
+        fs_path = urllib.parse.unquote(text[len("file://") :].split("#", 1)[0])
+        rel = _extract_repo_relative_path(fs_path, repo_dir, known_paths)
+        return (rel or fs_path).removeprefix("./")
+    return text.removeprefix("./")
 
 
 def _strip_file_links(text: str) -> str:
@@ -305,13 +363,15 @@ def normalize_finding_entry(
     index: int,
     force_out_of_diff: bool = False,
     default_severity: str = "medium",
+    repo_dir: Optional[str] = None,
+    known_paths: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
     """Normalizes a single finding dictionary from canonical or alias keys."""
     item = dict(raw)
-    file_path = (
-        str(item.get("file_path") or item.get("file") or item.get("path") or "")
-        .strip()
-        .removeprefix("./")
+    file_path = _normalize_file_path(
+        str(item.get("file_path") or item.get("file") or item.get("path") or ""),
+        repo_dir=repo_dir,
+        known_paths=known_paths,
     )
 
     raw_start = (
@@ -465,7 +525,12 @@ def tag_findings_with_hunk_status(
     """
     resolved_dir = resolve_repo_dir(repo_dir)
     for i, raw_finding in enumerate(findings):
-        normalized = normalize_finding_entry(raw_finding, i + 1)
+        normalized = normalize_finding_entry(
+            raw_finding,
+            i + 1,
+            repo_dir=resolved_dir,
+            known_paths=hunks_by_file.keys(),
+        )
         raw_finding.update(normalized)
         file_path = raw_finding["file_path"]
         start_line = raw_finding["line_start"]

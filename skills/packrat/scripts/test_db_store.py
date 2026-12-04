@@ -1740,6 +1740,29 @@ class TestLiveStore(unittest.TestCase):
         ]["body"]
         self.assertEqual(body, "second")
 
+    def test_pr_line_stats_change_detection(self) -> None:
+        self.store.upsert_pr_live(self._pr(additions=10, deletions=2), now=T0)
+        self.assertEqual(
+            self.store.upsert_pr_live(self._pr(additions=10, deletions=2), now=T0), []
+        )
+        self.assertEqual(
+            self.store.upsert_pr_live(self._pr(additions=25, deletions=2), now=T0),
+            ["additions"],
+        )
+        self.assertEqual(
+            self.store.upsert_pr_live(self._pr(additions=25, deletions=9), now=T0),
+            ["deletions"],
+        )
+        # Omitted (None) values preserve stored counts and report no change.
+        self.assertEqual(
+            self.store.upsert_pr_live(self._pr(additions=None, deletions=None), now=T0),
+            [],
+        )
+        row = self._view(
+            "SELECT additions, deletions FROM v_pr_live WHERE item_key = ?", self.key
+        )[0]
+        self.assertEqual((row["additions"], row["deletions"]), (25, 9))
+
     def test_same_named_check_runs_are_kept_separately(self) -> None:
         self.store.upsert_pr_live(self._pr(), now=T0)
         runs = [

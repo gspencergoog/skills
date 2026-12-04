@@ -318,7 +318,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--actionable-only",
         action="store_true",
-        help="Update state and the A2UI pane in place on passive events; exit 0 only on actionable events.",
+        help="Update state and the Sideshow pane in place on passive events; exit 0 only on actionable events.",
     )
     parser.add_argument(
         "--until",
@@ -371,7 +371,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--no-a2ui",
         action="store_true",
-        help="Disable writing board.a2ui and updating the A2UI Pane conversation store.",
+        help="Disable writing board.a2ui and updating the Sideshow conversation store.",
     )
     parser.add_argument(
         "--a2ui-file",
@@ -379,11 +379,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--conversation-id",
-        help="Target Jetski conversation ID for direct A2UI Pane JSONL store updates.",
+        help="Target Jetski conversation ID for direct Sideshow JSONL store updates.",
     )
     parser.add_argument(
         "--a2ui-store-dir",
-        help="Override the a2ui-pane plugin data directory.",
+        help="Override the sideshow plugin data directory.",
     )
     parser.add_argument(
         "--log", help="Append each emitted JSON payload to this JSONL file."

@@ -21,7 +21,7 @@ ______________________________________________________________________
 
 ## Procedural Workflow Summary
 
-Execute these 5 phases sequentially. When the `a2ui-pane` plugin is available (`render_a2ui` is reachable as a native or lazy MCP tool), read the `genui` skill and render a `progress_board` surface (`mode: "pane"`, `surfaceId: "ship-it-progress"`) at the start of Phase 1, updating its status rows (`$/items = [...]`) at each phase transition; skip silently when `a2ui-pane` is not installed:
+Execute these 5 phases sequentially. When the `sideshow` plugin is available (`render_sideshow` is reachable as a native or lazy MCP tool), read the `sideshow` skill and render a `progress_board` surface (`mode: "pane"`, `surfaceId: "ship-it-progress"`) at the start of Phase 1, updating its status rows (`$/items = [...]`) at each phase transition; skip silently when `sideshow` is not installed:
 
 1. **Phase 1: PR Segmentation & Stacking Analysis** (Pre-flight git status check, diff scope analysis, and stacked worktree proposals)
 2. **Phase 2: Per-Branch Static Analysis & Test Audit** (Linter/analyzer gate, 90%+ coverage enforcement, and test quality audit)
@@ -46,7 +46,7 @@ ______________________________________________________________________
    - Refer to [pr_segmentation.md](references/pr_segmentation.md) for criteria and stacking plan rules.
    - Generate a **PR Stacking Plan Proposal** artifact (`pr_stacking_plan.md`) outlining stacked branches, dedicated `git worktree` locations, and commands.
    - Present the proposed stacking plan to the user using the `grill-me` skill for alignment before executing worktree creation.
-   - When tracking stacked PRs and the `a2ui-pane` plugin is available, read the `genui` skill and render a `stack_board` surface in the pane (`surfaceId: "stack-board"`). Push live row updates using data-only lines (`$/items/N/state`, `$/items/N/tone`, `$/items/N/ci`, `$/items/N/ciTone`, and `$/items/N/step`) as branches advance through static analysis, review, and CI.
+   - When tracking stacked PRs and the `sideshow` plugin is available, read the `sideshow` skill and render a `stack_board` surface in the pane (`surfaceId: "stack-board"`). Push live row updates using data-only lines (`$/items/N/state`, `$/items/N/tone`, `$/items/N/ci`, `$/items/N/ciTone`, and `$/items/N/step`) as branches advance through static analysis, review, and CI.
 4. **If single PR is sufficient**: Proceed directly to Phase 2 on the current branch.
 
 ______________________________________________________________________
@@ -89,7 +89,7 @@ Execute iterative review passes on the current branch/worktree:
    - **Pin focus themes**: On pass 1, let `code-review` run its focus triage (Step 2d). Record the theme ids it chose from the Summary flags line (`--focus <id>`), and pass the same `--focus <id>` flags (or `--no-focus` when none were chosen) on every later pass, so the theme set does not change between passes and triage runs once.
    - Parse findings (`critical`, `high`, `medium`, and `low`); Questions are answered, not fixed, and do not block homeostasis.
    - Apply fixes, run unit tests, and commit changes (`git commit -m "fix(review): address review comments"`).
-   - **Oscillation Detection**: If a finding touches lines previously modified in a prior review iteration, present the conflicting recommendations to the user via `consequence_cards` in `genui` (when `a2ui-pane` is available) or via your interactive question tool / chat prompt (waiting for their reply).
+   - **Oscillation Detection**: If a finding touches lines previously modified in a prior review iteration, present the conflicting recommendations to the user via `consequence_cards` in `sideshow` (when available) or via your interactive question tool / chat prompt (waiting for their reply).
    - **Homeostasis Reached**: Stop looping when a review pass yields zero `critical`/`high`/`medium`/`low` findings (Questions do not count, or after max 5 iterations). **Terminate any active swarm workers (`swarm{action: "kill", name: "rev-a"}` / `"rev-b"`) and subagents (`manage_subagents` with Action `'kill_all'`)** before proceeding to Phase 4 (Documentation Sync).
 
 ______________________________________________________________________
@@ -123,10 +123,10 @@ ______________________________________________________________________
 
 Refer to [post_pr_creation.md](references/post_pr_creation.md) for detailed execution steps:
 
-1. **Prompt User for Draft Submission Approval**: Present the generated PR description and request explicit permission to create the Draft PR on GitHub by rendering an inline `confirm_gate` via `genui` (when `a2ui-pane` is available) or prompting via your interactive question tool / chat (waiting for approval).
+1. **Prompt User for Draft Submission Approval**: Present the generated PR description and request explicit permission to create the Draft PR on GitHub by rendering an inline `confirm_gate` via `sideshow` (when available) or prompting via your interactive question tool / chat (waiting for approval).
 2. **Submit Draft PR**: Upon approval, push branch and run `gh pr create --draft` (following `gh-cli` skill).
 3. **5-Minute CI & Feedback Schedule**: Set a 5-minute schedule timer (`schedule` tool) to monitor CI status (`gh pr checks`) and review comments (`analyze-github-pr` script).
 4. **Feedback Resolution Selection**: If CI fails or review comments exist, prompt the user (using your interactive question tool if available, or in chat and waiting for their reply, listing your recommended option first with `(Recommended)`):
    - **Interactive Dashboard**: Delegate to `pr-feedback-handler` skill (`launch_dashboard.py`).
    - **Direct Fix & Respond**: Fix findings directly, verify with unit tests, commit, push, and submit thread replies via `pr-feedback-handler` scripts (`update_thread.py`).
-5. **Mark Ready for Review**: Once CI passes and feedback is clean, request approval via an inline `confirm_gate` in `genui` (when `a2ui-pane` is available) or via your interactive question tool / chat, and run `gh pr ready` to publish out of draft state.
+5. **Mark Ready for Review**: Once CI passes and feedback is clean, request approval via an inline `confirm_gate` in `sideshow` (when available) or via your interactive question tool / chat, and run `gh pr ready` to publish out of draft state.

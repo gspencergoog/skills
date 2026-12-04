@@ -53,6 +53,8 @@ fragment HotPrFields on PullRequest {
   baseRefName
   headRefName
   headRefOid
+  additions
+  deletions
   isCrossRepository
   headRepositoryOwner { login }
   mergeable
@@ -457,6 +459,16 @@ def parse_pr_live(repo_id: int, node: dict[str, Any]) -> PrLiveRecord:
         rollup_state=rollup.get("state") if rollup else None,
         rollup_total=total if isinstance(total, int) else None,
         body=str(node.get("body") or ""),
+        additions=(
+            node["additions"]
+            if isinstance(node.get("additions"), int) and not isinstance(node.get("additions"), bool)
+            else None
+        ),
+        deletions=(
+            node["deletions"]
+            if isinstance(node.get("deletions"), int) and not isinstance(node.get("deletions"), bool)
+            else None
+        ),
     )
 
 

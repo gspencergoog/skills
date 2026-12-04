@@ -335,20 +335,23 @@ _STATIC_BOARD_LINES = (
         '"url": "https://github.com/acme/widget/pull/3338", "wave": "1", "base": "main", '
         '"state": "Open", "tone": "active", "ci": "CI passed", "ciTone": "success", '
         '"review": "Review required", "reviewTone": "warning", '
-        '"owner": "", "ownerTone": "neutral", "detail": "- Head `aaa1111`", '
-        '"step": 2}, '
+        '"owner": "", "ownerTone": "neutral", '
+        '"headLine": "Head `aaa1111`", "additionsText": "", "deletionsText": "", '
+        '"detail": "", "step": 2}, '
         '{"id": "PR 3339", "title": "feat: add decision planner format", '
         '"url": "https://github.com/acme/widget/pull/3339", "wave": "2", "base": "PR 3338", '
         '"state": "Open", "tone": "active", "ci": "CI running, ETA 2m", "ciTone": "active", '
         '"review": "Review required", "reviewTone": "warning", '
-        '"owner": "", "ownerTone": "neutral", "detail": "- CI started (build)", '
-        '"step": 1}, '
+        '"owner": "", "ownerTone": "neutral", '
+        '"headLine": "Head `aaa1111`", "additionsText": "", "deletionsText": "", '
+        '"detail": "- CI started (build)", "step": 1}, '
         '{"id": "PR 7", "title": "feat: add decision planner format", '
         '"url": "https://github.com/other/repo/pull/7", "wave": "1", "base": "main", '
         '"state": "Draft", "tone": "neutral", "ci": "CI passed", "ciTone": "success", '
         '"review": "Review required", "reviewTone": "warning", '
-        '"owner": "", "ownerTone": "neutral", "detail": "- Head `aaa1111`", '
-        '"step": 0}]'
+        '"owner": "", "ownerTone": "neutral", '
+        '"headLine": "Head `aaa1111`", "additionsText": "", "deletionsText": "", '
+        '"detail": "", "step": 0}]'
     ),
     '$/ackLabel = "Acknowledge"',
 )
@@ -492,7 +495,7 @@ class TestMineBoard(unittest.TestCase):
         self.assertEqual(open_item["repo"], "acme/widget")
         self.assertEqual(open_item["headSha"], "deadbeef1234")
         self.assertEqual(open_item["headRef"], "feat/feedback")
-        self.assertEqual(open_item["actionLabel"], "Feedback")
+        self.assertEqual(open_item["actionLabel"], "Address Feedback")
         self.assertIs(open_item["canFeedback"], True)
 
         merged_item = item_for(merged_snap, include_feedback_action=True)
@@ -505,7 +508,7 @@ class TestMineBoard(unittest.TestCase):
 
         dm = self._board([open_snap, merged_snap, closed_snap])
         by_num = {item["number"]: item for item in dm["items"]}
-        self.assertEqual(by_num[42]["actionLabel"], "Feedback")
+        self.assertEqual(by_num[42]["actionLabel"], "Address Feedback")
         self.assertIs(by_num[42]["canFeedback"], True)
         self.assertEqual(by_num[43]["actionLabel"], "Merged")
         self.assertIs(by_num[43]["canFeedback"], False)
@@ -693,7 +696,7 @@ def _contend_for_lock(conv_dir: str, rounds: int, abandon_every: int) -> None:
 
 
 class TestPaneStore(unittest.TestCase):
-    """Covers the per-surface store contract in a2ui-pane docs/store-format.md."""
+    """Covers the per-surface store contract in sideshow docs/store-format.md."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -966,27 +969,27 @@ class TestDefaultStoreDir(unittest.TestCase):
         path.mkdir(parents=True)
         return path
 
-    def test_prefers_explicit_a2ui_pane_data(self) -> None:
+    def test_prefers_explicit_sideshow_data(self) -> None:
         explicit = self._make("explicit")
         app_data = self._make("agy")
-        (app_data / "plugin_data" / "a2ui-pane").mkdir(parents=True)
-        env = {"A2UI_PANE_DATA": str(explicit), "ANTIGRAVITY_APP_DATA_DIR": str(app_data)}
+        (app_data / "plugin_data" / "sideshow").mkdir(parents=True)
+        env = {"SIDESHOW_DATA": str(explicit), "ANTIGRAVITY_APP_DATA_DIR": str(app_data)}
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(default_store_dir(), explicit)
 
     def test_uses_antigravity_app_data_dir(self) -> None:
         app_data = self._make("antigravity")
-        store = app_data / "plugin_data" / "a2ui-pane"
+        store = app_data / "plugin_data" / "sideshow"
         store.mkdir(parents=True)
-        (self.home / ".gemini" / "jetski" / "plugin_data" / "a2ui-pane").mkdir(parents=True)
+        (self.home / ".gemini" / "jetski" / "plugin_data" / "sideshow").mkdir(parents=True)
         with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": str(app_data)}, clear=True):
             self.assertEqual(default_store_dir(), store)
 
     def test_skips_missing_candidates_and_falls_back_to_jetski_home(self) -> None:
-        fallback = self.home / ".gemini" / "jetski" / "plugin_data" / "a2ui-pane"
+        fallback = self.home / ".gemini" / "jetski" / "plugin_data" / "sideshow"
         fallback.mkdir(parents=True)
         env = {
-            "A2UI_PANE_DATA": str(self.root / "missing"),
+            "SIDESHOW_DATA": str(self.root / "missing"),
             "ANTIGRAVITY_APP_DATA_DIR": str(self.root / "no-plugin-data"),
         }
         with mock.patch.dict(os.environ, env, clear=True):
@@ -2172,6 +2175,41 @@ class TestReviewBoard(unittest.TestCase):
             ),
             ("Reviewed", "neutral"),
         )
+
+    def test_head_line_and_colored_diff_stats_on_all_boards(self) -> None:
+        for tree in (STACK_BOARD_COMPONENTS, MINE_BOARD_COMPONENTS, REVIEW_BOARD_COMPONENTS):
+            by_id = {comp["id"]: comp for comp in tree}
+            self.assertIn("stack_row_head_stats", by_id["stack_row"]["children"])
+            self.assertEqual(
+                by_id["stack_row_head_stats"]["children"],
+                ["stack_row_head_sha", "stack_row_additions", "stack_row_deletions"],
+            )
+            self.assertEqual(by_id["stack_row_additions"]["tone"], "success")
+            self.assertEqual(by_id["stack_row_deletions"]["tone"], "danger")
+
+        snap = make_snapshot(head_sha="deadbeef1234", additions=1240, deletions=38)
+        item = item_for(snap)
+        self.assertEqual(item["headLine"], "Head `deadbee`")
+        self.assertEqual(item["additionsText"], "+1,240")
+        self.assertEqual(item["deletionsText"], "-38")
+        self.assertEqual(item["detail"], "")
+
+        rev_item = review_item_for(snap, viewer="bob")
+        self.assertEqual(rev_item["headLine"], "Head `deadbee`")
+        self.assertEqual(rev_item["additionsText"], "+1,240")
+        self.assertEqual(rev_item["deletionsText"], "-38")
+        self.assertEqual(rev_item["detail"], "")
+
+        zero_snap = make_snapshot(head_sha="abcdef0", additions=0, deletions=0)
+        zero_item = item_for(zero_snap)
+        self.assertEqual(zero_item["additionsText"], "+0")
+        self.assertEqual(zero_item["deletionsText"], "-0")
+
+        unknown_snap = make_snapshot(head_sha="abcdef0", additions=None, deletions=None)
+        unknown_item = item_for(unknown_snap)
+        self.assertEqual(unknown_item["headLine"], "Head `abcdef0`")
+        self.assertEqual(unknown_item["additionsText"], "")
+        self.assertEqual(unknown_item["deletionsText"], "")
 
 
 if __name__ == "__main__":

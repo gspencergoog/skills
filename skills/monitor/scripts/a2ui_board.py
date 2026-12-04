@@ -126,6 +126,7 @@ STACK_BOARD_COMPONENTS: list[dict[str, Any]] = [
             "stack_row_head",
             "stack_row_link",
             "stack_row_meta",
+            "stack_row_head_stats",
             "stack_row_details",
             "stack_row_steps",
         ],
@@ -201,6 +202,38 @@ STACK_BOARD_COMPONENTS: list[dict[str, Any]] = [
             "args": {"value": "wave ${wave} · base ${base}"},
         },
         "variant": "caption",
+    },
+    {
+        "id": "stack_row_head_stats",
+        "component": "Row",
+        "catalogId": BASIC_CATALOG,
+        "children": [
+            "stack_row_head_sha",
+            "stack_row_additions",
+            "stack_row_deletions",
+        ],
+        "align": "center",
+    },
+    {
+        "id": "stack_row_head_sha",
+        "component": "Text",
+        "catalogId": BASIC_CATALOG,
+        "text": {"@path": "headLine"},
+        "variant": "caption",
+    },
+    {
+        "id": "stack_row_additions",
+        "component": "Badge",
+        "catalogId": STATUS_CATALOG,
+        "text": {"@path": "additionsText"},
+        "tone": "success",
+    },
+    {
+        "id": "stack_row_deletions",
+        "component": "Badge",
+        "catalogId": STATUS_CATALOG,
+        "text": {"@path": "deletionsText"},
+        "tone": "danger",
     },
     {
         "id": "stack_row_details",
@@ -382,6 +415,7 @@ REVIEW_BOARD_COMPONENTS: list[dict[str, Any]] = [
             "stack_row_head",
             "stack_row_link",
             "stack_row_meta",
+            "stack_row_head_stats",
             "stack_row_details",
             "stack_row_steps",
         ],
@@ -539,6 +573,38 @@ REVIEW_BOARD_COMPONENTS: list[dict[str, Any]] = [
         "catalogId": BASIC_CATALOG,
         "text": {"@path": "meta"},
         "variant": "caption",
+    },
+    {
+        "id": "stack_row_head_stats",
+        "component": "Row",
+        "catalogId": BASIC_CATALOG,
+        "children": [
+            "stack_row_head_sha",
+            "stack_row_additions",
+            "stack_row_deletions",
+        ],
+        "align": "center",
+    },
+    {
+        "id": "stack_row_head_sha",
+        "component": "Text",
+        "catalogId": BASIC_CATALOG,
+        "text": {"@path": "headLine"},
+        "variant": "caption",
+    },
+    {
+        "id": "stack_row_additions",
+        "component": "Badge",
+        "catalogId": STATUS_CATALOG,
+        "text": {"@path": "additionsText"},
+        "tone": "success",
+    },
+    {
+        "id": "stack_row_deletions",
+        "component": "Badge",
+        "catalogId": STATUS_CATALOG,
+        "text": {"@path": "deletionsText"},
+        "tone": "danger",
     },
     {
         "id": "stack_row_details",
@@ -756,6 +822,15 @@ def _stack_wave(snap: PrSnapshot, snapshots: dict[str, PrSnapshot]) -> int:
     return depth
 
 
+def _head_stats_fields(snap: PrSnapshot) -> dict[str, str]:
+    """Formats the head commit caption and green/red line-stat badge labels."""
+    return {
+        "headLine": f"Head `{snap.head_sha[:7]}`" if snap.head_sha else "",
+        "additionsText": f"+{snap.additions:,}" if snap.additions is not None else "",
+        "deletionsText": f"-{snap.deletions:,}" if snap.deletions is not None else "",
+    }
+
+
 def _detail_bullets(snap: PrSnapshot, pr_events: list[Event]) -> str:
     bullets: list[str] = []
     seen: set[str] = set()
@@ -777,8 +852,6 @@ def _detail_bullets(snap: PrSnapshot, pr_events: list[Event]) -> str:
         add(f"Needs OWNER approval ({', '.join(snap.code_owner_reviewers)})")
     if not snap.mine and not bullets:
         add("Watch only")
-    if not bullets and snap.head_sha:
-        add(f"Head `{snap.head_sha[:7]}`")
     return "\n".join(bullets)
 
 
@@ -821,6 +894,7 @@ def item_for(
         "reviewTone": rev_tone,
         "owner": owner_text,
         "ownerTone": owner_tone,
+        **_head_stats_fields(snap),
         "detail": detail,
         "step": lifecycle_step(snap),
     }
@@ -832,7 +906,7 @@ def item_for(
                 "repo": snap.repo,
                 "headSha": snap.head_sha,
                 "headRef": snap.head_ref,
-                "actionLabel": "Feedback" if snap.state == "OPEN" else snap.state.title(),
+                "actionLabel": "Address Feedback" if snap.state == "OPEN" else snap.state.title(),
                 "canFeedback": snap.state == "OPEN",
             }
         )
@@ -1352,7 +1426,7 @@ def _review_fallback_bullet(snap: PrSnapshot) -> str:
         return "Merged"
     if snap.state == "CLOSED":
         return "Closed without merge"
-    return f"Head `{snap.head_sha[:7]}`" if snap.head_sha else ""
+    return ""
 
 
 def _dedup_bullets(candidates: Sequence[str]) -> str:
@@ -1466,6 +1540,7 @@ def review_item_for(
         "reviewTone": rev_tone,
         "triageLabel": triage_label,
         "triageTone": triage_tone,
+        **_head_stats_fields(snap),
         "step": int(step),
         "detail": _review_detail_bullets(snap, viewer_norm, events, triage=triage, step=step),
         "actionLabel": _review_action_label(snap),
@@ -1844,23 +1919,23 @@ def write_board_file(path: str | os.PathLike[str], dsl: str) -> Path:
 
 
 def default_store_dir() -> Path | None:
-    """Returns the installed ``a2ui-pane`` plugin data directory when present on disk.
+    """Returns the installed ``sideshow`` plugin data directory when present on disk.
 
-    Checks, in order: ``$A2UI_PANE_DATA``, ``$PLUGIN_DATA``,
-    ``$ANTIGRAVITY_APP_DATA_DIR/plugin_data/a2ui-pane`` (exported to agent shells by
+    Checks, in order: ``$SIDESHOW_DATA``, ``$PLUGIN_DATA``,
+    ``$ANTIGRAVITY_APP_DATA_DIR/plugin_data/sideshow`` (exported to agent shells by
     Jetski and Antigravity hosts, so the store resolves under whichever host is
-    running), and finally ``~/.gemini/jetski/plugin_data/a2ui-pane`` for runs
+    running), and finally ``~/.gemini/jetski/plugin_data/sideshow`` for runs
     outside an agent shell.
     """
     candidates: list[Path] = []
-    for name in ("A2UI_PANE_DATA", "PLUGIN_DATA"):
+    for name in ("SIDESHOW_DATA", "PLUGIN_DATA"):
         env_dir = os.environ.get(name)
         if env_dir:
             candidates.append(Path(env_dir))
     app_data_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR")
     if app_data_dir:
-        candidates.append(Path(app_data_dir) / "plugin_data" / "a2ui-pane")
-    candidates.append(Path.home() / ".gemini" / "jetski" / "plugin_data" / "a2ui-pane")
+        candidates.append(Path(app_data_dir) / "plugin_data" / "sideshow")
+    candidates.append(Path.home() / ".gemini" / "jetski" / "plugin_data" / "sideshow")
     return next((candidate for candidate in candidates if candidate.exists()), None)
 
 
@@ -1875,7 +1950,7 @@ def _parse_store_line(raw: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-# Pane store contract: a2ui-pane docs/store-format.md. Each surface is one file holding one
+# Pane store contract: sideshow docs/store-format.md. Each surface is one file holding one
 # StoreLine; writers take `<convId>/.lock` (stale locks are removed only under the
 # `.lock.steal` guard), replace files through tmp + rename, and write `_seq` last.
 STORE_VERSION = "1.0"
@@ -2128,7 +2203,7 @@ def sync_pane_store(
     the surface file is missing and ``allow_create`` is false, and ``"unavailable"`` when
     there is no store, the ids are invalid, a legacy flat file is still waiting for
     migration, or the lock times out. Callers fall back to ``board.a2ui`` and
-    ``render_a2ui`` on ``"unavailable"``.
+    ``render_sideshow`` on ``"unavailable"``.
     """
     if not conversation_id or not VALID_ID_RE.match(conversation_id):
         return "unavailable"

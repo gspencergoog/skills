@@ -24,7 +24,9 @@ from lint_skill import (
 
 class TestValidationIssue(unittest.TestCase):
     def test_str_error_with_line(self):
-        issue = ValidationIssue(True, Path("skills/test/SKILL.md"), "Missing name", line_num=10)
+        issue = ValidationIssue(
+            True, Path("skills/test/SKILL.md"), "Missing name", line_num=10
+        )
         self.assertEqual(str(issue), "[ERROR] skills/test/SKILL.md:10: Missing name")
 
     def test_str_warning_without_line(self):
@@ -58,7 +60,9 @@ Body text.
         self.assertIsNone(err)
         self.assertIsNotNone(metadata)
         self.assertEqual(metadata.get("name"), "my-skill")
-        self.assertEqual(metadata.get("description"), "A test description for my skill.")
+        self.assertEqual(
+            metadata.get("description"), "A test description for my skill."
+        )
         self.assertIn("key_extra", metadata)
         self.assertIn("Body Title", body)
 
@@ -125,7 +129,11 @@ description: Calculate complexity. Use this skill whenever asked to: (1) do some
             import yaml
         except ImportError:
             self.skipTest("PyYAML not installed")
-        with patch.object(yaml, "safe_load", side_effect=yaml.YAMLError("mapping values are not allowed here")):
+        with patch.object(
+            yaml,
+            "safe_load",
+            side_effect=yaml.YAMLError("mapping values are not allowed here"),
+        ):
             metadata, body, err = parse_yaml_frontmatter(content)
         self.assertIsNone(metadata)
         self.assertIn("unquoted string contains ': '", err)
@@ -140,7 +148,9 @@ CLEAN_DESCRIPTION = (
 )
 
 
-def skill_content(description_block: str, body: str = "# Body\n\nInstructions.\n") -> str:
+def skill_content(
+    description_block: str, body: str = "# Body\n\nInstructions.\n"
+) -> str:
     return f"---\nname: test-skill\n{description_block}\n---\n{body}"
 
 
@@ -163,22 +173,39 @@ class TestDescriptionQuality(unittest.TestCase):
         return validate_skill_file(self.skill_md)
 
     def description_issues(self, content: str):
-        return [i for i in self.lint(content) if "description" in i.message or "When to use" in i.message]
+        return [
+            i
+            for i in self.lint(content)
+            if "description" in i.message or "When to use" in i.message
+        ]
 
     def test_clean_description_has_no_issues(self):
-        self.assertEqual(self.description_issues(skill_content(folded(CLEAN_DESCRIPTION))), [])
+        self.assertEqual(
+            self.description_issues(skill_content(folded(CLEAN_DESCRIPTION))), []
+        )
 
     def test_over_limit_is_error(self):
         text = "Reviews things. Use when asked. " + ("x" * 1000)
         issues = self.description_issues(skill_content(folded(text)))
-        self.assertTrue(any(i.is_error and "platform limit" in i.message for i in issues))
+        self.assertTrue(
+            any(i.is_error and "platform limit" in i.message for i in issues)
+        )
 
     def test_soft_length_bounds_warn(self):
-        short = self.description_issues(skill_content(folded("Reviews code. Use when asked to review.")))
-        self.assertTrue(any(not i.is_error and "aim for 200 to 800" in i.message for i in short))
+        short = self.description_issues(
+            skill_content(folded("Reviews code. Use when asked to review."))
+        )
+        self.assertTrue(
+            any(not i.is_error and "aim for 200 to 800" in i.message for i in short)
+        )
         long_text = "Reviews code. Use when asked. " + ("word " * 170)
         long_issues = self.description_issues(skill_content(folded(long_text)))
-        self.assertTrue(any(not i.is_error and "aim for 200 to 800" in i.message for i in long_issues))
+        self.assertTrue(
+            any(
+                not i.is_error and "aim for 200 to 800" in i.message
+                for i in long_issues
+            )
+        )
         self.assertFalse(any(i.is_error for i in long_issues))
 
     def test_missing_trigger_warns(self):
@@ -192,12 +219,18 @@ class TestDescriptionQuality(unittest.TestCase):
         self.assertTrue(any("first or second person" in i.message for i in issues))
 
     def test_second_person_inside_quotes_is_ignored(self):
-        text = CLEAN_DESCRIPTION.replace("a second opinion on a diff", 'a second opinion, or says "what if we drop this" or "how do I review"')
+        text = CLEAN_DESCRIPTION.replace(
+            "a second opinion on a diff",
+            'a second opinion, or says "what if we drop this" or "how do I review"',
+        )
         issues = self.description_issues(skill_content(folded(text)))
         self.assertFalse(any("first or second person" in i.message for i in issues))
 
     def test_flag_gloss_warns_and_bare_flags_do_not(self):
-        glossed = CLEAN_DESCRIPTION + " Supports --panel (two reviewers) and --verify (runs tests)."
+        glossed = (
+            CLEAN_DESCRIPTION
+            + " Supports --panel (two reviewers) and --verify (runs tests)."
+        )
         issues = self.description_issues(skill_content(folded(glossed)))
         self.assertTrue(any("glosses a flag" in i.message for i in issues))
         bare = CLEAN_DESCRIPTION + " Flags: --panel, --verify, --max."
@@ -205,23 +238,45 @@ class TestDescriptionQuality(unittest.TestCase):
         self.assertFalse(any("glosses a flag" in i.message for i in issues))
 
     def test_puffery_word_warns_with_word_boundaries(self):
-        issues = self.description_issues(skill_content(folded(CLEAN_DESCRIPTION.replace("a findings report", "a comprehensive findings report"))))
-        self.assertTrue(any("puffery word 'comprehensive'" in i.message for i in issues))
-        clean = CLEAN_DESCRIPTION.replace("a findings report", "a report that effectively remasters the branch")
+        issues = self.description_issues(
+            skill_content(
+                folded(
+                    CLEAN_DESCRIPTION.replace(
+                        "a findings report", "a comprehensive findings report"
+                    )
+                )
+            )
+        )
+        self.assertTrue(
+            any("puffery word 'comprehensive'" in i.message for i in issues)
+        )
+        clean = CLEAN_DESCRIPTION.replace(
+            "a findings report", "a report that effectively remasters the branch"
+        )
         issues = self.description_issues(skill_content(folded(clean)))
         self.assertFalse(any("puffery" in i.message for i in issues))
 
     def test_em_dash_warns(self):
-        issues = self.description_issues(skill_content(folded(CLEAN_DESCRIPTION.replace(" and produces", " \u2014 and produces"))))
+        issues = self.description_issues(
+            skill_content(
+                folded(
+                    CLEAN_DESCRIPTION.replace(" and produces", " \u2014 and produces")
+                )
+            )
+        )
         self.assertTrue(any("em-dash" in i.message for i in issues))
 
     def test_body_when_to_use_section_warns(self):
         body = "# Body\n\n## When To Use This Skill\n\n- always\n"
-        issues = self.description_issues(skill_content(folded(CLEAN_DESCRIPTION), body=body))
+        issues = self.description_issues(
+            skill_content(folded(CLEAN_DESCRIPTION), body=body)
+        )
         self.assertTrue(any("'When to use' section" in i.message for i in issues))
 
     def test_plain_scalar_style_warns(self):
-        issues = self.description_issues(skill_content('description: "' + CLEAN_DESCRIPTION + '"'))
+        issues = self.description_issues(
+            skill_content('description: "' + CLEAN_DESCRIPTION + '"')
+        )
         self.assertTrue(any("uses a quoted scalar" in i.message for i in issues))
 
     def test_literal_scalar_warns_about_newlines(self):
@@ -230,15 +285,27 @@ class TestDescriptionQuality(unittest.TestCase):
         self.assertTrue(any("literal newlines" in i.message for i in issues))
 
     def test_imperative_and_noun_openers_warn(self):
-        for opener in ("Create components", "Guide for writing", "A specialized workflow for"):
-            text = opener + CLEAN_DESCRIPTION[len("Reviews pull requests"):]
+        for opener in (
+            "Create components",
+            "Guide for writing",
+            "A specialized workflow for",
+        ):
+            text = opener + CLEAN_DESCRIPTION[len("Reviews pull requests") :]
             issues = self.description_issues(skill_content(folded(text)))
-            self.assertTrue(any("third-person capability statement" in i.message for i in issues), opener)
+            self.assertTrue(
+                any("third-person capability statement" in i.message for i in issues),
+                opener,
+            )
 
     def test_symlinked_skill_dirs_are_skipped(self):
         real = Path(self.temp_dir) / "real-skill"
         real.mkdir()
-        (real / "SKILL.md").write_text(skill_content(folded(CLEAN_DESCRIPTION)).replace("test-skill", "real-skill"), encoding="utf-8")
+        (real / "SKILL.md").write_text(
+            skill_content(folded(CLEAN_DESCRIPTION)).replace(
+                "test-skill", "real-skill"
+            ),
+            encoding="utf-8",
+        )
         link = Path(self.temp_dir) / "linked-skill"
         link.symlink_to(real, target_is_directory=True)
         found = find_skill_md_files(Path(self.temp_dir))
@@ -260,18 +327,24 @@ class TestValidateSkillFile(unittest.TestCase):
     def test_nonexistent_file(self):
         fake_path = self.skill_dir / "NONEXISTENT.md"
         issues = validate_skill_file(fake_path)
-        self.assertTrue(any(i.is_error and "does not exist" in i.message for i in issues))
+        self.assertTrue(
+            any(i.is_error and "does not exist" in i.message for i in issues)
+        )
 
     def test_unreadable_file(self):
         self.skill_md.write_text("dummy content", encoding="utf-8")
         with patch("builtins.open", side_effect=PermissionError("Denied")):
             issues = validate_skill_file(self.skill_md)
-            self.assertTrue(any(i.is_error and "Failed to read file" in i.message for i in issues))
+            self.assertTrue(
+                any(i.is_error and "Failed to read file" in i.message for i in issues)
+            )
 
     def test_invalid_frontmatter(self):
         self.skill_md.write_text("No frontmatter content here", encoding="utf-8")
         issues = validate_skill_file(self.skill_md)
-        self.assertTrue(any(i.is_error and "YAML frontmatter" in i.message for i in issues))
+        self.assertTrue(
+            any(i.is_error and "YAML frontmatter" in i.message for i in issues)
+        )
 
     def test_disallowed_frontmatter_keys(self):
         content = """---
@@ -283,7 +356,13 @@ unrecognized_custom_key: value
 """
         self.skill_md.write_text(content, encoding="utf-8")
         issues = validate_skill_file(self.skill_md)
-        self.assertTrue(any("Disallowed keys in YAML frontmatter: unrecognized_custom_key" in i.message for i in issues))
+        self.assertTrue(
+            any(
+                "Disallowed keys in YAML frontmatter: unrecognized_custom_key"
+                in i.message
+                for i in issues
+            )
+        )
 
     def test_allowed_optional_frontmatter_keys(self):
         content = """---
@@ -301,7 +380,9 @@ disable-slash-command: true
 """
         self.skill_md.write_text(content, encoding="utf-8")
         issues = validate_skill_file(self.skill_md)
-        self.assertFalse(any("Disallowed keys in YAML frontmatter" in i.message for i in issues))
+        self.assertFalse(
+            any("Disallowed keys in YAML frontmatter" in i.message for i in issues)
+        )
 
     def test_legacy_keys_rejected(self):
         content = """---
@@ -318,7 +399,9 @@ tags:
 """
         self.skill_md.write_text(content, encoding="utf-8")
         issues = validate_skill_file(self.skill_md)
-        errors = [i.message for i in issues if i.is_error and "Disallowed keys" in i.message]
+        errors = [
+            i.message for i in issues if i.is_error and "Disallowed keys" in i.message
+        ]
         self.assertEqual(len(errors), 1)
         for key in ("author", "key_features", "tags", "version"):
             self.assertIn(key, errors[0])
@@ -343,7 +426,9 @@ description: A valid description for this skill.
 """
         self.skill_md.write_text(content, encoding="utf-8")
         issues = validate_skill_file(self.skill_md)
-        self.assertTrue(any("does not match skill directory name" in i.message for i in issues))
+        self.assertTrue(
+            any("does not match skill directory name" in i.message for i in issues)
+        )
 
     def test_clutter_file_and_unrecognized_subdir(self):
         content = """---
@@ -353,16 +438,25 @@ description: A valid description for this skill.
 # Body
 """
         self.skill_md.write_text(content, encoding="utf-8")
-        (self.skill_dir / "INSTALLATION_GUIDE.md").write_text("Clutter", encoding="utf-8")
+        (self.skill_dir / "INSTALLATION_GUIDE.md").write_text(
+            "Clutter", encoding="utf-8"
+        )
         (self.skill_dir / "README.md").write_text("Allowed README", encoding="utf-8")
         (self.skill_dir / "LICENSE").write_text("Allowed LICENSE", encoding="utf-8")
         (self.skill_dir / "custom_dir").mkdir()
 
         issues = validate_skill_file(self.skill_md)
-        self.assertTrue(any("Disallowed clutter file 'INSTALLATION_GUIDE.md'" in i.message for i in issues))
+        self.assertTrue(
+            any(
+                "Disallowed clutter file 'INSTALLATION_GUIDE.md'" in i.message
+                for i in issues
+            )
+        )
         self.assertFalse(any("README.md" in i.message for i in issues))
         self.assertFalse(any("LICENSE" in i.message for i in issues))
-        self.assertTrue(any("Unrecognized subdirectory 'custom_dir'" in i.message for i in issues))
+        self.assertTrue(
+            any("Unrecognized subdirectory 'custom_dir'" in i.message for i in issues)
+        )
 
     def test_body_length_warning_and_broken_link(self):
         long_body = "\n".join([f"Line {i}" for i in range(550)])
@@ -377,8 +471,15 @@ See [nonexistent](references/missing.md) and [http](https://example.com).
 """
         self.skill_md.write_text(content, encoding="utf-8")
         issues = validate_skill_file(self.skill_md)
-        self.assertTrue(any("Recommendation is under 500 lines" in i.message for i in issues))
-        self.assertTrue(any("Broken relative link 'references/missing.md'" in i.message for i in issues))
+        self.assertTrue(
+            any("Recommendation is under 500 lines" in i.message for i in issues)
+        )
+        self.assertTrue(
+            any(
+                "Broken relative link 'references/missing.md'" in i.message
+                for i in issues
+            )
+        )
 
     def test_case_mismatched_link(self):
         refs_dir = self.skill_dir / "references"
@@ -410,7 +511,12 @@ No mention of references.
         (refs_dir / "unlinked.md").write_text("# Unlinked", encoding="utf-8")
 
         issues = validate_skill_file(self.skill_md)
-        self.assertTrue(any("Reference file 'references/unlinked.md' is present" in i.message for i in issues))
+        self.assertTrue(
+            any(
+                "Reference file 'references/unlinked.md' is present" in i.message
+                for i in issues
+            )
+        )
 
 
 class TestFindSkillMdFiles(unittest.TestCase):
@@ -503,6 +609,24 @@ description: short
                 target = Path(sys.argv[1]) if len(sys.argv) > 1 else Path.cwd()
                 res = lint_skills(target)
                 self.assertEqual(res, 1)
+
+    def test_lint_skills_multiple_targets(self):
+        s_ok = self.root / "valid-skill"
+        s_ok.mkdir()
+        (s_ok / "SKILL.md").write_text(
+            "---\nname: valid-skill\ndescription: A valid description for my skill.\n---\n# Body\n",
+            encoding="utf-8",
+        )
+        s_bad = self.root / "bad-skill"
+        s_bad.mkdir()
+        (s_bad / "SKILL.md").write_text(
+            "---\nname: wrong-name\ndescription: short\n---\n# Body\n",
+            encoding="utf-8",
+        )
+
+        self.assertEqual(lint_skills([s_ok]), 0)
+        self.assertEqual(lint_skills([s_ok, s_bad]), 1)
+        self.assertEqual(lint_skills([s_ok, self.root / "missing-dir"]), 1)
 
 
 if __name__ == "__main__":

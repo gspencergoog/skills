@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resolve a local checkout or Jetski project and launch /pr-feedback-handler."""
+"""Resolve a local checkout or Jetski project and launch PR feedback or review conversations."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,11 +17,16 @@ from urllib.parse import unquote, urlparse
 LaunchMode = Literal[
     "project",
     "create_workspace",
+    "agentapi_fallback",
     "needs_clone_confirmation",
     "needs_clone_dir",
 ]
 
+LaunchAction = Literal["feedback", "review"]
+
 RunnerFn = Callable[..., subprocess.CompletedProcess[str]]
+
+_OUTSIDE_PROJECT_ID = "outside-of-project"
 
 _WORKTREE_INSTRUCTION = (
     "If the main checkout has uncommitted changes or is on a different branch, "
@@ -33,7 +37,7 @@ _WORKTREE_INSTRUCTION = (
 
 @dataclass(frozen=True)
 class LaunchTarget:
-    """Resolved destination for launching a PR feedback conversation."""
+    """Resolved destination for launching a PR feedback or review conversation."""
 
     mode: LaunchMode
     project_id: str | None = None
@@ -41,12 +45,24 @@ class LaunchTarget:
     suggested_clone_dir: Path | None = None
 
 
-def _default_new_convo_bin() -> str:
+def _default_new_convo_bin() -> str | None:
     found = shutil.which("new_convo")
     if found:
         return found
     repo_bin = Path(__file__).resolve().parents[4] / "cmd" / "new_convo"
-    return str(repo_bin)
+    if repo_bin.is_file() and os.access(repo_bin, os.X_OK):
+        return str(repo_bin)
+    return None
+
+
+def _default_agentapi_argv() -> tuple[str, ...] | None:
+    exe = os.environ.get("ANTIGRAVITY_AGENTAPI_EXE", "").strip()
+    if exe:
+        return (exe, "agentapi", "new-conversation")
+    found = shutil.which("agentapi")
+    if found:
+        return (found, "new-conversation")
+    return None
 
 
 def parse_packrat_repo_list(output: str) -> dict[str, Path]:
@@ -176,13 +192,25 @@ def _extract_project_folders(json_file: Path) -> tuple[str, list[Path]] | None:
     return project_id, folders
 
 
+def _extract_folder_uri(item: Mapping[str, Any]) -> str | None:
+    uri = item.get("folderUri")
+    if isinstance(uri, str):
+        return uri
+    git_folder = item.get("gitFolder")
+    if isinstance(git_folder, Mapping):
+        nested_uri = git_folder.get("folderUri")
+        if isinstance(nested_uri, str):
+            return nested_uri
+    return None
+
+
 def _parse_folder_uris(items: Sequence[Any]) -> list[Path]:
     folders: list[Path] = []
     for item in items:
-        if not isinstance(item, dict):
+        if not isinstance(item, Mapping):
             continue
-        uri = item.get("folderUri")
-        if not isinstance(uri, str):
+        uri = _extract_folder_uri(item)
+        if not uri:
             continue
         parsed = urlparse(uri)
         if parsed.scheme == "file" and parsed.path:
@@ -247,6 +275,11 @@ def build_feedback_prompt(url: str) -> str:
     return f"/pr-feedback-handler {url}\n\n{_WORKTREE_INSTRUCTION}"
 
 
+def build_review_prompt(url: str) -> str:
+    """Builds the unanchored ``/pr-review`` prompt for a pull request URL."""
+    return f"/pr-review {url}"
+
+
 def _build_new_convo_cmd(
     new_convo_bin: str,
     target: LaunchTarget,
@@ -273,6 +306,73 @@ def _build_new_convo_cmd(
         "--",
         prompt,
     ]
+
+
+def _build_agentapi_cmd(
+    argv_prefix: Sequence[str],
+    title: str,
+    prompt: str,
+) -> list[str]:
+    return [*argv_prefix, f"--title={title}", "--", prompt]
+
+
+def _sanitized_agentapi_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.pop("ANTIGRAVITY_SOURCE_METADATA", None)
+    return env
+
+
+def _nested_str(data: Mapping[str, Any], *keys: str) -> str | None:
+    cur: Any = data
+    for key in keys:
+        if not isinstance(cur, Mapping):
+            return None
+        cur = cur.get(key)
+    if isinstance(cur, str) and cur.strip():
+        return cur.strip()
+    return None
+
+
+def _parse_agentapi_conversation_id(stdout: str) -> str | None:
+    stripped = stdout.strip()
+    if not stripped:
+        return None
+    try:
+        data = json.loads(stripped)
+    except json.JSONDecodeError:
+        lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+        return lines[0] if lines else None
+    if not isinstance(data, Mapping):
+        return None
+    return _nested_str(data, "response", "newConversation", "conversationId") or _nested_str(
+        data, "conversationId"
+    )
+
+
+def _run_agentapi_new_convo(
+    argv_prefix: Sequence[str],
+    title: str,
+    prompt: str,
+    runner: RunnerFn,
+) -> tuple[str | None, str | None]:
+    cmd = _build_agentapi_cmd(argv_prefix, title, prompt)
+    try:
+        proc = runner(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=_sanitized_agentapi_env(),
+        )
+    except OSError as exc:
+        return None, str(exc)
+    if proc.returncode != 0:
+        err = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        return None, err
+    cid = _parse_agentapi_conversation_id(proc.stdout)
+    if not cid:
+        return None, "could not parse conversationId from agentapi output"
+    return cid, None
 
 
 def _run_new_convo(
@@ -329,9 +429,11 @@ def launch_feedback_conversation(
     _ = head_ref
     title = f"Feedback {repo}#{number}"
     prompt = build_feedback_prompt(url)
-    convo_bin = new_convo_bin or _default_new_convo_bin()
+    convo_bin = new_convo_bin if new_convo_bin is not None else _default_new_convo_bin()
 
     if clone_dir is not None:
+        if convo_bin is None:
+            return {"status": "error", "repo": repo, "pr": number, "error": "new_convo not found"}
         return _launch_with_clone(
             repo,
             number,
@@ -355,7 +457,106 @@ def launch_feedback_conversation(
         sandboxes_dir=effective_sandboxes,
         runner=runner,
     )
+    if target.mode in ("needs_clone_confirmation", "needs_clone_dir"):
+        return _execute_target(target, repo, number, title, prompt, "", dry_run, runner)
+    if convo_bin is None:
+        return {"status": "error", "repo": repo, "pr": number, "error": "new_convo not found"}
     return _execute_target(target, repo, number, title, prompt, convo_bin, dry_run, runner)
+
+
+def _execute_agentapi_fallback(
+    argv_prefix: Sequence[str],
+    repo: str,
+    number: int,
+    title: str,
+    prompt: str,
+    *,
+    dry_run: bool,
+    runner: RunnerFn,
+) -> dict[str, Any]:
+    cmd = _build_agentapi_cmd(argv_prefix, title, prompt)
+    base: dict[str, Any] = {
+        "mode": "agentapi_fallback",
+        "repo": repo,
+        "pr": number,
+        "project_id": None,
+        "workspace_path": None,
+        "title": title,
+    }
+    if dry_run:
+        return {"status": "dry_run", **base, "command": cmd}
+    convo_id, err = _run_agentapi_new_convo(argv_prefix, title, prompt, runner)
+    if err is not None:
+        return {"status": "error", "repo": repo, "pr": number, "error": err}
+    return {"status": "launched", **base, "conversation_id": convo_id}
+
+
+def launch_review_conversation(
+    repo: str,
+    number: int,
+    url: str,
+    *,
+    dry_run: bool = False,
+    runner: RunnerFn = subprocess.run,
+    packrat_repos: Mapping[str, Path] | None = None,
+    projects_dir: Path | None = None,
+    sandboxes_dir: Path | None = None,
+    new_convo_bin: str | None = None,
+    agentapi_argv: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Resolves the target for ``repo`` and launches an unanchored ``/pr-review``."""
+    title = f"Review {repo}#{number}"
+    prompt = build_review_prompt(url)
+    convo_bin = new_convo_bin if new_convo_bin is not None else _default_new_convo_bin()
+    effective_agentapi = (
+        tuple(agentapi_argv) if agentapi_argv is not None else _default_agentapi_argv()
+    )
+
+    effective_projects = projects_dir or (Path.home() / ".gemini" / "config" / "projects")
+    effective_sandboxes = sandboxes_dir if sandboxes_dir is not None else _resolve_sandboxes_dir()
+    effective_packrat = (
+        packrat_repos if packrat_repos is not None else load_packrat_repos(runner=runner)
+    )
+    target = resolve_launch_target(
+        repo,
+        packrat_repos=effective_packrat,
+        projects_dir=effective_projects,
+        sandboxes_dir=effective_sandboxes,
+        runner=runner,
+    )
+    if target.mode in ("needs_clone_confirmation", "needs_clone_dir"):
+        target = LaunchTarget(mode="project", project_id=_OUTSIDE_PROJECT_ID)
+
+    if convo_bin is not None:
+        result = _execute_target(target, repo, number, title, prompt, convo_bin, dry_run, runner)
+        if result.get("status") != "error" or effective_agentapi is None:
+            return result
+        return _execute_agentapi_fallback(
+            effective_agentapi,
+            repo,
+            number,
+            title,
+            prompt,
+            dry_run=dry_run,
+            runner=runner,
+        )
+
+    if effective_agentapi is not None:
+        return _execute_agentapi_fallback(
+            effective_agentapi,
+            repo,
+            number,
+            title,
+            prompt,
+            dry_run=dry_run,
+            runner=runner,
+        )
+    return {
+        "status": "error",
+        "repo": repo,
+        "pr": number,
+        "error": "neither new_convo nor agentapi found",
+    }
 
 
 def _launch_with_clone(
@@ -437,9 +638,15 @@ def _execute_target(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for launching a ``/pr-feedback-handler`` conversation."""
+    """CLI entrypoint for launching ``/pr-feedback-handler`` or ``/pr-review`` conversations."""
     parser = argparse.ArgumentParser(
-        description="Resolve a local checkout/project and launch /pr-feedback-handler.",
+        description="Resolve a local checkout/project and launch a PR conversation.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("feedback", "review"),
+        default="feedback",
+        help="Conversation type to launch (default: feedback).",
     )
     parser.add_argument("--repo", required=True, help="GitHub owner/repo.")
     parser.add_argument("--pr", type=int, required=True, help="Pull request number.")
@@ -449,7 +656,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--create-clone-in",
         type=Path,
         default=None,
-        help="Clone repo into this directory and create a workspace.",
+        help="Clone repo into this directory and create a workspace (feedback mode only).",
     )
     parser.add_argument(
         "--dry-run",
@@ -457,14 +664,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Print the planned action and commands without executing them.",
     )
     args = parser.parse_args(argv)
-    result = launch_feedback_conversation(
-        args.repo,
-        args.pr,
-        args.url,
-        head_ref=args.head_ref,
-        clone_dir=args.create_clone_in,
-        dry_run=args.dry_run,
-    )
+    if args.mode == "review":
+        if args.create_clone_in is not None:
+            parser.error("--create-clone-in cannot be used with --mode review")
+        result = launch_review_conversation(
+            args.repo,
+            args.pr,
+            args.url,
+            dry_run=args.dry_run,
+        )
+    else:
+        result = launch_feedback_conversation(
+            args.repo,
+            args.pr,
+            args.url,
+            head_ref=args.head_ref,
+            clone_dir=args.create_clone_in,
+            dry_run=args.dry_run,
+        )
     print(json.dumps(result, indent=2))
     return 1 if result.get("status") == "error" else 0
 

@@ -111,6 +111,15 @@
       font-size: 0.9rem;
       color: #9cdcfe;
     }
+
+    a.file-path {
+      text-decoration: none;
+      cursor: pointer;
+    }
+
+    a.file-path:hover {
+      text-decoration: underline;
+    }
     
     .badge {
       font-size: 0.75rem;
@@ -2722,23 +2731,62 @@
       }
     }
 
-    async function copyToClipboard(text, btn) {
+    function fallbackCopyText(text) {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.top = '-9999px';
+      textarea.style.left = '-9999px';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
       try {
-        await navigator.clipboard.writeText(text);
-        const originalHTML = btn.innerHTML;
-        btn.innerHTML = `
-          <svg width="14" height="14" fill="#4caf50" viewBox="0 0 16 16">
-            <path d="M13.854 3.646a.5.5 0 0 1 0 .708l-7 7a.5.5 0 0 1-.708 0l-3.5-3.5a.5.5 0 1 1 .708-.708L6.5 10.293l6.646-6.647a.5.5 0 0 1 .708 0z"/>
-          </svg>
-        `;
-        btn.style.color = '#4caf50';
-        setTimeout(() => {
-          btn.innerHTML = originalHTML;
-          btn.style.color = '';
-        }, 1500);
-      } catch (err) {
-        console.error('Failed to copy text: ', err);
+        textarea.focus();
+        textarea.select();
+        textarea.setSelectionRange(0, text.length);
+        return Boolean(document.execCommand && document.execCommand('copy'));
+      } catch (_err) {
+        return false;
+      } finally {
+        textarea.remove();
       }
+    }
+
+    async function writeTextToClipboard(text) {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+          await navigator.clipboard.writeText(text);
+          return true;
+        } catch (_err) {
+          // Fall back to execCommand when Clipboard API is blocked (e.g. MCP App iframe).
+        }
+      }
+      return fallbackCopyText(text);
+    }
+
+    async function copyToClipboard(text, btn) {
+      const copied = await writeTextToClipboard(text);
+      if (!copied) {
+        showNotice('Failed to copy file path to clipboard');
+        return;
+      }
+      if (!btn.dataset.originalHtml) {
+        btn.dataset.originalHtml = btn.innerHTML;
+      }
+      if (btn._copyResetTimer) {
+        clearTimeout(btn._copyResetTimer);
+      }
+      btn.innerHTML = `
+        <svg width="14" height="14" fill="#4caf50" viewBox="0 0 16 16">
+          <path d="M13.854 3.646a.5.5 0 0 1 0 .708l-7 7a.5.5 0 0 1-.708 0l-3.5-3.5a.5.5 0 1 1 .708-.708L6.5 10.293l6.646-6.647a.5.5 0 0 1 .708 0z"/>
+        </svg>
+      `;
+      btn.style.color = '#4caf50';
+      btn._copyResetTimer = setTimeout(() => {
+        btn.innerHTML = btn.dataset.originalHtml || btn.innerHTML;
+        btn.style.color = '';
+        btn._copyResetTimer = null;
+      }, 1500);
     }
 
     let loadSeq = 0;
@@ -2888,15 +2936,65 @@
       `;
     }
 
+    function encodePathSegments(pathStr) {
+      return String(pathStr).split('/').map(encodeURIComponent).join('/');
+    }
+
+    function threadGithubUrl(thread) {
+      if (!feedbackData || !feedbackData.repo || !thread || !thread.path) return null;
+      const parts = String(feedbackData.repo).split('/');
+      if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+      const ref = feedbackData.headRefName || feedbackData.headRefOid;
+      if (!ref) return null;
+      const lineRef = Number(thread.line || thread.originalLine);
+      const anchor = Number.isInteger(lineRef) && lineRef > 0 ? `#L${lineRef}` : '';
+      return (
+        `https://github.com/${encodeURIComponent(parts[0])}/${encodeURIComponent(parts[1])}` +
+        `/blob/${encodePathSegments(ref)}/${encodePathSegments(thread.path)}${anchor}`
+      );
+    }
+
+    function escapeAttr(text) {
+      if (!text) return '';
+      return String(text)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function renderThreadFilePathHtml(thread, displayLabel) {
+      const githubUrl = threadGithubUrl(thread);
+      const canOpenLocal = Boolean(
+        thread.localPath && typeof dashboardHost.openLocalFile === 'function',
+      );
+      if (canOpenLocal) {
+        const href = githubUrl ? escapeAttr(githubUrl) : '#';
+        const targetAttrs = githubUrl ? ' target="_blank" rel="noopener noreferrer"' : '';
+        const title = githubUrl
+          ? 'Open local file in side pane (falls back to GitHub)'
+          : 'Open local file in side pane';
+        return `<a class="file-path" href="${href}" data-local-path="${escapeAttr(thread.localPath)}"${targetAttrs} title="${escapeAttr(title)}">${escapeHtml(displayLabel)}</a>`;
+      }
+      if (githubUrl) {
+        const ref = feedbackData.headRefName || feedbackData.headRefOid;
+        return `<a class="file-path" href="${escapeAttr(githubUrl)}" target="_blank" rel="noopener noreferrer" title="${escapeAttr(`Open on GitHub (${ref})`)}">${escapeHtml(displayLabel)}</a>`;
+      }
+      return `<span class="file-path">${escapeHtml(displayLabel)}</span>`;
+    }
+
     function renderThreadHeaderHtml(thread, badgesHtml) {
       const lineRef = thread.line || thread.originalLine;
       const displaySuffix = lineRef ? `:${lineRef}` : ' (File)';
       const copySuffix = lineRef ? `:${lineRef}` : '';
+      const displayLabel = `${thread.path}${displaySuffix}`;
+      const copyText = `${thread.path}${copySuffix}`;
+      const filePathHtml = renderThreadFilePathHtml(thread, displayLabel);
       return `
         <div class="thread-header">
           <div style="display: flex; align-items: center; gap: 4px;">
-            <span class="file-path">${thread.path}${displaySuffix}</span>
-            <button class="copy-btn" onclick="copyToClipboard('${thread.path}${copySuffix}', this)" title="Copy file path and line number">
+            ${filePathHtml}
+            <button type="button" class="copy-btn" data-copy-text="${escapeAttr(copyText)}" onclick="copyToClipboard(this.dataset.copyText, this)" title="Copy file path and line number">
               <svg width="14" height="14" fill="currentColor" viewBox="0 0 16 16">
                 <path d="M4 1.5H3a2 2 0 0 0-2 2V14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V3.5a2 2 0 0 0-2-2h-1v1h1a1 1 0 0 1 1 1V14a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1h1v-1z"/>
                 <path d="M9.5 1a.5.5 0 0 1 .5.5v1a.5.5 0 0 1-.5.5h-3a.5.5 0 0 1-.5-.5v-1a.5.5 0 0 1 .5-.5h3zm-3-1A1.5 1.5 0 0 0 5 1.5v1A1.5 1.5 0 0 0 6.5 4h3A1.5 1.5 0 0 0 11 2.5v-1A1.5 1.5 0 0 0 9.5 0h-3z"/>
@@ -3059,7 +3157,7 @@
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#039;");
+        .replace(/'/g, "&#39;");
     }
 
     function refreshActionEffect(threadId) {

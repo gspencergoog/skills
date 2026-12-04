@@ -49,7 +49,7 @@ python3 <skill-dir>/scripts/recommend_reviewers.py --dir <repo-dir>
 | `--repo <owner/repo>` | Canonical GitHub repository slug such as `octo-org/widgets`. |
 | `--exclude-author <val>` | Repeatable or comma-separated logins, emails, or full names to exclude from self-review. |
 | `--packrat-db <path>` | Custom path to `repos.sqlite` (defaults to `~/.local/share/packrat/repos.sqlite`). |
-| `--json` | Emit structured JSON output instead of the Markdown report. |
+| `--json` | Emit structured JSON output instead of the Markdown report (redirect `2>/dev/null` if your shell merges stderr into stdout). |
 
 ### 2. Review Packrat Coverage and Fallback Notes
 

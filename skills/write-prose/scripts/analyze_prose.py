@@ -2905,6 +2905,24 @@ def _parse_cli_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def has_violations(result: dict[str, Any]) -> bool:
+    """Returns True when an `analyze_prose` result has errors or non-advisory violations."""
+    if "error" in result:
+        return True
+    violations = result.get("violations")
+    if not isinstance(violations, dict):
+        return False
+    for key, val in violations.items():
+        if key == "rare_domain_nouns_advisory":
+            continue
+        if isinstance(val, dict):
+            if val.get("flagged"):
+                return True
+        elif isinstance(val, list) and val:
+            return True
+    return False
+
+
 if __name__ == "__main__":
     if len(sys.argv) < 2 and sys.stdin.isatty():
         print(json.dumps({"error": "Usage: analyze_prose.py <path-to-file | ->"}))
@@ -2923,3 +2941,4 @@ if __name__ == "__main__":
         profile=args.profile,
     )
     print(json.dumps(result, indent=2))
+    sys.exit(1 if has_violations(result) else 0)

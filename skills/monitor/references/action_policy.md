@@ -10,7 +10,7 @@ Check `prs[pr].mine` before taking any action:
 - When `mine` is `false` in author mode, the pull request is watch-only. `monitor_prs.py` updates the `stack_board` pane in place, and neither agent ever pushes commits, reruns workflows, or changes branches on that pull request.
 - Under `--reviews` (reviewer mode), `monitor_prs.py` tracks incoming and active reviews across the user's review queue (`mine` is `false` on every reviewed pull request). By default in `--reviews --daemon`, the daemon updates the A2UI review-queue pane (`REVIEW_BOARD_COMPONENTS`), `last.json`, and `events.jsonl` in the background without waking the main agent. When `--wake-on-review` is passed, the daemon sends an `agentapi send-message` batch notification on actionable reviewer events. Neither agent ever changes branches, pushes commits, or reruns CI jobs on reviewed pull requests.
 - Under `--mine`, every watched pull request is the user's (`mine` is `true`), so the routing below applies to each event. The events reach the main agent only when the daemon was started with `--wake`. Then an actionable event wakes the conversation, and the passive events seen in the same debounce window travel with it. Without `--wake`, `--mine --daemon` updates the pane, `last.json`, and `events.jsonl` in the background and never wakes the main agent.
-- While `/monitor` is active, `monitor_prs.py` owns the `stack_board` surface (`surfaceId: "monitor"`) in the A2UI Pane and clears stale surfaces on each sync. Neither agent may call `render_a2ui` to open a separate `progress_board`, `stack_board`, or `git-stack` surface during CI remediation or stack rebases.
+- While `/monitor` is active, `monitor_prs.py` owns the `stack_board` surface (`surfaceId: "monitor"`) in the Sideshow pane and clears stale surfaces on each sync. Neither agent may call `render_sideshow` to open a separate `progress_board`, `stack_board`, or `git-stack` surface during CI remediation or stack rebases.
 
 ## 2. Daemon Control Commands (`control.jsonl`)
 
@@ -28,7 +28,7 @@ echo '{"ack": 1}' >> <state-dir>/control.jsonl
 
 ## 3. Routing by `suggested_action`
 
-Each item in `events[]` includes `actionable` (`true` or `false`) and an advisory `suggested_action` field. When `--actionable-only` is passed, passive events (`actionable == false`) update `state.json`, `board.a2ui`, and the live A2UI Pane JSONL store in place without waking the conversation. `--actionable-only` has no effect under `--mine`.
+Each item in `events[]` includes `actionable` (`true` or `false`) and an advisory `suggested_action` field. When `--actionable-only` is passed, passive events (`actionable == false`) update `state.json`, `board.a2ui`, and the live Sideshow JSONL store in place without waking the conversation. `--actionable-only` has no effect under `--mine`.
 
 `pr_added` and `pr_removed` (under `--mine` only) are passive and need no action: the daemon has already added or removed the board row. Mention them in the summary when they arrive in a batch.
 
@@ -98,7 +98,7 @@ Suggested on `human_threads` or when `review_decision` becomes `CHANGES_REQUESTE
 
 Suggested when a pull request has `review_decision == "APPROVED"` and all required checks pass:
 
-1. Inform the user that the pull request is green and ready to merge (and include `[A2UI Pane](sidecar://a2ui-pane/a2ui-pane/)` when `a2ui-pane` is installed).
+1. Inform the user that the pull request is green and ready to merge (and include `[Sideshow](sidecar://sideshow/sideshow/)` when `sideshow` is installed).
 2. Do not merge the pull request or enable auto-merge unless the user explicitly asks you to do so.
 3. Stop the daemon if monitoring is no longer needed:
    ```bash
@@ -109,23 +109,20 @@ Suggested when a pull request has `review_decision == "APPROVED"` and all requir
 
 Suggested on actionable reviewer events under `--reviews`, or triggered when the user clicks **Review** or **Re-review** on a review-queue card:
 
-1. On a `--reviews --wake-on-review` wakeup, summarize the updated review items, link `[A2UI Pane](sidecar://a2ui-pane/a2ui-pane/)`, and acknowledge the batch in `control.jsonl`:
+1. On a `--reviews --wake-on-review` wakeup, summarize the updated review items, link `[Sideshow](sidecar://sideshow/sideshow/)`, and acknowledge the batch in `control.jsonl`:
    ```bash
    echo '{"ack": <batch_id>}' >> <state-dir>/control.jsonl
    ```
    Do not start a review automatically on a daemon wakeup unless the user asks you to review a pull request.
 2. When the user clicks **Review** or **Re-review** in the pane, the host sends `<a2ui-action>` with `name: "trigger_pr_review"` and `context: {"pr": "<display_id>", "key": "<repo>#<number>", "repo": "<repo>", "number": <number>, "url": "<url>", "headSha": "<sha>"}`:
-   - If `agentapi` is on `PATH`, start an isolated conversation for the review:
-     ```bash
-     env -u ANTIGRAVITY_SOURCE_METADATA agentapi new-conversation --title "Review <repo>#<number>" "/pr-review <url>"
-     ```
-     Pass only `"/pr-review <url>"` as the prompt. Omit the pull request title and branch name so [pr-review](../../pr-review/SKILL.md) Stage 1 blind diff summary stays unanchored. Reply with `[Review <repo>#<number>](conversation://<id>)`.
-   - If `agentapi` is not on `PATH`, run [pr-review](../../pr-review/SKILL.md) inline on `<url>`.
+   - Run `python3 <skill-dir>/scripts/launch_feedback.py --mode review --repo <repo> --pr <number> --url <url>`.
+   - If the script returns `status: "launched"`, reply with `[Review <repo>#<number>](conversation://<conversation_id>)`. The launcher passes only `"/pr-review <url>"` as the prompt (omitting the pull request title and branch name so [pr-review](../../pr-review/SKILL.md) Stage 1 blind diff summary stays unanchored) and never prompts to clone repositories without a local checkout.
+   - If the script returns `status: "error"` because neither `new_convo` nor `agentapi` is available, run [pr-review](../../pr-review/SKILL.md) inline on `<url>`.
 3. When the user clicks **Mute** (`name: "mute_review_pr"`) on an active review row or **Unhide** (`name: "unmute_review_pr"`) inside the bottom **Muted & Dormant** drawer, update `~/.config/monitor/review_overrides.json` and refresh `monitor.jsonl` in place by running `monitor_prs.py --reviews --mute <key> --once` (or `--unmute <key> --once`) against the same `--state` and `--conversation-id`. Muting and unhiding are local queue operations only: never remove reviewers, close pull requests, or post comments on GitHub when handling `mute_review_pr` or `unmute_review_pr`.
 
 ### `<a2ui-action>` `trigger_pr_feedback` (My Open PRs Mode)
 
-Triggered when the user clicks **Feedback** on a `--mine` card (`context`: `{"pr": "<display_id>", "key": "<repo>#<number>", "repo": "<repo>", "number": <number>, "url": "<url>", "headSha": "<sha>", "headRef": "<branch>"}`):
+Triggered when the user clicks **Address Feedback** on a `--mine` card (`context`: `{"pr": "<display_id>", "key": "<repo>#<number>", "repo": "<repo>", "number": <number>, "url": "<url>", "headSha": "<sha>", "headRef": "<branch>"}`):
 
 1. Run `python3 <skill-dir>/scripts/launch_feedback.py --repo <repo> --pr <number> --url <url> --head-ref <branch>`.
 2. If the script returns `status: "launched"`, reply in chat with `[Feedback <repo>#<number>](conversation://<conversation_id>)`.
@@ -133,7 +130,7 @@ Triggered when the user clicks **Feedback** on a `--mine` card (`context`: `{"pr
 
 ## 4. Confirmation Gates
 
-Pause and ask the user for confirmation in the main agent (using `render_a2ui` with `template: "confirm_gate"`, `surfaceId: "monitor-confirm"`, and `stack: true`, or `ask_question` when `a2ui-pane` is unavailable) before pushing when any of the following conditions hold:
+Pause and ask the user for confirmation in the main agent (using `render_sideshow` with `template: "confirm_gate"`, `surfaceId: "monitor-confirm"`, and `stack: true`, or `ask_question` when `sideshow` is unavailable) before pushing when any of the following conditions hold:
 
 1. The push requires `--force` or `--force-with-lease`.
 2. The proposed fix changes files outside the pull request's existing diff against `base_ref`.

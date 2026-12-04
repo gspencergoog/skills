@@ -347,6 +347,7 @@ Allowed frontmatter keys are `name`, `description`, `license`, `compatibility`, 
 ##### Body
 
 Write instructions for using the skill and its bundled resources.
+- Author skills to be framework-agnostic: avoid referencing local `~/cmd` wrappers or host-specific `<appDataDir>/brain/<conversation-id>` paths (use `<conversation-artifact-dir>` and `<conversation-scratch-dir>` instead), and generalize `Use when` trigger concepts in `SKILL.md` frontmatter rather than relying only on narrow quoted user phrases.
 
 ### Step 5: Linting and Validating the Skill
 

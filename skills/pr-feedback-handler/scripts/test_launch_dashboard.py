@@ -1419,6 +1419,42 @@ class TestAutoApproveMode(unittest.TestCase):
         self.assertEqual(repo, "octocat/hello-world")
         self.assertEqual(oid, "deadbeef")
 
+    def test_attach_local_file_paths(self):
+        from launch_dashboard import _attach_local_file_paths
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_dir = os.path.join(tmpdir, "src")
+            os.makedirs(src_dir, exist_ok=True)
+            existing = os.path.join(src_dir, "parser.ts")
+            with open(existing, "w", encoding="utf-8") as f:
+                f.write("export const x = 1;\n")
+
+            threads = [
+                {"id": "t1", "path": "src/parser.ts"},
+                {"id": "t2", "path": "src/missing.ts"},
+                {"id": "t3", "path": "../outside.ts"},
+                {"id": "t4", "path": "/etc/passwd"},
+            ]
+            git_state = {
+                "isGit": True,
+                "isCorrectRepo": True,
+                "worktreePath": tmpdir,
+            }
+            _attach_local_file_paths(threads, git_state)
+
+            self.assertEqual(threads[0].get("localPath"), os.path.normpath(existing))
+            self.assertNotIn("localPath", threads[1])
+            self.assertNotIn("localPath", threads[2])
+            self.assertNotIn("localPath", threads[3])
+
+            # Does not attach when repo does not match
+            wrong_repo_threads = [{"id": "t1", "path": "src/parser.ts"}]
+            _attach_local_file_paths(
+                wrong_repo_threads,
+                {"isGit": True, "isCorrectRepo": False, "worktreePath": tmpdir},
+            )
+            self.assertNotIn("localPath", wrong_repo_threads[0])
+
     def test_dump_json_and_git_state_json_cli(self):
         import io
         from contextlib import redirect_stdout

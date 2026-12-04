@@ -9,6 +9,7 @@ the Agent Skills specification.
 import sys
 import os
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional, Any, Set
 
@@ -54,10 +55,22 @@ TRIGGER_RE = re.compile(r"\buse when\b", re.IGNORECASE)
 SECOND_PERSON_RE = re.compile(r"\b(you|your|yours|I|we|us|our)\b")
 QUOTED_SPAN_RE = re.compile(r'"[^"]*"')
 FLAG_GLOSS_RE = re.compile(r"--[A-Za-z][\w-]*[^()\n]{0,20}\(")
-BODY_WHEN_TO_USE_RE = re.compile(r"^#{1,6}\s+when to use\b", re.IGNORECASE | re.MULTILINE)
+BODY_WHEN_TO_USE_RE = re.compile(
+    r"^#{1,6}\s+when to use\b", re.IGNORECASE | re.MULTILINE
+)
 NON_VERB_OPENERS = {
-    "a", "an", "the", "this", "guide", "guidelines", "best", "framework",
-    "comprehensive", "unified", "safe", "master",
+    "a",
+    "an",
+    "the",
+    "this",
+    "guide",
+    "guidelines",
+    "best",
+    "framework",
+    "comprehensive",
+    "unified",
+    "safe",
+    "master",
 }
 PUFFERY_RE = re.compile(
     r"\b(?:comprehensive|robust|seamless(?:ly)?|leverage[sd]?|delve[sd]?|powerful|"
@@ -75,7 +88,9 @@ UNQUOTED_COLON_HINT = (
 
 
 class ValidationIssue:
-    def __init__(self, is_error: bool, path: Path, message: str, line_num: Optional[int] = None):
+    def __init__(
+        self, is_error: bool, path: Path, message: str, line_num: Optional[int] = None
+    ):
         self.is_error = is_error
         self.path = path
         self.message = message
@@ -89,7 +104,9 @@ class ValidationIssue:
         return f"[{prefix}] {location}: {self.message}"
 
 
-def parse_yaml_frontmatter(content: str) -> Tuple[Optional[Dict[str, Any]], str, Optional[str]]:
+def parse_yaml_frontmatter(
+    content: str,
+) -> Tuple[Optional[Dict[str, Any]], str, Optional[str]]:
     """
     Parses YAML frontmatter enclosed by '---' markers.
     Returns (frontmatter_dict, markdown_body, parse_error_message).
@@ -107,6 +124,7 @@ def parse_yaml_frontmatter(content: str) -> Tuple[Optional[Dict[str, Any]], str,
     # 1. Use PyYAML if available
     try:
         import yaml
+
         try:
             parsed = yaml.safe_load(raw_yaml)
             if parsed is None:
@@ -124,7 +142,11 @@ def parse_yaml_frontmatter(content: str) -> Tuple[Optional[Dict[str, Any]], str,
             if "mapping values are not allowed" in str(e):
                 # Match the fallback parser's hint so both branches report the
                 # same actionable message for an unquoted ': ' in a value.
-                return None, body, f"Invalid YAML syntax in frontmatter: {UNQUOTED_COLON_HINT}"
+                return (
+                    None,
+                    body,
+                    f"Invalid YAML syntax in frontmatter: {UNQUOTED_COLON_HINT}",
+                )
             return None, body, f"Invalid YAML in frontmatter: {e}"
     except ImportError:
         pass
@@ -163,10 +185,16 @@ def parse_yaml_frontmatter(content: str) -> Tuple[Optional[Dict[str, Any]], str,
             current_key = key_match.group(1)
             val_part = key_match.group(2).strip()
             is_block_scalar = val_part in (">-", ">", "|-", "|")
-            is_quoted = (val_part.startswith('"') and val_part.endswith('"') and len(val_part) >= 2) or (
-                val_part.startswith("'") and val_part.endswith("'") and len(val_part) >= 2
+            is_quoted = (
+                val_part.startswith('"')
+                and val_part.endswith('"')
+                and len(val_part) >= 2
+            ) or (
+                val_part.startswith("'")
+                and val_part.endswith("'")
+                and len(val_part) >= 2
             )
-            is_nested = (val_part == "")
+            is_nested = val_part == ""
 
             if not is_block_scalar and not is_quoted and val_part != "":
                 if re.search(r":\s", val_part):
@@ -179,7 +207,9 @@ def parse_yaml_frontmatter(content: str) -> Tuple[Optional[Dict[str, Any]], str,
             current_val_lines = [val_part] if (val_part and not is_block_scalar) else []
         elif current_key is not None:
             if line.startswith(" ") or line.startswith("\t"):
-                if stripped.startswith("- ") or re.match(r"^[a-zA-Z0-9_-]+\s*:", stripped):
+                if stripped.startswith("- ") or re.match(
+                    r"^[a-zA-Z0-9_-]+\s*:", stripped
+                ):
                     if is_nested:
                         pass
                     elif not is_block_scalar and not is_quoted:
@@ -199,7 +229,9 @@ def parse_yaml_frontmatter(content: str) -> Tuple[Optional[Dict[str, Any]], str,
     # Clean quotes from values if present
     for k, v in list(metadata.items()):
         if isinstance(v, str):
-            if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
+            if (v.startswith('"') and v.endswith('"')) or (
+                v.startswith("'") and v.endswith("'")
+            ):
                 metadata[k] = v[1:-1].strip()
 
     return metadata, body, None
@@ -258,7 +290,9 @@ def check_description_quality(
             )
         )
     elif length > DESCRIPTION_SOFT_MAX:
-        warn(f"Frontmatter 'description' is {length} characters; aim for {DESCRIPTION_SOFT_MIN} to {DESCRIPTION_SOFT_MAX}.")
+        warn(
+            f"Frontmatter 'description' is {length} characters; aim for {DESCRIPTION_SOFT_MIN} to {DESCRIPTION_SOFT_MAX}."
+        )
     elif length < DESCRIPTION_SOFT_MIN:
         warn(
             f"Frontmatter 'description' is {length} characters; aim for {DESCRIPTION_SOFT_MIN} to {DESCRIPTION_SOFT_MAX} "
@@ -267,34 +301,52 @@ def check_description_quality(
 
     style = description_scalar_style(raw_yaml)
     if style != ">-":
-        warn(f"Frontmatter 'description' uses a {style} scalar; write it as 'description: >-' (folded block) so it wraps and tolerates ': '.")
+        warn(
+            f"Frontmatter 'description' uses a {style} scalar; write it as 'description: >-' (folded block) so it wraps and tolerates ': '."
+        )
 
     if "\n" in description:
-        warn("Frontmatter 'description' contains literal newlines (a '|' scalar); use '>-' so the text folds into one paragraph.")
+        warn(
+            "Frontmatter 'description' contains literal newlines (a '|' scalar); use '>-' so the text folds into one paragraph."
+        )
 
     if not TRIGGER_RE.search(description):
-        warn("Frontmatter 'description' has no 'Use when ...' clause; the router only sees the description, so list the user intents here.")
+        warn(
+            "Frontmatter 'description' has no 'Use when ...' clause; the router only sees the description, so list the user intents here."
+        )
 
     if not _opener_is_third_person(description):
-        warn("Frontmatter 'description' should open with a third-person capability statement (e.g. 'Reviews ...', 'Merges ...'), not an imperative or a noun phrase.")
+        warn(
+            "Frontmatter 'description' should open with a third-person capability statement (e.g. 'Reviews ...', 'Merges ...'), not an imperative or a noun phrase."
+        )
 
     unquoted = QUOTED_SPAN_RE.sub("", description)
     person = SECOND_PERSON_RE.search(unquoted)
     if person:
-        warn(f"Frontmatter 'description' uses first or second person ('{person.group(0)}'); describe the capability in third person.")
+        warn(
+            f"Frontmatter 'description' uses first or second person ('{person.group(0)}'); describe the capability in third person."
+        )
 
     if FLAG_GLOSS_RE.search(description):
-        warn("Frontmatter 'description' glosses a flag with a parenthetical; list bare flag names only and explain them in the body.")
+        warn(
+            "Frontmatter 'description' glosses a flag with a parenthetical; list bare flag names only and explain them in the body."
+        )
 
     puffery = PUFFERY_RE.search(description)
     if puffery:
-        warn(f"Frontmatter 'description' contains the puffery word '{puffery.group(0)}'; state what the skill does instead.")
+        warn(
+            f"Frontmatter 'description' contains the puffery word '{puffery.group(0)}'; state what the skill does instead."
+        )
 
     if EM_DASH in description:
-        warn("Frontmatter 'description' contains an em-dash; use a comma, colon, or separate sentence.")
+        warn(
+            "Frontmatter 'description' contains an em-dash; use a comma, colon, or separate sentence."
+        )
 
     if BODY_WHEN_TO_USE_RE.search(body):
-        warn("SKILL.md body has a 'When to use' section; move its triggers into the frontmatter description, which is the only part the router reads.")
+        warn(
+            "SKILL.md body has a 'When to use' section; move its triggers into the frontmatter description, which is the only part the router reads."
+        )
 
     return issues
 
@@ -323,7 +375,11 @@ def validate_skill_file(skill_md_path: Path) -> List[ValidationIssue]:
     issues: List[ValidationIssue] = []
 
     if not skill_md_path.exists() or not skill_md_path.is_file():
-        issues.append(ValidationIssue(True, skill_md_path, "File does not exist or is not a regular file."))
+        issues.append(
+            ValidationIssue(
+                True, skill_md_path, "File does not exist or is not a regular file."
+            )
+        )
         return issues
 
     skill_dir = skill_md_path.parent
@@ -356,7 +412,11 @@ def validate_skill_file(skill_md_path: Path) -> List[ValidationIssue]:
         # Validate 'name'
         name = metadata.get("name")
         if not name:
-            issues.append(ValidationIssue(True, skill_md_path, "Frontmatter is missing required 'name' field."))
+            issues.append(
+                ValidationIssue(
+                    True, skill_md_path, "Frontmatter is missing required 'name' field."
+                )
+            )
         else:
             if name != folder_name:
                 issues.append(
@@ -370,12 +430,28 @@ def validate_skill_file(skill_md_path: Path) -> List[ValidationIssue]:
         # Validate 'description'
         description = metadata.get("description")
         if not description:
-            issues.append(ValidationIssue(True, skill_md_path, "Frontmatter is missing required 'description' field."))
+            issues.append(
+                ValidationIssue(
+                    True,
+                    skill_md_path,
+                    "Frontmatter is missing required 'description' field.",
+                )
+            )
         elif len(description.strip()) < 10:
-            issues.append(ValidationIssue(True, skill_md_path, "Frontmatter 'description' is too short (must be >= 10 characters)."))
+            issues.append(
+                ValidationIssue(
+                    True,
+                    skill_md_path,
+                    "Frontmatter 'description' is too short (must be >= 10 characters).",
+                )
+            )
         else:
             raw_yaml = content.split("---", 2)[1] if content.startswith("---") else ""
-            issues.extend(check_description_quality(description, raw_yaml, body or "", skill_md_path))
+            issues.extend(
+                check_description_quality(
+                    description, raw_yaml, body or "", skill_md_path
+                )
+            )
 
     # 2. Directory Clutter & Structure Validation
     if skill_dir.exists() and skill_dir.is_dir():
@@ -391,7 +467,10 @@ def validate_skill_file(skill_md_path: Path) -> List[ValidationIssue]:
                         )
                     )
             elif child.is_dir():
-                if child.name.lower() not in ALLOWED_SUBDIRECTORIES and not child.name.startswith("."):
+                if (
+                    child.name.lower() not in ALLOWED_SUBDIRECTORIES
+                    and not child.name.startswith(".")
+                ):
                     issues.append(
                         ValidationIssue(
                             False,
@@ -413,9 +492,11 @@ def validate_skill_file(skill_md_path: Path) -> List[ValidationIssue]:
             )
 
         # Find relative markdown links ](target)
-        link_pattern = re.compile(r'\]\(([^)]+)\)')
+        link_pattern = re.compile(r"\]\(([^)]+)\)")
         in_code_block = False
-        start_line_offset = content.count('\n', 0, content.find(body) if body in content else 0) + 1
+        start_line_offset = (
+            content.count("\n", 0, content.find(body) if body in content else 0) + 1
+        )
 
         for idx, line in enumerate(body.splitlines()):
             line_num = start_line_offset + idx
@@ -426,10 +507,12 @@ def validate_skill_file(skill_md_path: Path) -> List[ValidationIssue]:
             if in_code_block:
                 continue
 
-            line_no_inline_code = re.sub(r'`[^`]+`', '', line)
+            line_no_inline_code = re.sub(r"`[^`]+`", "", line)
             for match in link_pattern.finditer(line_no_inline_code):
-                link_target = match.group(1).split('#')[0].strip()
-                if not link_target or link_target.startswith(('http://', 'https://', 'mailto:', 'file://')):
+                link_target = match.group(1).split("#")[0].strip()
+                if not link_target or link_target.startswith(
+                    ("http://", "https://", "mailto:", "file://")
+                ):
                     continue
                 target_path = (skill_dir / link_target).resolve()
                 if not check_exact_case_path_exists(skill_dir, link_target):
@@ -485,14 +568,33 @@ def find_skill_md_files(target: Path) -> List[Path]:
     return []
 
 
-def lint_skills(target_path: Path) -> int:
-    """Main linting function for CLI entrypoint."""
-    skill_files = find_skill_md_files(target_path)
+def lint_skills(target_paths: Path | Sequence[Path]) -> int:
+    """Main linting function for CLI entrypoint across one or more target paths."""
+    targets = [target_paths] if isinstance(target_paths, Path) else list(target_paths)
+    if not targets:
+        targets = [Path.cwd()]
+
+    skill_files: list[Path] = []
+    seen: set[Path] = set()
+    missing_targets: list[Path] = []
+    for target_path in targets:
+        found = find_skill_md_files(target_path)
+        if not found:
+            missing_targets.append(target_path)
+            continue
+        for skill_file in found:
+            resolved = skill_file.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                skill_files.append(skill_file)
+
+    for missing in missing_targets:
+        print(f"No SKILL.md files found at target: {missing}")
+
     if not skill_files:
-        print(f"No SKILL.md files found at target: {target_path}")
         return 1
 
-    total_errors = 0
+    total_errors = len(missing_targets)
     total_warnings = 0
 
     print(f"Linting {len(skill_files)} skill file(s)...\n")
@@ -518,5 +620,5 @@ def lint_skills(target_path: Path) -> int:
 
 
 if __name__ == "__main__":
-    target = Path(sys.argv[1]) if len(sys.argv) > 1 else Path.cwd()
-    sys.exit(lint_skills(target))
+    targets = [Path(arg) for arg in sys.argv[1:]] if len(sys.argv) > 1 else [Path.cwd()]
+    sys.exit(lint_skills(targets))

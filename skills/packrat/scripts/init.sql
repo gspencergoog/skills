@@ -379,6 +379,7 @@ SELECT
   p.number, p.node_id, p.title, p.url, p.state, p.is_draft, p.author, p.author_type,
   p.base_ref, p.head_ref, p.head_sha, p.head_committed_date, p.head_repo_owner,
   p.is_cross_repository, p.mergeable, p.merge_state_status, p.review_decision,
+  p.additions, p.deletions,
   p.auto_merge_enabled_at, p.created_at, p.updated_at, p.merged_at, p.closed_at,
   p.live_fetched_at,
   ro.state AS rollup_state,

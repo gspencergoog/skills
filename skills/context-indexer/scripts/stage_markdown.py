@@ -446,7 +446,9 @@ def _resolve_link_target(
 ) -> tuple[str, str, bool, bool]:
     """Resolves a link target into (target_path, anchor, is_external, target_exists)."""
     target = raw_target.strip().split()[0].strip("<>")
-    if target.startswith(("http://", "https://", "mailto:", "conversation://")):
+    if target.startswith(
+        ("http://", "https://", "mailto:", "conversation://", "file://")
+    ):
         return target, "", True, True
 
     path_part, _, anchor = target.partition("#")
@@ -663,6 +665,16 @@ def _expand_single_pattern(root: Path, item: str) -> list[str]:
     matches = sorted(glob.glob(pattern, recursive=True))
     if not matches and Path(pattern).is_file():
         matches = [pattern]
+    if not matches and not os.path.isabs(item):
+        resolved_root = root.resolve()
+        cwd_matches = sorted(glob.glob(item, recursive=True))
+        if not cwd_matches and Path(item).is_file():
+            cwd_matches = [item]
+        matches = [
+            m
+            for m in cwd_matches
+            if Path(m).is_file() and Path(m).resolve().is_relative_to(resolved_root)
+        ]
     return [_to_repo_rel(root, m) for m in matches if Path(m).is_file()]
 
 

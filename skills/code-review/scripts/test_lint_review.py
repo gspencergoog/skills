@@ -2208,6 +2208,45 @@ class TestUsageErrorsAndHelp(unittest.TestCase, _TempWorkspaceMixin):
             "file existence, line bounds, and Evidence: Read quote checks", out
         )
 
+    def test_export_normalizes_markdown_file_links_in_file_field(self):
+        from lint_review import export_report_to_json
+
+        report_md = """\
+## Summary
+Reviewed 1 file.
+
+## Review Comments (Ordered by Severity)
+
+### M1. Missing guard
+- **File**: [vertex_embedder.py](file:///tmp/pr-review-kaqt06gp/skills/packrat/scripts/vertex_embedder.py)
+- **Line**: `248`
+- **Severity**: `medium`
+- **Evidence**: `Executed` — `python3 -m unittest` — failed on empty input
+- **Body**: Input can be empty.
+- **Why**: Crashes at runtime.
+- **Suggestion**: Guard empty input.
+
+## Questions
+
+### Q1. Should retries be capped?
+- **File**: [vertex_embedder.py](file:///tmp/pr-review-kaqt06gp/skills/packrat/scripts/vertex_embedder.py#L250)
+- **Line**: `250`
+- **Evidence**: `Speculation` — retry loop looks unbounded
+- **Why**: Could hang on transient errors (`medium`).
+- **To settle**: Check caller timeout.
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_json = pathlib.Path(tmp) / "review_results.json"
+            exported = export_report_to_json(parse_report(report_md), out_json)
+            self.assertEqual(
+                exported["findings"][0]["file_path"],
+                "skills/packrat/scripts/vertex_embedder.py",
+            )
+            self.assertEqual(
+                exported["questions"][0]["file_path"],
+                "skills/packrat/scripts/vertex_embedder.py",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

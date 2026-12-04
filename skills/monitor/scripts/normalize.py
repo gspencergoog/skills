@@ -466,6 +466,12 @@ def canonical_pr_repo(raw: dict[str, Any], fallback_repo: str | None = None) -> 
     raise ValueError("Cannot determine repository from PR payload")
 
 
+def _opt_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 def normalize_pr(raw: dict[str, Any], viewer: str, repo: str | None = None) -> PrSnapshot:
     """Maps a GraphQL ``pullRequest`` node into a ``PrSnapshot``."""
     url = str(raw.get("url") or "")
@@ -521,6 +527,8 @@ def normalize_pr(raw: dict[str, Any], viewer: str, repo: str | None = None) -> P
         viewer_last_comment_at=viewer_comment_at,
         author_last_comment_at=author_comment_at,
         discussion_watermark=watermark,
+        additions=_opt_int(raw.get("additions")),
+        deletions=_opt_int(raw.get("deletions")),
     )
 
 

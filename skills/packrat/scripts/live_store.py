@@ -110,6 +110,8 @@ MIRROR_LIVE_FIELDS: tuple[str, ...] = (
     "is_cross_repository",
     "mergeable",
     "review_decision",
+    "additions",
+    "deletions",
     "updated_at",
     "merged_at",
     "closed_at",
@@ -621,7 +623,8 @@ class LiveStoreMixin:
         cols = ", ".join(f"p.{c}" for c in PR_LIVE_COLUMNS)
         return self.conn.execute(
             f"""
-            SELECT {cols}, p.body AS body, ro.state AS rollup_state, ro.total AS rollup_total,
+            SELECT {cols}, p.body AS body, p.additions AS additions, p.deletions AS deletions,
+                   ro.state AS rollup_state, ro.total AS rollup_total,
                    ro.head_oid AS rollup_head_oid
             FROM pull_requests p
             LEFT JOIN pr_rollup ro ON ro.repo_id = p.repo_id AND ro.pr_number = p.number
@@ -644,6 +647,10 @@ class LiveStoreMixin:
                 changed.append(f)
         if rec.body is not None and old["body"] != rec.body:
             changed.append("body")
+        if rec.additions is not None and old["additions"] != rec.additions:
+            changed.append("additions")
+        if rec.deletions is not None and old["deletions"] != rec.deletions:
+            changed.append("deletions")
         return changed
 
     def _write_pr_live_in_tx(self, rec: PrLiveRecord, now_iso: str) -> None:
@@ -665,6 +672,16 @@ class LiveStoreMixin:
             self.conn.execute(
                 "UPDATE pull_requests SET body = ? WHERE repo_id = ? AND number = ?",
                 (rec.body, rec.repo_id, rec.number),
+            )
+        if rec.additions is not None or rec.deletions is not None:
+            self.conn.execute(
+                """
+                UPDATE pull_requests
+                SET additions = COALESCE(?, additions),
+                    deletions = COALESCE(?, deletions)
+                WHERE repo_id = ? AND number = ?
+                """,
+                (rec.additions, rec.deletions, rec.repo_id, rec.number),
             )
         if rec.head_sha:
             self.conn.execute(

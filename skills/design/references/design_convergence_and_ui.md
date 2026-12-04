@@ -10,7 +10,7 @@ This reference provides the decision-to-UI routing table, footer and multi-turn 
 
 ## 1. Decision-to-UI Routing
 
-Whenever Phase 2 raises 2 or more decisions, render an interactive surface instead of trailing prose questions. Treat built-in `genui` templates and bespoke A2UI Express (`dsl` without `template`) as co-equal choices. Always call `a2ui_instructions` once per session before writing custom `dsl`.
+Whenever Phase 2 raises 2 or more decisions, render an interactive surface instead of trailing prose questions. Treat built-in `sideshow` templates and bespoke A2UI Express (`dsl` without `template`) as co-equal choices. Always call `sideshow_instructions` once per session before writing custom `dsl`.
 
 | Decision shape | Surface choice | Mode & key mechanics |
 | :--- | :--- | :--- |
@@ -24,7 +24,7 @@ Whenever Phase 2 raises 2 or more decisions, render an interactive surface inste
 | Mixed question tiers (scope + fork + tuner in one turn) | Improvised Express: **Multi-Tier Worksheet** | `mode: "pane"`. Combine `QuickChoice`, `ConsequenceCard`, and `Table` or `Slider` blocks above one shared notes field and submit button. |
 | More than 4 deep architectural forks | Improvised Express: **1-by-1 `Stepper` Deck** | `mode: "pane"`, `replace: true`. Render `Stepper($/steps, $/currentStep, "active")` above one fork per turn, advancing `$/currentStep` as answers arrive. |
 
-Copy-pasteable Express v1.0 snippets for all four improvised patterns live in `genui`'s `references/templates.md` under `## Improvising Custom A2UI Express Surfaces`.
+Copy-pasteable Express v1.0 snippets for all four improvised patterns live in `sideshow`'s `references/templates.md` under `## Improvising Custom A2UI Express Surfaces`.
 
 ### Footer Controls: Review Toggle (`runReview`) & Fast-Path Escape Hatch
 
@@ -47,7 +47,7 @@ Open: <active fork IDs and topics> (<strikes>/2 backtrack resets used, if any)
 
 If an answer or write-in invalidates an earlier premise, move the affected `Settled` entries back to `Open` and revisit only those forks. Cap premise resets at 2 strikes before rendering one direct tie-breaker surface instead of looping.
 
-### Cross-Harness Fallback (When `a2ui-pane` Is Not Installed)
+### Cross-Harness Fallback (When `sideshow` Is Not Installed)
 
 1. Use your host's structured question tool (`ask_question` or `AskUserQuestion`). Place `(Recommended)` on the first option and include `"Defer"` where appropriate.
 2. If no question tool exists, present a numbered list in chat (`(Recommended)` first) and end your turn to wait for the user's reply.

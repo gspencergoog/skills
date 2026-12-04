@@ -2997,13 +2997,36 @@
     }
   }
 
+  function cleanFindingFilePath(rawPath) {
+    const text = String(rawPath || '').trim().replace(/^`|`$/g, '').trim();
+    if (!text) return '';
+    const linkMatch = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(text);
+    if (linkMatch) {
+      const label = linkMatch[1].trim().replace(/^`|`$/g, '').trim();
+      const target = linkMatch[2].trim();
+      if (target.startsWith('file://')) {
+        const fsPath = decodeURIComponent(target.slice(7).split('#')[0]);
+        const tempMatch = /^.*\/pr-review-[^/]+\/(.+)$/.exec(fsPath);
+        if (tempMatch) return tempMatch[1].replace(/^\.\//, '');
+      }
+      return label.replace(/^\.\//, '');
+    }
+    if (text.startsWith('file://')) {
+      const fsPath = decodeURIComponent(text.slice(7).split('#')[0]);
+      const tempMatch = /^.*\/pr-review-[^/]+\/(.+)$/.exec(fsPath);
+      return (tempMatch ? tempMatch[1] : fsPath).replace(/^\.\//, '');
+    }
+    return text.replace(/^\.\//, '');
+  }
+
   // Returns a GitHub link to the finding's lines at the PR head commit, or
   // null when the metadata needed to build it is missing.
   function fileUrl(finding) {
     const meta = prMeta();
     const sha = meta.head_sha || reviewData.head_sha;
-    if (!meta.owner || !meta.repo || !sha || !finding.file_path) return null;
-    const path = String(finding.file_path).split('/').map(encodeURIComponent).join('/');
+    const cleanPath = cleanFindingFilePath(finding.file_path);
+    if (!meta.owner || !meta.repo || !sha || !cleanPath) return null;
+    const path = cleanPath.split('/').map(encodeURIComponent).join('/');
     const start = Number(finding.line_start);
     const end = Number(finding.line_end);
     let anchor = '';
@@ -3015,10 +3038,11 @@
   }
 
   function formatFindingLocationHtml(finding) {
+    const cleanPath = cleanFindingFilePath(finding.file_path);
     const hasRange = finding.line_end && finding.line_end !== finding.line_start;
     const locationText = hasRange
-      ? `${finding.file_path}:${finding.line_start}-${finding.line_end}`
-      : `${finding.file_path}:${finding.line_start}`;
+      ? `${cleanPath}:${finding.line_start}-${finding.line_end}`
+      : `${cleanPath}:${finding.line_start}`;
     const url = fileUrl(finding);
     return url
       ? `<a class="file-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" title="Open on GitHub at the PR head commit">${escapeHtml(locationText)}</a>`

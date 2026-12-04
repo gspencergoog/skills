@@ -39,6 +39,8 @@ fragment PrFields on PullRequest {
   headRefOid
   headRefName
   baseRefName
+  additions
+  deletions
   mergeable
   mergeStateStatus
   reviewDecision

@@ -871,6 +871,8 @@ class PrLiveRecord:
     rollup_state: str | None = None
     rollup_total: int | None = None
     body: str | None = None
+    additions: int | None = None
+    deletions: int | None = None
 
 
 @dataclass(frozen=True)

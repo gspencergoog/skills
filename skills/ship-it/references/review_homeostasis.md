@@ -43,7 +43,7 @@ Execute the `code-review` skill on the working directory or branch diff (Steps 1
 2. **Oscillation Detection**:
    - Maintain a list of files and line ranges modified in previous review iterations of the conversation.
    - Flag a potential **oscillation** whenever a finding (especially `LOW` severity) asks to edit lines already modified in a prior pass.
-   - **User Resolution**: For any detected oscillation, do not guess or silently skip. Present the conflicting options via `consequence_cards` in `genui` or your question tool, listing your recommended option first with `(Recommended)`.
+   - **User Resolution**: For any detected oscillation, do not guess or silently skip. Present the conflicting options via `consequence_cards` in `sideshow` or your question tool, listing your recommended option first with `(Recommended)`.
 3. Apply agreed-upon fixes.
 4. Run static analyzer and unit test suite to check fixes.
 5. Create git commit (e.g. `fix(review): address code review feedback - pass N`).
@@ -56,6 +56,6 @@ ______________________________________________________________________
 
 - **Homeostasis Condition**: 0 `critical`, `high`, `medium`, and `low` findings reported (`Questions` excluded).
 - **Worker & Subagent Cleanup**: Explicitly call `swarm{action: "kill"}` on active swarm reviewers and `manage_subagents` (`Action: 'kill_all'`) when review loops complete so no background workers or subagents remain active.
-- **Oscillation Intervention**: `consequence_cards` surface (via `genui`) or interactive question / chat prompt triggered whenever a review recommendation conflicts with code modified in a previous loop pass.
-- **Max Iterations Cap**: Maximum 5 review loops per phase. If issues persist after 5 loops, kill swarm workers and subagents, then present remaining items via `triage_matrix` in `genui` or your question tool.
+- **Oscillation Intervention**: `consequence_cards` surface (via `sideshow`) or interactive question / chat prompt triggered whenever a review recommendation conflicts with code modified in a previous loop pass.
+- **Max Iterations Cap**: Maximum 5 review loops per phase. If issues persist after 5 loops, kill swarm workers and subagents, then present remaining items via `triage_matrix` in `sideshow` or your question tool.
 - **Git Checkpoint Policy**: Always commit changes after each loop iteration so progress is checkpointed and revertable.

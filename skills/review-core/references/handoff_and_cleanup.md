@@ -22,12 +22,12 @@ When invoked by an automated or multi-stage caller (`pr-review`, `ship-it`, or `
 
 ### Standalone Mode (and Non-Clean `--post-design`)
 
-1. **A2UI Pane Surfaces (`genui`)**: When `render_a2ui` (`a2ui-pane`) is reachable (native or via `call_mcp_tool`), read the `genui` skill:
+1. **Sideshow Surfaces**: When `render_sideshow` is reachable (native or via `call_mcp_tool`), read the `sideshow` skill:
    - In `design-review`, render `template: "scorecard"` (`mode: "pane"`, `surfaceId: "design-scorecard"`) from `design_review_results.json`'s numeric-only `scorecard` block. In `code-review`, render `scorecard` only when the review includes a scored quality rubric across 3+ criteria.
    - When `3` or more total findings and questions exist, render `template: "triage_matrix"` (`mode: "pane"`, `stack: true` when stacking with a scorecard) with each item's file/line or target anchor in `trace`. Pre-populate recommended buckets (`Fix now` / `Follow-up` / `Discuss` in `code-review`; `Revise design` / `Accept tradeoff` / `Defer to /plan` in `design-review`).
 2. **One Concise Chat Message, Then End the Turn**:
    - Never print the full review markdown in chat.
-   - Link the report artifact (`review_results.md` or `design_review_results.md`, plus the `--json` file if exported) and `[A2UI Pane](sidecar://a2ui-pane/a2ui-pane/)` if a surface was rendered.
+   - Link the report artifact (`review_results.md` or `design_review_results.md`, plus the `--json` file if exported) and `[Sideshow](sidecar://sideshow/sideshow/)` if a surface was rendered.
    - State the `Verdict` (`Ready` / `Minor Revisions Needed` / `Critical Blockers`), overall score (for `design-review`), finding counts by severity plus question count, any non-empty `packrat` `user_note`, and any Step 5b playbook proposals link.
    - End with one closing question asking which findings to address (or carry into `/plan`) and **stop without editing any workspace files**.
 

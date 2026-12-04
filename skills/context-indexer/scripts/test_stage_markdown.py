@@ -343,6 +343,41 @@ class TestStageMarkdownAndMacros(unittest.TestCase):
             ],
         )
 
+    def test_file_uri_and_cwd_relative_paths_with_root(self) -> None:
+        sub = self.repo_dir / "nested"
+        sub.mkdir()
+        doc = sub / "guide.md"
+        doc.write_text(
+            "# Guide\nSee [code](file:///tmp/example.py#L10-L20).\n",
+            encoding="utf-8",
+        )
+        import os
+
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(self.repo_dir)
+            stage_markdown_main(
+                [
+                    "--root",
+                    str(sub),
+                    "--output-dir",
+                    str(self.out_dir),
+                    "nested/guide.md",
+                ]
+            )
+        finally:
+            os.chdir(old_cwd)
+
+        broken = self._query(
+            f"SELECT file_path, raw_target, reason "
+            f"FROM staged_md_broken_links('{self.out_dir}');"
+        )
+        self.assertEqual(broken, [])
+        sections = self._query(
+            f"SELECT file_path, heading FROM staged_md_sections('{self.out_dir}');"
+        )
+        self.assertEqual(sections, [{"file_path": "guide.md", "heading": "Guide"}])
+
 
 if __name__ == "__main__":
     unittest.main()

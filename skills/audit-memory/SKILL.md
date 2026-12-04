@@ -57,7 +57,7 @@ Inspect `summary.recommended_workers` in `<scratch-dir>/memory_inventory.json`.
 
 Use the three-tier interactive hierarchy from [schemas_and_ui.md](references/schemas_and_ui.md):
 
-1. Tier 1 (`a2ui-pane` worksheet): call `render_a2ui` with the Step 2 `ChoiceCards` surface in `mode: "inline"` (or `mode: "pane"` when pairing with a shard preview table).
+1. Tier 1 (`sideshow` worksheet): call `render_sideshow` with the Step 2 `ChoiceCards` surface in `mode: "inline"` (or `mode: "pane"` when pairing with a shard preview table).
 2. Tier 2 (host question tool): pass the three questions in one batch to `ask_question` or `AskUserQuestion`.
 3. Tier 3 (numbered chat): print the three numbered questions in chat and end the turn to wait for the user's reply.
 
@@ -118,8 +118,8 @@ Write the human-readable audit report to `<conversation-artifact-dir>/memory_aud
 
 Present the checked plan for approval using the Step 5 templates in [schemas_and_ui.md](references/schemas_and_ui.md):
 
-1. Tier 1 (`a2ui-pane`): render `template: "triage_matrix"` in `mode: "pane"` with per-finding buckets (`Apply (Recommended)`, `Keep in memory (skip promotion)`, `Skip`).
-2. Tier 2 (`ask_question`) or Tier 3 (numbered chat): present grouped approval options when `a2ui-pane` is unavailable.
+1. Tier 1 (`sideshow`): render `template: "triage_matrix"` in `mode: "pane"` with per-finding buckets (`Apply (Recommended)`, `Keep in memory (skip promotion)`, `Skip`).
+2. Tier 2 (`ask_question`) or Tier 3 (numbered chat): present grouped approval options when `sideshow` is unavailable.
 
 Wait for the user's triage selection before modifying any file.
 

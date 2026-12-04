@@ -124,7 +124,7 @@ ______________________________________________________________________
 
 5. **Launch Dashboard or Auto-Approve**:
 
-   - **Interactive Pane Mode (Preferred when `review-dashboards` MCP tools are available)**: Call `open_pr_feedback_dashboard` (native tool or via `call_mcp_tool` on the `review-dashboards` server) with `data_dir` (`<conversation-scratch-directory>`), `project_dir` (`<path-to-target-workspace-directory>`), `proposals_file` (`<conversation-scratch-directory>/proposals.json`), and `allow_dirty: true` only when the user explicitly asked for it (the tool refuses a dirty workspace otherwise, matching the launcher's pre-flight check). If the result reports `hosted: false`, fall back to Interactive Web Mode below.
+   - **Interactive Pane Mode (Preferred when `review-dashboards` MCP tools are available)**: Call `open_pr_feedback_dashboard` (native tool or via `call_mcp_tool` on `review-dashboards_mcp`, always trying `call_mcp_tool` or `list_resources` once even when not listed as eager tools while `~/.gemini/jetski/mcp/review-dashboards_mcp/*.json` schemas regenerate) with `data_dir` (`<conversation-scratch-directory>`), `project_dir` (`<path-to-target-workspace-directory>`), `proposals_file` (`<conversation-scratch-directory>/proposals.json`), and `allow_dirty: true` only when the user explicitly asked for it (the tool refuses a dirty workspace otherwise, matching the launcher's pre-flight check). Fall back to Interactive Web Mode below only on an actual tool error or `hosted: false`.
 
    - **Interactive Web Mode (Fallback when MCP tools are unavailable or `hosted: false`)**: Start the standalone dashboard app as a background task, pointing it to the target workspace directory and conversation scratch directory:
 
@@ -152,7 +152,7 @@ ______________________________________________________________________
 
      This automatically synthesizes approved decisions from `proposals.json`, writes `<conversation-scratch-directory>/feedback_state.json`, and exits immediately with status `0`.
 
-   - *Artifact Mode & A2UI Fallback*: In headless or remote cloud environments without browser display, you may specify `--mode artifact` to generate a markdown triage report artifact directly into `data-dir` (`pr_triage_report.md`). When the dashboard is unavailable and the `a2ui-pane` plugin is installed, read the `genui` skill and render thread dispositions using `decision_batch`, passing per-thread `options` (for example Fix, Reply, and Skip) in each item so the user can review and confirm each thread's disposition.
+   - *Artifact Mode & A2UI Fallback*: In headless or remote cloud environments without browser display, you may specify `--mode artifact` to generate a markdown triage report artifact directly into `data-dir` (`pr_triage_report.md`). When the dashboard is unavailable and the `sideshow` plugin is installed, read the `sideshow` skill and render thread dispositions using `decision_batch`, passing per-thread `options` (for example Fix, Reply, and Skip) in each item so the user can review and confirm each thread's disposition.
 
 6. **Wait for Completion (Interactive Mode Only)**: In interactive mode, stop calling tools and go idle.
    - In **Interactive Pane Mode**, tell the user the dashboard is open in the side pane and wait for a message starting with `Review dashboard submitted` or `Review dashboard aborted`.
@@ -202,7 +202,7 @@ Once the approved code changes are verified and committed:
   3. Report a clear completion summary to the user with the commit hash, pushed branch, and links to the resolved threads.
 
 - **In Interactive Mode (Default)**:
-  1. **Interactive Next Steps Menu**: Prompt the user for how to proceed (using an inline `confirm_gate` or choice surface via `genui` when available, your interactive question tool, or a numbered prompt in chat, then waiting for their reply):
+  1. **Interactive Next Steps Menu**: Prompt the user for how to proceed (using an inline `confirm_gate` or choice surface via `sideshow` when available, your interactive question tool, or a numbered prompt in chat, then waiting for their reply):
      - **Option 1**: "(Recommended) Push changes and update/resolve review threads on GitHub."
      - **Option 2**: "Push changes to remote only (do not resolve threads yet)."
      - **Option 3**: "Keep changes local for manual review."

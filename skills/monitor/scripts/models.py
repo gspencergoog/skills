@@ -333,6 +333,14 @@ def _resolve_snapshot_coords(data: dict[str, Any]) -> tuple[str, str, int]:
     return url, repo, number
 
 
+def _opt_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    return None
+
+
 def _snapshot_turn_fields(data: dict[str, Any]) -> dict[str, Any]:
     raw_viewer_review = data.get("viewer_last_review")
     viewer_last_review = (
@@ -346,6 +354,8 @@ def _snapshot_turn_fields(data: dict[str, Any]) -> dict[str, Any]:
         "viewer_last_comment_at": data.get("viewer_last_comment_at"),
         "author_last_comment_at": data.get("author_last_comment_at"),
         "discussion_watermark": data.get("discussion_watermark"),
+        "additions": _opt_int(data.get("additions")),
+        "deletions": _opt_int(data.get("deletions")),
     }
 
 
@@ -389,6 +399,8 @@ class PrSnapshot:
     viewer_last_comment_at: str | None = None
     author_last_comment_at: str | None = None
     discussion_watermark: str | None = None
+    additions: int | None = None
+    deletions: int | None = None
 
     def effective_required_checks(self) -> list[CheckRun]:
         """Returns all checks on the pull request so status and rollup stay consistent."""

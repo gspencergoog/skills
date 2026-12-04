@@ -134,6 +134,7 @@ python3 <skills-dir>/context-indexer/scripts/stage_markdown.py \
   link outside code spans with resolved `target_path`, `anchor`, `is_external`,
   and `target_exists`.
 - `manifest.json` and `md_chunk_NN.md` (when `--split-chunks` is passed).
+- Out-of-root external Markdown files (such as `<conversation-artifact-dir>/*.md`) resolve relative links against their own parent directory rather than `--root`; post-resolve relative links if validating external artifacts against `--root`.
 
 ### Querying Staged Markdown (`staged_md_macros.sql`)
 

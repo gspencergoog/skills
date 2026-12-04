@@ -192,6 +192,7 @@ def _live_row(
         "head_committed_date": commit.get("committedDate"), "head_repo_owner": repo.split("/")[0],
         "is_cross_repository": 0, "mergeable": pr["mergeable"],
         "merge_state_status": pr["mergeStateStatus"], "review_decision": pr["reviewDecision"],
+        "additions": pr.get("additions"), "deletions": pr.get("deletions"),
         "auto_merge_enabled_at": auto.get("enabledAt") if auto else None,
         "updated_at": pr["updatedAt"], "merged_at": pr.get("mergedAt"),
         "closed_at": pr.get("closedAt"), "live_fetched_at": _utc_now(),

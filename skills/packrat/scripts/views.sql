@@ -1,4 +1,4 @@
--- packrat-views-version: 6
+-- packrat-views-version: 7
 -- Read-only reader views for packrat's live GitHub data.
 --
 -- Readers (/monitor, inflight, the watchdog) query only these views, never the
@@ -112,6 +112,8 @@ SELECT
   p.mergeable AS mergeable,
   p.merge_state_status AS merge_state_status,
   p.review_decision AS review_decision,
+  p.additions AS additions,
+  p.deletions AS deletions,
   p.auto_merge_enabled_at AS auto_merge_enabled_at,
   p.created_at AS created_at,
   p.updated_at AS updated_at,

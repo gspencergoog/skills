@@ -17,7 +17,7 @@ monitor_prs.py [PR ...] --state FILE [options]
 | `--stack` | `false` | Expand each target pull request to include its parent chain and direct child pull requests (up to 60 total) |
 | `--state FILE` | required | Path to the JSON state snapshot file (created automatically on first run) |
 | `--events LIST` | all kinds | Comma-separated subset of `EVENT_KINDS` (or `REVIEWER_EVENT_KINDS` under `--reviews`) that should wake the caller |
-| `--actionable-only` | `false` | Update `state.json`, `board.a2ui`, and the A2UI Pane board file in place on passive events (a dismissed board is not recreated); exit `0` only on actionable events. No effect under `--mine` |
+| `--actionable-only` | `false` | Update `state.json`, `board.a2ui`, and the Sideshow board file in place on passive events (a dismissed board is not recreated); exit `0` only on actionable events. No effect under `--mine` |
 | `--until MODE` | `closed` (`none` with `--reviews` or `--mine`) | Terminal condition for exit code `3`: `merged`, `closed`, `all-green`, or `none` |
 | `--timeout SECONDS` | none | Exit with code `2` when no matching event occurs within this duration |
 | `--debounce SECONDS` | `20` | Fixed window after the first matching wake event to collect follow-on transitions (`0` disables) |
@@ -25,10 +25,10 @@ monitor_prs.py [PR ...] --state FILE [options]
 | `--sweep SECONDS` | `600` | Full GraphQL refresh interval for every watched pull request |
 | `--notify-poll SECONDS` | `60` | Conditional `GET /notifications` poll interval in seconds |
 | `--once` | `false` | Fetch once, diff against `--state`, update board, emit JSON, save state, and exit immediately |
-| `--no-a2ui` | `false` | Disable writing `board.a2ui` and the A2UI Pane board file |
+| `--no-a2ui` | `false` | Disable writing `board.a2ui` and the Sideshow board file |
 | `--a2ui-file FILE` | `<state-dir>/board.a2ui` | Path to write the `stack_board` A2UI Express DSL file |
-| `--conversation-id ID` | none | Target Jetski conversation ID for direct A2UI Pane store updates (`conversations/<ID>/monitor.jsonl`) |
-| `--a2ui-store-dir DIR` | First existing of `$A2UI_PANE_DATA`, `$PLUGIN_DATA`, or `$ANTIGRAVITY_APP_DATA_DIR/plugin_data/a2ui-pane` (falling back to the host default plugin data dir) | Override the `a2ui-pane` plugin data directory |
+| `--conversation-id ID` | none | Target Jetski conversation ID for direct Sideshow store updates (`conversations/<ID>/monitor.jsonl`) |
+| `--a2ui-store-dir DIR` | First existing of `$SIDESHOW_DATA`, `$PLUGIN_DATA`, or `$ANTIGRAVITY_APP_DATA_DIR/plugin_data/sideshow` (falling back to the host default plugin data dir) | Override the `sideshow` plugin data directory |
 | `--log FILE` | none | Append each emitted JSON payload as one line to this JSONL file |
 | `--output FILE` | none | Write the emitted JSON payload to this file in addition to `stdout` |
 | `--pushed-sha PR=SHA` | repeatable | Record a commit SHA pushed by the agent so `head_push` is suppressed for that SHA |
@@ -65,9 +65,9 @@ When multiple conditions hold on the same tick, precedence is **terminal (`3`) >
 
 ## 3. Output JSON Payload
 
-To keep agent context usage minimal, `a2ui` in `stdout` and `--output` carries only the file path (`dsl_file`, which assigns `$/title`, `$/subtitle`, `$/status`, `$/statusTone`, `$/statusPulse`, `$/steps`, `$/items`, and `$/ackLabel` for the `stack_board` template) and the result of the direct `a2ui-pane` store update (`store_updated` and `store_status`), rather than embedding the full A2UI Express DSL string in `stdout`.
+To keep agent context usage minimal, `a2ui` in `stdout` and `--output` carries only the file path (`dsl_file`, which assigns `$/title`, `$/subtitle`, `$/status`, `$/statusTone`, `$/statusPulse`, `$/steps`, `$/items`, and `$/ackLabel` for the `stack_board` template) and the result of the direct `sideshow` store update (`store_updated` and `store_status`), rather than embedding the full A2UI Express DSL string in `stdout`.
 
-`store_status` is one of `written` (the board file `conversations/<conversationId>/monitor.jsonl` was replaced), `unchanged` (same components and `items`, so nothing was written), `dismissed` (the board file is missing and this tick may not recreate it: no actionable event, no `--once`, and not the process's first sync), or `unavailable` (no store directory, invalid ids, lock timeout, or a legacy flat store still waiting for migration). `store_updated` is `true` only for `written`. Fall back to `render_a2ui` only on `unavailable`. Under `--mine`, a tick whose title, subtitle, or source badge changed is written even when the rows did not.
+`store_status` is one of `written` (the board file `conversations/<conversationId>/monitor.jsonl` was replaced), `unchanged` (same components and `items`, so nothing was written), `dismissed` (the board file is missing and this tick may not recreate it: no actionable event, no `--once`, and not the process's first sync), or `unavailable` (no store directory, invalid ids, lock timeout, or a legacy flat store still waiting for migration). `store_updated` is `true` only for `written`. Fall back to `render_sideshow` only on `unavailable`. Under `--mine`, a tick whose title, subtitle, or source badge changed is written even when the rows did not.
 
 Example:
 
@@ -181,10 +181,10 @@ Under `--mine`, `source` is always `packrat`, and the top-level payload also emi
 
 `prs` holds only the rows on the board. The other modes' payloads are unchanged.
 
-The board uses `MINE_BOARD_COMPONENTS` (a copy of `stack_board` with a per-row borderless **Feedback** button in `stack_row_head` emitting `<a2ui-action>` `trigger_pr_feedback`) with these differences:
+The board uses `MINE_BOARD_COMPONENTS` (a copy of `stack_board` with a per-row borderless **Address Feedback** button in `stack_row_head` emitting `<a2ui-action>` `trigger_pr_feedback`) with these differences:
 
 - `$/title` is `### My Open PRs (N)`, where `N` is `total_open`.
-- `$/items` are sorted by repository, then stack root, stack depth, and pull request number. An item's `id` is `PR <number>` when every row and recent removal is in one repository. Otherwise it is `<repo>#<number>` (for example `a2ui#4248`), or `<owner>/<repo>#<number>` for repositories whose short names collide. Each item also includes `key`, `number`, `repo`, `headSha`, `headRef`, `actionLabel` (`"Feedback"` when `OPEN`, else `"Merged"` or `"Closed"`), and `canFeedback` (`true` when `state == "OPEN"`, disabling the button on closed or merged rows).
+- `$/items` are sorted by repository, then stack root, stack depth, and pull request number. An item's `id` is `PR <number>` when every row and recent removal is in one repository. Otherwise it is `<repo>#<number>` (for example `a2ui#4248`), or `<owner>/<repo>#<number>` for repositories whose short names collide. Each item also includes `key`, `number`, `repo`, `headSha`, `headRef`, `actionLabel` (`"Address Feedback"` when `OPEN`, else `"Merged"` or `"Closed"`), and `canFeedback` (`true` when `state == "OPEN"`, disabling the button on closed or merged rows).
 - `$/subtitle` starts with the counts, for example `14 open (2 draft) across 2 repos`. It adds `N pending`, and `showing <rows> of N` (usually `showing 60 of N`) when the cap leaves pull requests off the board. Then comes one note per removal state, newest first, with up to three labels and `+N more`: `merged today: a2ui#4153`, `closed today: ...`, or `removed today: ...`. It ends with `membership as of HH:MM UTC` when `packrat` last synced the set over 30 minutes ago, and then the source note `via packrat`.
 - `$/status` is `packrat stale since HH:MM UTC` (tone `warning`) while `source_state` is `stale`, and `catching up · HH:MM UTC` while it is `catching_up`. Otherwise it follows the author board.
 
@@ -202,7 +202,7 @@ Each `PrSnapshot` in `prs` includes viewer-specific review and turn-detection fi
 
 Under `--reviews`, the top-level JSON payload also emits `viewer`, `stale_days`, `untriaged_discussions` (the list of open, non-muted, non-dormant pull request keys whose `discussion_watermark` has no matching entry in `review_overrides.json`), and `recent_retired` (rows that merged or closed in the last 24 hours, oldest first). Merged or closed review pull requests leave the board and `state.json` snapshots immediately while keeping a short-lived `merged today:` / `closed today:` summary in `$/subtitle`.
 
-`monitor_prs.py` renders `REVIEW_BOARD_COMPONENTS` into the `a2ui-pane` store (`surfaceId: "monitor"`) and writes `review_board_dsl` to `board.a2ui`. The data model provides `$/title`, `$/subtitle`, `$/status`, `$/statusTone`, `$/statusPulse`, `$/steps`, `$/segments`, `$/progressSummary`, `$/ackLabel`, `$/items`, `$/drawerTitle`, `$/drawerSummary`, and `$/drawerItems`. Each `$/items` entry includes `id`, `key`, `number`, `repo`, `url`, `title`, `author`, `meta`, `headSha`, `updatedAt`, `wave`, `base`, `state`, `tone`, `ci`, `ciTone`, `review`, `reviewTone`, `triageLabel`, `triageTone`, `step`, `detail`, `actionLabel`, and `canReview`. `actionLabel` is `"Review"`, `"Re-review"`, `"Merged"`, or `"Closed"`, `triageLabel` is `"Likely shelved"`, `"Deferred"`, or `""`, and `canReview` is `true` whenever `state == "OPEN"`, enabling both the `trigger_pr_review` button and the borderless `mute_review_pr` **Mute** button. Muted and dormant open pull requests move into `$/drawerItems` inside the bottom `Collapsible` (`$/drawerTitle` is `""` when empty so the drawer hides automatically), where each compact row exposes an **Unhide** button emitting `unmute_review_pr`.
+`monitor_prs.py` renders `REVIEW_BOARD_COMPONENTS` into the `sideshow` store (`surfaceId: "monitor"`) and writes `review_board_dsl` to `board.a2ui`. The data model provides `$/title`, `$/subtitle`, `$/status`, `$/statusTone`, `$/statusPulse`, `$/steps`, `$/segments`, `$/progressSummary`, `$/ackLabel`, `$/items`, `$/drawerTitle`, `$/drawerSummary`, and `$/drawerItems`. Each `$/items` entry includes `id`, `key`, `number`, `repo`, `url`, `title`, `author`, `meta`, `headSha`, `updatedAt`, `wave`, `base`, `state`, `tone`, `ci`, `ciTone`, `review`, `reviewTone`, `triageLabel`, `triageTone`, `step`, `detail`, `actionLabel`, and `canReview`. `actionLabel` is `"Review"`, `"Re-review"`, `"Merged"`, or `"Closed"`, `triageLabel` is `"Likely shelved"`, `"Deferred"`, or `""`, and `canReview` is `true` whenever `state == "OPEN"`, enabling both the `trigger_pr_review` button and the borderless `mute_review_pr` **Mute** button. Muted and dormant open pull requests move into `$/drawerItems` inside the bottom `Collapsible` (`$/drawerTitle` is `""` when empty so the drawer hides automatically), where each compact row exposes an **Unhide** button emitting `unmute_review_pr`.
 
 Cross-session overrides in `~/.config/monitor/review_overrides.json` use schema `1` with three lowercase-keyed maps: `mutes` (`{muted_at, head_sha, updated_at, was_requested, reason}`), `pins` (`owner/repo#N -> pinned_at`), and `triage` (`{watermark, verdict, summary, evaluated_at}`).
 

@@ -2,7 +2,7 @@
 name: design
 description: >-
   Explores candidate architectures and design tradeoffs with the user, grounds
-  options in read-only codebase evidence, collects decisions through genui or
+  options in read-only codebase evidence, collects decisions through sideshow or
   custom A2UI Express surfaces, and converges the artifact in place into a
   design spec before planning. Use when the user runs /design, asks to design a
   feature, architecture, workflow, or API, wants to brainstorm ideas or explore
@@ -19,7 +19,7 @@ Keep every repository, remote service, and local configuration untouched through
 
 - Never create, edit, or delete repository files, stage commits, or change worktree state.
 - Never mutate external systems. Do not open or edit GitHub issues or PRs, change Google Docs, Sheets, Slides, or Drive files, or reconfigure plugins.
-- Write only to the session artifact directory (`<conversation-artifact-dir>/*.md`), the session scratch directory (`<conversation-scratch-dir>/`), and interactive UI surfaces (such as `render_a2ui`). Delete temporary query files before ending the turn, and delete `panel_*.md` files upon convergence.
+- Write only to the session artifact directory (`<conversation-artifact-dir>/*.md`), the session scratch directory (`<conversation-scratch-dir>/`), and interactive UI surfaces (such as `render_sideshow`). Delete temporary query files before ending the turn, and delete `panel_*.md` files upon convergence.
 - Never jump from design exploration into implementation unless the user explicitly asks for code changes in a later turn.
 
 ## Flags
@@ -43,7 +43,7 @@ Match the depth and sections of the design session to the prompt before reading 
 
 ```mermaid
 flowchart LR
-    P1["Phase 1: Ground & Scope<br/>(60s read-only recon)"] --> P2["Phase 2: Diverge & Ask<br/>(150-250 lines + genui UI)"]
+    P1["Phase 1: Ground & Scope<br/>(60s read-only recon)"] --> P2["Phase 2: Diverge & Ask<br/>(150-250 lines + sideshow UI)"]
     P2 --> P3["Phase 3: Converge in Place<br/>(Single-direction design spec)"]
     P3 --> Next["Hand off to /plan"]
 ```
@@ -61,7 +61,7 @@ flowchart LR
    - Map *Competing Paths* where input artifacts pull in incompatible directions.
    - Surface *Blind Spots* omitted across all inputs, such as failure paths or callers.
    - Expose *Implicit Assumptions* that the inputs rely on without proof.
-5. Ask up-front scope questions only when core boundaries, target repositories, or portability rules remain genuinely ambiguous. Render an inline `assumption_ledger` (`genui`) or use your host's question tool to check 2 to 5 inferred facts; otherwise go straight to Phase 2. When `--panel` was not passed and an architectural prompt involves a One-Way Door or two genuinely competing paradigms, include a one-line opt-in offer (or `assumption_ledger` item) asking whether to run `--panel` (4-worker unanchored divergence) before Phase 2; never spawn panel workers without explicit approval.
+5. Ask up-front scope questions only when core boundaries, target repositories, or portability rules remain genuinely ambiguous. Render an inline `assumption_ledger` (`sideshow`) or use your host's question tool to check 2 to 5 inferred facts; otherwise go straight to Phase 2. When `--panel` was not passed and an architectural prompt involves a One-Way Door or two genuinely competing paradigms, include a one-line opt-in offer (or `assumption_ledger` item) asking whether to run `--panel` (4-worker unanchored divergence) before Phase 2; never spawn panel workers without explicit approval.
 6. When Phase 1 finds 4 or more baseline metrics sharing one unit (`ms`, `tokens`, `%`, or lines), render a compact inline `Chart` (`height=190`).
 
 ### Phase 2: Diverge and Ask
@@ -83,13 +83,13 @@ Produce a scannable Phase 2 draft (`150` to `250` lines, at most `2,000` words) 
    - Use Design-It-Twice structural contrast (such as a deep, minimal interface vs. a flexible, seamed boundary) rather than minor variations of one approach.
    - Include one `flowchart` or `sequenceDiagram` per distinct architecture ([mermaid-diagrams](../mermaid-diagrams/SKILL.md)) and one unified `Tradeoff Matrix` with the ranked criteria plus a `Deletion cost` row. Never repeat tradeoffs in prose bullets and a separate Pros/Cons table.
 7. When 2 or more open decisions exist, pair the artifact link with an interactive decision surface instead of trailing prose questions:
-   - When `render_a2ui` is available (`a2ui-pane`), read `genui` and call `a2ui_instructions` once per session. Treat named templates (`consequence_cards`, `comparison_matrix`, `decision_batch`) and improvised A2UI Express (`dsl` without `template`, such as axis mixers, `Tabs`, or `Slider` tuners) as co-equal peers.
+   - When `render_sideshow` is available (`sideshow`), read the `sideshow` skill and call `sideshow_instructions` once per session. Treat named templates (`consequence_cards`, `comparison_matrix`, `decision_batch`) and improvised A2UI Express (`dsl` without `template`, such as axis mixers, `Tabs`, or `Slider` tuners) as co-equal peers.
    - Include a pre-checked review toggle (`runReview` = `true`) on architectural and empirical sessions; omit it for creative ideation.
    - Add a footer fast-path escape hatch (`Accept remaining defaults and converge now`) on multi-turn `Stepper` decks, custom Express surfaces with unpreselected choices, and Tier 2 or Tier 3 text fallbacks (omit redundant `Convergence pace` items from preselected `decision_batch` forms; see [design_convergence_and_ui.md](references/design_convergence_and_ui.md)).
    - Use `"multipleSelection"` chips or per-axis pickers when options combine into hybrids. For more than 4 deep forks, step through one fork per turn with a `Stepper` Decision Deck (`mode: "pane"`, `replace: true`).
-   - When `a2ui-pane` is unavailable, use your host's question tool (`ask_question` or `AskUserQuestion`) or a numbered chat list (`(Recommended)` first), then wait.
+   - When `sideshow` is unavailable, use your host's question tool (`ask_question` or `AskUserQuestion`) or a numbered chat list (`(Recommended)` first), then wait.
 8. Detect premise shifts across turns. When a reply or write-in invalidates an earlier premise, flag affected downstream choices and revisit those forks. Cap resets at 2 strikes before opening a direct tie-breaker surface.
-9. Keep chat replies brief: link the artifact and active UI surface (`[A2UI Pane](sidecar://a2ui-pane/a2ui-pane/)` or `<agent-embed>`) without repeating the body. On multi-turn Phase 2 sessions, append a 2-line `Settled | Open` ledger in chat (see [design_convergence_and_ui.md](references/design_convergence_and_ui.md)).
+9. Keep chat replies brief: link the artifact and active UI surface (`[Sideshow](sidecar://sideshow/sideshow/)` or `<agent-embed>`) without repeating the body. On multi-turn Phase 2 sessions, append a 2-line `Settled | Open` ledger in chat (see [design_convergence_and_ui.md](references/design_convergence_and_ui.md)).
 
 ### Phase 3: Converge into a Design Spec
 

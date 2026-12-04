@@ -6,7 +6,7 @@ import copy
 import json
 import unittest
 
-from models import ViewerReview
+from models import PrSnapshot, ViewerReview
 from normalize import normalize_checks, normalize_pr, resolve_stack_parents
 from testing import load_fixture
 
@@ -153,10 +153,20 @@ class TestNormalize(unittest.TestCase):
         self.assertEqual(snap_from_url.repo, "acme/widget")
         self.assertEqual(snap_from_url.key, "acme/widget#3339")
 
-        raw_with_repo = {**raw, "repository": {"nameWithOwner": "canonical/widget"}}
+        raw_with_repo = {
+            **raw,
+            "repository": {"nameWithOwner": "canonical/widget"},
+            "additions": 42,
+            "deletions": 7,
+        }
         snap_from_repo = normalize_pr(raw_with_repo, viewer="alice", repo="legacy/Widget")
         self.assertEqual(snap_from_repo.repo, "canonical/widget")
         self.assertEqual(snap_from_repo.key, "canonical/widget#3339")
+        self.assertEqual(snap_from_repo.additions, 42)
+        self.assertEqual(snap_from_repo.deletions, 7)
+        roundtrip = PrSnapshot.from_dict(snap_from_repo.to_dict())
+        self.assertEqual(roundtrip.additions, 42)
+        self.assertEqual(roundtrip.deletions, 7)
 
     def test_normalize_pr_extracts_viewer_last_review_and_opinionated_state(self) -> None:
         payload = json.loads(load_fixture("pr_open_ci_running.json"))

@@ -207,14 +207,14 @@ fi
 Follow [handoff_and_cleanup.md](../review-core/references/handoff_and_cleanup.md#step-7-interactive-hand-off-and-stop):
 
 - **Caller mode** (`pr-review` or `ship-it`): stop after Step 6 and return control to the caller without printing the standalone chat prompt.
-- **Standalone mode**: When `render_a2ui` (`a2ui-pane`) is reachable, read `genui` and render `triage_matrix` (`surfaceId: "review-triage"`, buckets `Fix now` / `Follow-up` / `Discuss`) when 3 or more total findings and questions exist, plus `scorecard` (`stack: true`) when a 3+ criterion quality rubric was scored.
+- **Standalone mode**: When `render_sideshow` is reachable, read the `sideshow` skill and render `triage_matrix` (`surfaceId: "review-triage"`, buckets `Fix now` / `Follow-up` / `Discuss`) when 3 or more total findings and questions exist, plus `scorecard` (`stack: true`) when a 3+ criterion quality rubric was scored.
 - Send one short chat message, then **end the turn** without editing any workspace files:
-  - Link `review_results.md` (and `review_results.json` if `--json` was passed), plus `[A2UI Pane](sidecar://a2ui-pane/a2ui-pane/)` if a surface was rendered.
+  - Link `review_results.md` (and `review_results.json` if `--json` was passed), plus `[Sideshow](sidecar://sideshow/sideshow/)` if a surface was rendered.
   - State the `Verdict` (`Ready` / `Minor Revisions Needed` / `Critical Blockers`) and finding counts by severity plus question count.
   - Include `packrat_context.py`'s non-empty `user_note` when present.
   - When Step 5b wrote proposals: link `focus_playbook_proposals.md` and say `"N playbook proposals. Say apply the playbook proposals to add them to the catalog."`
   - When no focus reviewer ran on a cross-cutting mechanism change: say `"No focus reviewer covered <theme-id>. Say focus on <theme-id> to run one."`
-  - Close with: `"Which findings should I address? (for example, fix H1 to H3, fix all high, or submit your selections in the A2UI Pane)"`.
+  - Close with: `"Which findings should I address? (for example, fix H1 to H3, fix all high, or submit your selections in the Sideshow pane)"`.
 
 ## Output Format
 

@@ -5,7 +5,7 @@ Playbook id: `dx-cli-and-ui-ergonomics`. Primary principles: `ergonomics-coheren
 ## Cues (for triage)
 
 - New or modified CLI commands, flags, exit codes, configuration files, or environment variables.
-- Developer SDK entry points, interactive UI components, `genui` / A2UI surfaces, or workflow wizards.
+- Developer SDK entry points, interactive UI components, `sideshow` / A2UI surfaces, or workflow wizards.
 - Human-facing or agent-facing error diagnostics, progress output, and structured JSON/JSONL streams.
 
 ## Failure modes

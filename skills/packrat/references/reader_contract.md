@@ -170,6 +170,7 @@ they are in `v_pr_basic`.
 | `mergeable` | text | `MERGEABLE`, `CONFLICTING`, `UNKNOWN` |
 | `merge_state_status` | text | GraphQL `mergeStateStatus` (`CLEAN`, `BLOCKED`, `BEHIND`, `DIRTY`, `UNSTABLE`, `HAS_HOOKS`, `UNKNOWN`, `DRAFT`) |
 | `review_decision` | text | `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED`, or `NULL` |
+| `additions`, `deletions` | integer | total added and deleted lines across the PR diff |
 | `auto_merge_enabled_at` | text | `NULL` when auto-merge is off |
 | `created_at`, `updated_at`, `merged_at`, `closed_at` | text | |
 | `live_fetched_at` | text | when the service last refreshed this PR; use it for freshness |

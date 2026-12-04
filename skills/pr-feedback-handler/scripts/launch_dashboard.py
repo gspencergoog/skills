@@ -253,6 +253,33 @@ def _resolve_proposal_reply(proposal, thread, action):
     return ""
 
 
+def _attach_local_file_paths(threads, git_state):
+    """Attaches verified localPath to each thread whose file exists in the local checkout."""
+    if not isinstance(git_state, dict):
+        return
+    if not (git_state.get("isGit") and git_state.get("isCorrectRepo")):
+        return
+    worktree_path = git_state.get("worktreePath")
+    if not isinstance(worktree_path, str) or not worktree_path:
+        return
+    root_real = os.path.realpath(worktree_path)
+    for thread in threads:
+        if not isinstance(thread, dict):
+            continue
+        rel_path = thread.get("path")
+        if not isinstance(rel_path, str) or not rel_path or os.path.isabs(rel_path):
+            continue
+        candidate = os.path.normpath(os.path.join(worktree_path, rel_path))
+        candidate_real = os.path.realpath(candidate)
+        try:
+            if os.path.commonpath([root_real, candidate_real]) != root_real:
+                continue
+        except ValueError:
+            continue
+        if os.path.isfile(candidate_real):
+            thread["localPath"] = candidate
+
+
 def build_comments_payload(data_dir, proposals_file=None, project_dir="."):
     """Loads pr_comments.json, merges proposals.json if present, and attaches gitState."""
     comments_path = os.path.join(data_dir, "pr_comments.json")
@@ -284,6 +311,7 @@ def build_comments_payload(data_dir, proposals_file=None, project_dir="."):
     expected_branch, expected_repo, head_ref_oid = expected_pr_identity(report_data)
     git_state = check_git_state(project_dir, expected_branch, expected_repo, head_ref_oid)
     report_data["gitState"] = git_state
+    _attach_local_file_paths(report_data.get("threads", []), git_state)
     return report_data
 
 

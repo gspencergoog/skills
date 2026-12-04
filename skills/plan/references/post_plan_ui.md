@@ -1,6 +1,6 @@
 # Post-Plan UI & Fallback Guide (`post_plan_ui.md`)
 
-This guide covers the pre-plan question rule, the `render_a2ui` calls for each post-plan surface, how to record decisions by hand, and the three-tier fallback contract.
+This guide covers the pre-plan question rule, the `render_sideshow` calls for each post-plan surface, how to record decisions by hand, and the three-tier fallback contract.
 
 ---
 
@@ -23,12 +23,12 @@ Before drafting a plan, the agent rendered **"Express number literals: four deci
 
 ---
 
-## 2. Post-Plan Surfaces (`render_a2ui`)
+## 2. Post-Plan Surfaces (`render_sideshow`)
 
 Always pass `conversationId` from the session metadata or `$ANTIGRAVITY_CONVERSATION_ID`.
 
-- After any `mode: "pane"` render, include `[A2UI Pane](sidecar://a2ui-pane/a2ui-pane/)` inline in your chat reply.
-- After any `mode: "inline"` render, include the returned `<agent-embed ...></agent-embed>` tag in your chat reply and end your turn without calling `await_a2ui_action`.
+- After any `mode: "pane"` render, include `[Sideshow](sidecar://sideshow/sideshow/)` inline in your chat reply.
+- After any `mode: "inline"` render, include the returned `<agent-embed ...></agent-embed>` tag in your chat reply and end your turn without calling `await_sideshow_action`.
 
 > [!IMPORTANT]
 > **Keep the Hub Proceed button visible**: Never run non-artifact `write_file` or `edit_file` calls (including memory file writes) in the same turn that writes or re-arms the plan artifact. Any non-artifact edit in that turn hides the Hub **Proceed** button. Move memory synthesis or other non-artifact writes to a separate turn.
@@ -65,7 +65,7 @@ Render the worksheet by passing the script's stdout as `dsl` (do **not** set `te
 }
 ```
 
-If `render_a2ui` fails validation because an older `a2ui-pane` install does not recognize `ChoiceCards`, retry with `--layout list`:
+If `render_sideshow` fails validation because an older `sideshow` install does not recognize `ChoiceCards`, retry with `--layout list`:
 
 ```bash
 python3 <skill-dir>/scripts/plan_surfaces.py questions <path/to/plan.md> --layout list
@@ -255,9 +255,9 @@ None currently blocking.
 
 ## 4. Three-Tier Fallbacks
 
-When `render_a2ui` is unavailable, fall back in the three-tier order:
+When `render_sideshow` is unavailable, fall back in the three-tier order:
 
-1. Tier 1 (`a2ui-pane`): Render the A2UI surfaces above.
+1. Tier 1 (`sideshow`): Render the A2UI surfaces above.
 2. Tier 2 (Host question tool, such as `ask_question` or `AskUserQuestion`): Pass `--format ask-question` to `plan_surfaces.py questions` or `plan_surfaces.py triage` for a JSON question list with `(Recommended)` first.
 3. Tier 3 (Chat turn boundary): Pass `--format markdown` to `plan_surfaces.py questions` or `plan_surfaces.py triage` for a numbered Markdown prompt, output it in chat, and end your turn.
 

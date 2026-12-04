@@ -15,14 +15,17 @@ from unittest.mock import patch
 import plan_surfaces
 from plan_model import OpenQuestion, QuestionOption, parse_plan
 
-A2UI_PANE_ROOT = Path.home() / "code" / "a2ui-pane"
+SIDESHOW_ROOT = Path(
+    os.environ.get("SIDESHOW_ROOT")
+    or Path.home() / "code" / "labs" / "main" / "plugin" / "sideshow"
+)
 EXPRESS_WORKER = (
-    A2UI_PANE_ROOT / "packages" / "mcp-server" / "python" / "express_worker.py"
+    SIDESHOW_ROOT / "packages" / "mcp-server" / "python" / "express_worker.py"
 )
 CATALOG_PATHS = [
-    str(A2UI_PANE_ROOT / "catalogs" / "v1_0" / "basic" / "catalog.json"),
-    str(A2UI_PANE_ROOT / "catalogs" / "v1_0" / "charts" / "catalog.json"),
-    str(A2UI_PANE_ROOT / "catalogs" / "v1_0" / "status" / "catalog.json"),
+    str(SIDESHOW_ROOT / "catalogs" / "v1_0" / "basic" / "catalog.json"),
+    str(SIDESHOW_ROOT / "catalogs" / "v1_0" / "charts" / "catalog.json"),
+    str(SIDESHOW_ROOT / "catalogs" / "v1_0" / "status" / "catalog.json"),
 ]
 
 PLAN_WITH_QUESTIONS = """# Improve the widget
@@ -1054,12 +1057,12 @@ class CliEntrypointTest(unittest.TestCase):
 
 
 @unittest.skipUnless(
-    os.environ.get("A2UI_PANE_PYTHON") and EXPRESS_WORKER.exists(),
-    "A2UI_PANE_PYTHON or express_worker.py not available",
+    os.environ.get("SIDESHOW_PYTHON") and EXPRESS_WORKER.exists(),
+    "SIDESHOW_PYTHON or express_worker.py not available",
 )
 class ExpressCompileSmokeTest(unittest.TestCase):
     def test_questions_dsl_compiles_via_express_worker(self):
-        python_bin = os.environ["A2UI_PANE_PYTHON"]
+        python_bin = os.environ["SIDESHOW_PYTHON"]
         edge_plan = PLAN_WITH_QUESTIONS + (
             '\n### Q3: Multi-line and special chars "$foo" `bar`?\n'
             '- (Recommended) A: Keep `$foo` and "quotes". Consequence: line 1\\nline 2.\n'
@@ -1109,7 +1112,7 @@ class ExpressCompileSmokeTest(unittest.TestCase):
         self.assertEqual(messages[0]["createSurface"]["surfaceId"], "smoke-test")
 
     def test_questions_list_layout_dsl_compiles_via_express_worker(self):
-        python_bin = os.environ["A2UI_PANE_PYTHON"]
+        python_bin = os.environ["SIDESHOW_PYTHON"]
         edge_plan = PLAN_WITH_QUESTIONS + (
             '\n### Q3: Multi-line and special chars "$foo" `bar`?\n'
             '- (Recommended) A: Keep `$foo` and "quotes". Consequence: line 1\\nline 2.\n'
@@ -1161,7 +1164,7 @@ class ExpressCompileSmokeTest(unittest.TestCase):
         self.assertEqual(messages[0]["createSurface"]["surfaceId"], "smoke-list-test")
 
     def test_questions_no_review_and_only_compiles_via_express_worker(self):
-        python_bin = os.environ["A2UI_PANE_PYTHON"]
+        python_bin = os.environ["SIDESHOW_PYTHON"]
         doc = parse_plan(PLAN_WITH_QUESTIONS)
         cards_dsl = plan_surfaces.render_questions(
             doc,
@@ -1232,12 +1235,12 @@ class ExpressCompileSmokeTest(unittest.TestCase):
         )
 
     def test_overview_dsl_compiles_via_express_worker(self):
-        python_bin = os.environ["A2UI_PANE_PYTHON"]
+        python_bin = os.environ["SIDESHOW_PYTHON"]
         template_path = (
-            A2UI_PANE_ROOT
+            SIDESHOW_ROOT
             / "plugin"
             / "skills"
-            / "genui"
+            / "sideshow"
             / "templates"
             / "plan_overview.a2ui"
         )
@@ -1291,12 +1294,12 @@ class ExpressCompileSmokeTest(unittest.TestCase):
             )
 
     def test_progress_full_and_delta_dsl_compile_via_express_worker(self):
-        python_bin = os.environ["A2UI_PANE_PYTHON"]
+        python_bin = os.environ["SIDESHOW_PYTHON"]
         template_path = (
-            A2UI_PANE_ROOT
+            SIDESHOW_ROOT
             / "plugin"
             / "skills"
-            / "genui"
+            / "sideshow"
             / "templates"
             / "progress_board.a2ui"
         )

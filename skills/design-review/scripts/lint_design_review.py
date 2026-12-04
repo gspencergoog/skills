@@ -3,7 +3,7 @@
 
 Validates the 7-section structure, principle scorecard math, finding/question
 IDs, evidence-tier severity caps, single-fence suggestions, and write-prose
-budgets, and exports genui-ready JSON payloads for scorecard and triage_matrix.
+budgets, and exports sideshow-ready JSON payloads for scorecard and triage_matrix.
 """
 
 from __future__ import annotations
@@ -609,7 +609,7 @@ def check_design_review(
 
 
 def _score_tone(score: int) -> str:
-    """Maps a 0..10 principle score to a genui status badge tone."""
+    """Maps a 0..10 principle score to a sideshow status badge tone."""
     if score >= 8:
         return "success"
     if score >= 6:
@@ -688,7 +688,7 @@ def _export_finding(item: DesignFinding) -> dict[str, Any]:
 
 
 def _build_scorecard_payload(rows: Sequence[PrincipleRow]) -> dict[str, Any]:
-    """Builds the numeric-only genui scorecard block from parsed rows."""
+    """Builds the numeric-only sideshow scorecard block from parsed rows."""
     applicable = [r for r in rows if r.score is not None and r.score >= 0]
     na_ids = [r.principle_id for r in rows if r.score is None]
     scores = [int(r.score) for r in applicable if r.score is not None]
@@ -733,9 +733,9 @@ def export_design_review_json(
     report: DesignReviewReport,
     output_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Exports genui-compatible scorecard and triage JSON from a validated report.
+    """Exports sideshow-compatible scorecard and triage JSON from a validated report.
 
-    Excludes N/A rows from scorecard.rows[] so a2ui-pane's numeric ProgressBar
+    Excludes N/A rows from scorecard.rows[] so sideshow's numeric ProgressBar
     contract validates cleanly, recording excluded IDs in scorecard.na_principles[].
     """
     summary_raw = "\n".join(report.summary_lines)

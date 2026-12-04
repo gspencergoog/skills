@@ -211,9 +211,9 @@ Before modifying any file, `scripts/apply_memory_plan.py` copies every touched m
 
 Present this gate whenever `recommended_workers > 2` or the user did not specify scope.
 
-### 2.1 Tier 1: A2UI Express `ChoiceCards` Surface (`a2ui-pane`)
+### 2.1 Tier 1: A2UI Express `ChoiceCards` Surface (`sideshow`)
 
-Call `a2ui_instructions` once per session if not already loaded, then call `render_a2ui`:
+Call `sideshow_instructions` once per session if not already loaded, then call `render_sideshow`:
 
 ```json
 {
@@ -227,7 +227,7 @@ Call `a2ui_instructions` once per session if not already loaded, then call `rend
 
 ### 2.2 Tier 2: Host Structured Question Tool (`ask_question`)
 
-When `a2ui-pane` is unavailable, pass all three questions in a single `ask_question` call:
+When `sideshow` is unavailable, pass all three questions in a single `ask_question` call:
 
 ```json
 {
@@ -276,7 +276,7 @@ Scanned `<total_files>` memory files (`<total_claims>` claims, `<direct_claims>`
 
 After `scripts/lint_memory_plan.py` writes `<scratch-dir>/verified_plan.json`, write `<conversation-artifact-dir>/memory_audit_report.md` and present the triage surface before running `scripts/apply_memory_plan.py`.
 
-### 3.1 Tier 1: A2UI `triage_matrix` Surface (`a2ui-pane`)
+### 3.1 Tier 1: A2UI `triage_matrix` Surface (`sideshow`)
 
 Render `template: "triage_matrix"` in `mode: "pane"` so the user can approve, keep in memory, or skip each finding:
 
@@ -318,7 +318,7 @@ If the user places a `promote:*` finding into `keep_in_memory`, omit that findin
 
 ### 3.2 Tier 2 (`ask_question`) & Tier 3 (Numbered Chat) Triage Fallbacks
 
-When `a2ui-pane` is unavailable, ask the user via `ask_question` (or numbered chat options):
+When `sideshow` is unavailable, ask the user via `ask_question` (or numbered chat options):
 
 - `(Recommended) Apply all <K> verified findings (with backup snapshot in ~/.cache/audit-memory/backups/)`
 - `Apply veracity updates only (skip promotions and file retirements)`

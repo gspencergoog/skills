@@ -6,6 +6,7 @@ import json
 import pathlib
 import re
 import sys
+import urllib.parse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -773,6 +774,32 @@ INTERNAL_SUMMARY_RE = re.compile(
 )
 
 FILE_LINK_RE = re.compile(r"\[([^\]]+)\]\(file://[^)\s]+\)")
+MARKDOWN_LINK_EXACT_RE = re.compile(r"^\[([^\]]+)\]\(([^)\s]+)\)$")
+TEMP_REVIEW_CHECKOUT_RE = re.compile(r"^.*/pr-review-[^/]+/(.+)$")
+
+
+def _normalize_file_path(raw: str) -> str:
+    """Extracts a clean repo-relative file path from plain text or a Markdown/file:// link."""
+    text = strip_ticks(raw).strip()
+    if not text:
+        return ""
+    match = MARKDOWN_LINK_EXACT_RE.match(text)
+    if match:
+        label = strip_ticks(match.group(1)).strip()
+        target = match.group(2).strip()
+        if target.startswith("file://"):
+            fs_path = urllib.parse.unquote(target[len("file://") :].split("#", 1)[0])
+            temp_match = TEMP_REVIEW_CHECKOUT_RE.match(fs_path)
+            if temp_match:
+                return temp_match.group(1).removeprefix("./")
+        return label.removeprefix("./")
+    if text.startswith("file://"):
+        fs_path = urllib.parse.unquote(text[len("file://") :].split("#", 1)[0])
+        temp_match = TEMP_REVIEW_CHECKOUT_RE.match(fs_path)
+        if temp_match:
+            return temp_match.group(1).removeprefix("./")
+        return fs_path.removeprefix("./")
+    return text.removeprefix("./")
 
 
 def _strip_file_links(text: str) -> str:
@@ -1013,7 +1040,7 @@ def _build_finding_dict(f: Finding) -> dict[str, Any]:
     finding_dict: dict[str, Any] = {
         "id": f.id,
         "severity": f.severity or "medium",
-        "file_path": strip_ticks(f.fields.get("File", "")),
+        "file_path": _normalize_file_path(f.fields.get("File", "")),
         "line_start": line_start,
         "line_end": line_end,
         "side": "RIGHT",
@@ -1059,7 +1086,7 @@ def _build_question_dict(q: Finding) -> dict[str, Any]:
     return {
         "id": q.id,
         "severity": "question",
-        "file_path": strip_ticks(q.fields.get("File", "")),
+        "file_path": _normalize_file_path(q.fields.get("File", "")),
         "line_start": line_start,
         "line_end": line_end,
         "side": "RIGHT",

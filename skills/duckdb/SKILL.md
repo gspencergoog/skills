@@ -233,9 +233,10 @@ patterns:
   Markdown corpora (`10+` files).
 - When a query produces a quantitative series, distribution, or `bench_press`
   target comparison with 4 or more data points (or 2+ series across 3+
-  categories) sharing a single unit axis and the `a2ui-pane` plugin is available
-  (`render_a2ui` is reachable as a native or lazy MCP tool), read the `genui`
+  categories) sharing a single unit axis and the `sideshow` plugin is available
+  (`render_sideshow` is reachable as a native or lazy MCP tool), read the `sideshow`
   skill and pair the Markdown table with an inline `Chart` (`mode: "inline"`
   when compact under 500px) or `metrics_dashboard` in the pane (`mode: "pane"`).
   Keep 1 to 3 scalar numbers, mixed-unit rows, and string-heavy lookup tables in
   plain Markdown.
+- When querying `brain/` artifacts with DuckDB, avoid `**` recursive globs (`brain/**/pr_coords.json` walks `.system_generated` logs); use explicit depth globs such as `['brain/*/scratch/*/pr_coords.json', 'brain/*/scratch/pr_coords.json']`.

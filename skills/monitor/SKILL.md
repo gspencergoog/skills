@@ -3,7 +3,7 @@ name: monitor
 description: >-
   Watches GitHub pull requests, all of the user's open pull requests, or the
   review queue for reviews, CI results, merge conflicts, and stack changes,
-  updating a live stack_board A2UI pane from a background daemon and waking the
+  updating a live stack_board Sideshow pane from a background daemon and waking the
   agent via agentapi to fix CI failures and conflicts. Use when the user runs
   /monitor, asks to watch or babysit a pull request, stack, all their open pull
   requests, or review queue, wants automatic CI or conflict fixes, or asks to be
@@ -38,7 +38,7 @@ Mid-run, `--mine` reads the service health every 60 seconds on either database p
 
 While the source is stale, no event fires and no row leaves the board. Once the service is healthy again, the badge reads `catching up` until `packrat` has refetched every watched pull request (at most 10 minutes). Then the board is live again.
 
-On every refresh, `monitor_prs.py` writes `<conversation-scratch-dir>/monitor/board.a2ui` and replaces the `stack_board` surface directly in the `a2ui-pane` store, streaming live badge and CI ETA updates to the open pane at zero LLM tokens. It replaces one file per conversation, `<a2ui-pane-plugin-data>/conversations/<conversationId>/monitor.jsonl`, which always holds a single `createSurface` line with the full board. It never appends. When launched with `--daemon`, it runs as a persistent background process, handles flaky-check reminder logic, and wakes the conversation via `agentapi send-message` whenever actionable events occur on `mine: true` pull requests. The review queue and `--mine` modes are the exceptions: they run silent unless `--wake-on-review` or `--wake` is passed (see Step 1).
+On every refresh, `monitor_prs.py` writes `<conversation-scratch-dir>/monitor/board.a2ui` and replaces the `stack_board` surface directly in the `sideshow` store, streaming live badge and CI ETA updates to the open pane at zero LLM tokens. It replaces one file per conversation, `<sideshow-plugin-data>/conversations/<conversationId>/monitor.jsonl`, which always holds a single `createSurface` line with the full board. It never appends. When launched with `--daemon`, it runs as a persistent background process, handles flaky-check reminder logic, and wakes the conversation via `agentapi send-message` whenever actionable events occur on `mine: true` pull requests. The review queue and `--mine` modes are the exceptions: they run silent unless `--wake-on-review` or `--wake` is passed (see Step 1).
 
 Read [references/action_policy.md](references/action_policy.md) before acting on any event, [references/output_schema.md](references/output_schema.md) for the JSON payload contract, CLI flags, event kinds, and exit codes, and [references/daemon_protocol.md](references/daemon_protocol.md) for the control file protocol.
 
@@ -84,14 +84,14 @@ python3 <skill-dir>/scripts/monitor_prs.py \
   --once
 ```
 
-1. When `a2ui-pane` is installed, `--conversation-id` creates or replaces the `stack_board` surface (`surfaceId: "monitor"`) directly in the store. When it creates the board, it also deletes any other surfaces (such as a prior `git-stack` or `progress_board` card) so `"monitor"` is the sole board in the pane. `payload.a2ui.store_status` reports the result:
+1. When `sideshow` is installed, `--conversation-id` creates or replaces the `stack_board` surface (`surfaceId: "monitor"`) directly in the store. When it creates the board, it also deletes any other surfaces (such as a prior `git-stack` or `progress_board` card) so `"monitor"` is the sole board in the pane. `payload.a2ui.store_status` reports the result:
    - `written`: the board file was replaced (`store_updated` is `true`).
    - `unchanged`: the board already shows the same pull requests. Only the status timestamp differs, so nothing was written. Under `--mine`, a new title, subtitle, or source badge is always written.
    - `dismissed`: the user closed the board (or pressed **Acknowledge**, which removes it), and this tick had no actionable event. The board stays gone until an actionable event, a `--once` pass, or the first sync of a newly started process. Do not re-render it.
    - `unavailable`: there is no store, the lock timed out, or a legacy flat store has not been migrated yet.
 
-   Only when `store_status` is `unavailable` and `render_a2ui` is available, read `<conversation-scratch-dir>/monitor/board.a2ui` and call `render_a2ui` once with `template: "stack_board"`, `surfaceId: "monitor"`, `mode: "pane"`, and `replace: true` (omitting `stack: true` so stale surfaces are cleared). Include `[A2UI Pane](sidecar://a2ui-pane/a2ui-pane/)` in your reply whenever the pane is created or updated.
-2. While `/monitor` is active, never call `render_a2ui` to create a separate `progress_board`, `stack_board`, or `git-stack` surface during remediation or stack rebases. `monitor_prs.py` owns the pane and updates `surfaceId: "monitor"` directly on each `--once` pass and polling tick.
+   Only when `store_status` is `unavailable` and `render_sideshow` is available, read `<conversation-scratch-dir>/monitor/board.a2ui` and call `render_sideshow` once with `template: "stack_board"`, `surfaceId: "monitor"`, `mode: "pane"`, and `replace: true` (omitting `stack: true` so stale surfaces are cleared). Include `[Sideshow](sidecar://sideshow/sideshow/)` in your reply whenever the pane is created or updated.
+2. While `/monitor` is active, never call `render_sideshow` to create a separate `progress_board`, `stack_board`, or `git-stack` surface during remediation or stack rebases. `monitor_prs.py` owns the pane and updates `surfaceId: "monitor"` directly on each `--once` pass and polling tick.
 3. Under `--reviews`, if `payload.untriaged_discussions` is non-empty, run [scripts/triage_discussions.py](scripts/triage_discussions.py) once to classify whether post-review discussions were shelved or deferred:
    ```bash
    python3 <skill-dir>/scripts/triage_discussions.py \
@@ -119,6 +119,7 @@ python3 <skill-dir>/scripts/monitor_prs.py \
 2. The daemon acquires `<scratch>/monitor/daemon.lock`, writes `<scratch>/monitor/armed.json`, and begins background polling.
 3. If the daemon is already running (exit code 4), another process owns the lock; do not spawn a duplicate.
 4. End your turn. The daemon will wake the conversation via `agentapi send-message` whenever actionable events are detected on pull requests you own. Under `--mine` without `--wake` (and `--reviews` without `--wake-on-review`), it never wakes the conversation; the pane and `events.jsonl` keep updating in the background.
+- Note that in `scripts/diff_events.py` (`_diff_checks`), `ALL_GREEN` sets `actionable = (cur.review_decision == "APPROVED")`. Unapproved or draft pull requests turning 100% green update `state.json` silently without triggering an `agentapi send-message` wakeup when `--until none` is used (whereas CI failures, merge conflicts, and review threads wake immediately); pair `--daemon --until none` with a one-shot `schedule` timer (`TimerCondition: "any"`) if you need a wakeup on draft/unapproved green convergence.
 
 ## 4. Remediate in the Main Agent and Acknowledge
 
@@ -135,12 +136,12 @@ When the daemon wakes the conversation, read `<conversation-scratch-dir>/monitor
    ```
 4. The daemon automatically consumes the commands from `control.jsonl`, updates its internal state, and continues monitoring.
 5. When the user clicks **Review** or **Re-review** on a `--reviews` card, the pane sends `<a2ui-action>` with `name: "trigger_pr_review"` and `context: {"pr": "<display_id>", "key": "<repo>#<number>", "repo": "<repo>", "number": <number>, "url": "<url>", "headSha": "<sha>"}`:
-   - When `agentapi` is on `PATH`, start an isolated review conversation so the `/monitor` session stays lightweight:
+   - Run [scripts/launch_feedback.py](scripts/launch_feedback.py) in `--mode review` to resolve the repository's Jetski project or local checkout (falling back to `outside-of-project` or `agentapi` when no local checkout exists) and launch an isolated `/pr-review <url>` conversation:
      ```bash
-     env -u ANTIGRAVITY_SOURCE_METADATA agentapi new-conversation --title "Review <repo>#<number>" "/pr-review <url>"
+     python3 <skill-dir>/scripts/launch_feedback.py --mode review --repo <repo> --pr <number> --url <url>
      ```
-     Pass only `"/pr-review <url>"` as the prompt. Omit the pull request title and branch name so [pr-review](../pr-review/SKILL.md) Stage 1 blind diff summary stays unanchored. Reply in chat with `[Review <repo>#<number>](conversation://<id>)`.
-   - When `agentapi` is not on `PATH`, run [pr-review](../pr-review/SKILL.md) inline on `<url>`.
+     The launcher passes only `"/pr-review <url>"` as the prompt (omitting the pull request title and branch name so [pr-review](../pr-review/SKILL.md) Stage 1 blind diff summary stays unanchored). Reply in chat with `[Review <repo>#<number>](conversation://<conversation_id>)`.
+   - If the launcher reports `status: "error"` because neither `new_convo` nor `agentapi` is available, run [pr-review](../pr-review/SKILL.md) inline on `<url>`.
 6. When the user clicks **Mute** (`name: "mute_review_pr"`) on an active `--reviews` row or **Unhide** (`name: "unmute_review_pr"`) inside the bottom **Muted & Dormant** drawer, update `review_overrides.json` and refresh the pane in place without stopping the daemon:
    ```bash
    python3 <skill-dir>/scripts/monitor_prs.py \
@@ -151,7 +152,7 @@ When the daemon wakes the conversation, read `<conversation-scratch-dir>/monitor
      --once
    ```
    Pass `--unmute <repo>#<number>` in place of `--mute` for `unmute_review_pr`. Muted pull requests wake back into the active list automatically when a new commit is pushed or a fresh review request arrives, and unhiding a dormant pull request pins it active for a fresh `--stale-days` window.
-7. When the user clicks **Feedback** on a `--mine` card, the pane sends `<a2ui-action>` with `name: "trigger_pr_feedback"` and `context: {"pr": "<display_id>", "key": "<repo>#<number>", "repo": "<repo>", "number": <number>, "url": "<url>", "headSha": "<sha>", "headRef": "<branch>"}`:
+7. When the user clicks **Address Feedback** on a `--mine` card, the pane sends `<a2ui-action>` with `name: "trigger_pr_feedback"` and `context: {"pr": "<display_id>", "key": "<repo>#<number>", "repo": "<repo>", "number": <number>, "url": "<url>", "headSha": "<sha>", "headRef": "<branch>"}`:
    - Run [scripts/launch_feedback.py](scripts/launch_feedback.py) to resolve the repository's Jetski project or local checkout and launch an interactive `/pr-feedback-handler <url>` conversation:
      ```bash
      python3 <skill-dir>/scripts/launch_feedback.py --repo <repo> --pr <number> --url <url> --head-ref <branch>
@@ -169,4 +170,4 @@ When monitoring is complete or all watched pull requests reached `--until` (`exi
    echo '{"stop": true}' >> <conversation-scratch-dir>/monitor/control.jsonl
    ```
 2. When `convo` is on `PATH`, clear the waiting badge (`convo --resume`).
-3. Summarize the final state of each watched pull request for the user (and include `[A2UI Pane](sidecar://a2ui-pane/a2ui-pane/)` when `a2ui-pane` is installed so they can inspect the completed board).
+3. Summarize the final state of each watched pull request for the user (and include `[Sideshow](sidecar://sideshow/sideshow/)` when `sideshow` is installed so they can inspect the completed board).

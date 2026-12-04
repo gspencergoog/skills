@@ -105,7 +105,7 @@ Escalate to the user **only** when branches have mutually exclusive architectura
 
 1. Always state the concrete branch or repository name (such as `v1_0` vs. `upstream/main`) in chat messages, questions, and options. Never use abstract `OURS` or `THEIRS` labels in user-facing text; keep them inside internal tool flags.
 2. Never paste raw `<<<<<<<` conflict blocks into chat.
-3. Group conflicting files by shared architectural cause (`tier4_clusters`), and render each cluster with `genui` `consequence_cards` when the `a2ui-pane` plugin is installed. Use `mode: "pane"` with `stack: true` for 2 to 4 clusters (including `[A2UI Pane](sidecar://a2ui-pane/a2ui-pane/)` in chat), or `mode: "inline"` for one clash. Fall back to your host's question tool or a numbered chat prompt when `a2ui-pane` is unavailable.
+3. Group conflicting files by shared architectural cause (`tier4_clusters`), and render each cluster with `sideshow` `consequence_cards` when the `sideshow` plugin is installed. Use `mode: "pane"` with `stack: true` for 2 to 4 clusters (including `[Sideshow](sidecar://sideshow/sideshow/)` in chat), or `mode: "inline"` for one clash. Fall back to your host's question tool or a numbered chat prompt when `sideshow` is unavailable.
 4. Keep each decision brief to three parts:
    - One sentence on original behavior at the common ancestor with clickable `[file](file:///...)` links in chat.
    - Branch consequences in `$/options` (or a Markdown table) contrasting `<target-branch>` intent against `<incoming-branch>` intent, including `impact` and `tradeoff`.

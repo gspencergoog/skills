@@ -621,6 +621,37 @@ class AnalyzeProseTests(unittest.TestCase):
                 res = analyze_prose("-", engine="stdlib", text=sentence)
                 self.assertEqual(res["violations"]["noun_clusters_found"], [])
 
+    def test_cli_exit_code_reflects_violations(self):
+        script_path = str(pathlib.Path(__file__).resolve().parent / "analyze_prose.py")
+        clean_proc = subprocess.run(
+            [sys.executable, script_path, "-", "--engine", "stdlib"],
+            input="The client retries failed HTTP 503 requests up to three times.\n",
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(clean_proc.returncode, 0)
+
+        bad_proc = subprocess.run(
+            [sys.executable, script_path, "-", "--engine", "stdlib"],
+            input="We delve into a robust solution — seamlessly.\n",
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(bad_proc.returncode, 1)
+        bad_data = json.loads(bad_proc.stdout)
+        self.assertTrue(bad_data["violations"]["banned_ai_words_found"])
+        self.assertTrue(bad_data["violations"]["em_dashes_found"])
+
+        missing_proc = subprocess.run(
+            [sys.executable, script_path, "/nonexistent/does_not_exist_12345.md"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(missing_proc.returncode, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

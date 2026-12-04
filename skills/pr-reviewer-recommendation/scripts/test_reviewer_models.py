@@ -137,8 +137,12 @@ class TestTimestampsAndRecency(unittest.TestCase):
         now_ts = 1_770_000_000
         self.assertAlmostEqual(compute_recency_weight(now_ts, now_ts), 1.0)
         self.assertAlmostEqual(compute_recency_weight(now_ts + 3600, now_ts), 1.0)
-        self.assertAlmostEqual(compute_recency_weight(now_ts - 180 * 86400, now_ts), 0.5)
-        self.assertAlmostEqual(compute_recency_weight(now_ts - 360 * 86400, now_ts), 0.25)
+        self.assertAlmostEqual(
+            compute_recency_weight(now_ts - 180 * 86400, now_ts), 0.5
+        )
+        self.assertAlmostEqual(
+            compute_recency_weight(now_ts - 360 * 86400, now_ts), 0.25
+        )
         self.assertAlmostEqual(compute_recency_weight(0, now_ts), 0.5)
         self.assertAlmostEqual(compute_recency_weight(-100, now_ts), 0.5)
 
@@ -157,6 +161,8 @@ class TestBotAndNoreplyParsing(unittest.TestCase):
             "github-actions@github.com",
             "copilot-pull-request-reviewer",
             "copilot-pull-request-reviewer[bot]",
+            "gemini-code-assist",
+            "gemini-code-assist[bot]",
             "noreply@github.com",
             "git:noreply@github.com",
             "49699333+dependabot[bot]@users.noreply.github.com",
@@ -174,7 +180,9 @@ class TestBotAndNoreplyParsing(unittest.TestCase):
             "",
         ]
         for entry in humans:
-            self.assertFalse(is_bot_identity(entry), msg=f"Expected human for {entry!r}")
+            self.assertFalse(
+                is_bot_identity(entry), msg=f"Expected human for {entry!r}"
+            )
 
     def test_parse_github_noreply_login(self) -> None:
         self.assertEqual(
@@ -186,11 +194,17 @@ class TestBotAndNoreplyParsing(unittest.TestCase):
             "bob-octo",
         )
         self.assertIsNone(parse_github_noreply_login("noreply@github.com"))
-        self.assertIsNone(parse_github_noreply_login("noreply@users.noreply.github.com"))
         self.assertIsNone(
-            parse_github_noreply_login("49699333+dependabot[bot]@users.noreply.github.com")
+            parse_github_noreply_login("noreply@users.noreply.github.com")
         )
-        self.assertIsNone(parse_github_noreply_login("12345+dependabot@users.noreply.github.com"))
+        self.assertIsNone(
+            parse_github_noreply_login(
+                "49699333+dependabot[bot]@users.noreply.github.com"
+            )
+        )
+        self.assertIsNone(
+            parse_github_noreply_login("12345+dependabot@users.noreply.github.com")
+        )
         self.assertIsNone(parse_github_noreply_login("alice@widgets.example"))
         self.assertIsNone(parse_github_noreply_login(""))
 
@@ -215,7 +229,9 @@ class TestIdentityResolver(unittest.TestCase):
             ("alice-dev", True),
         )
         self.assertEqual(
-            resolver.resolve_git_identity("def222", "a.corp@widgets.example", "Alice Dev"),
+            resolver.resolve_git_identity(
+                "def222", "a.corp@widgets.example", "Alice Dev"
+            ),
             ("alice-dev", True),
         )
         self.assertEqual(
@@ -233,7 +249,9 @@ class TestIdentityResolver(unittest.TestCase):
         )
 
     def test_noreply_and_exact_known_login_matching_without_false_merges(self) -> None:
-        resolver = IdentityResolver(known_logins={"alice-dev", "dan", "jordan-lee", "alex"})
+        resolver = IdentityResolver(
+            known_logins={"alice-dev", "dan", "jordan-lee", "alex"}
+        )
 
         # Noreply email resolves directly even when absent from known_logins.
         self.assertEqual(
@@ -313,14 +331,18 @@ class TestIdentityResolver(unittest.TestCase):
     def test_git_fallback_and_metadata_preferences(self) -> None:
         resolver = IdentityResolver(known_logins={"grace-hopper"})
         res1 = resolver.resolve_git_identity("sha1", "Grace@Widgets.Example", "Grace")
-        res2 = resolver.resolve_git_identity("sha2", "grace@widgets.example", "Grace Hopper")
+        res2 = resolver.resolve_git_identity(
+            "sha2", "grace@widgets.example", "Grace Hopper"
+        )
         res3 = resolver.resolve_git_identity(
             "sha3", "999+grace-hopper@users.noreply.github.com", "Grace"
         )
         self.assertEqual(res1, ("git:grace@widgets.example", False))
         self.assertEqual(res2, ("grace-hopper", True))
         self.assertEqual(res3, ("grace-hopper", True))
-        self.assertEqual(resolver.preferred_display_name("grace-hopper"), "Grace Hopper")
+        self.assertEqual(
+            resolver.preferred_display_name("grace-hopper"), "Grace Hopper"
+        )
         self.assertEqual(
             resolver.preferred_email("grace-hopper"),
             "grace@widgets.example",
@@ -354,7 +376,9 @@ class TestIdentityResolver(unittest.TestCase):
                 "git:pr.owner@widgets.example", {"pr.owner@widgets.example"}, set()
             )
         )
-        self.assertTrue(resolver.is_excluded("git:p1@widgets.example", set(), {"PR Owner"}))
+        self.assertTrue(
+            resolver.is_excluded("git:p1@widgets.example", set(), {"PR Owner"})
+        )
         # CLI handle, mapped email -> login, git author header, and bots excluded.
         self.assertTrue(resolver.is_excluded("cli-excluded"))
         self.assertTrue(resolver.is_excluded("mapped-owner"))
@@ -369,7 +393,9 @@ class TestIdentityResolver(unittest.TestCase):
         self.assertTrue(resolver.is_excluded("dependabot[bot]"))
 
         # Distinct candidates (including substring "jordan" vs "dan") stay included.
-        self.assertFalse(resolver.is_excluded("jordan", {"jordan@widgets.example"}, {"Jordan Lee"}))
+        self.assertFalse(
+            resolver.is_excluded("jordan", {"jordan@widgets.example"}, {"Jordan Lee"})
+        )
         self.assertFalse(
             resolver.is_excluded("alice-dev", {"alice@widgets.example"}, {"Alice Dev"})
         )

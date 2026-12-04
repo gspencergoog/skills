@@ -20,6 +20,10 @@ Theme id: `deletion-and-consolidation`. Lane for merges: A.
    Look at: READMEs, CI workflows, config templates, exports in `index`/`mod` files, and package entry points. Settles it: `rg` the removed identifier across docs, configs, and manifests in `HEAD`; `Read`.
 5. Moving or renaming a public symbol changes its import path or visibility without updating re-exports or downstream consumers in the workspace.
    Look at: barrel files (`__init__.py`, `index.ts`, public library headers) and workspace callers. Settles it: `rg` the old import path across the repository; `Read`.
+6. After splitting a monolithic test or handler file behind an action-based or table-based router, module docstrings or comments still claim ownership of suites or cases that the router dispatches to a different file.
+   Look at: module docstrings and top-level comments in every newly created module compared against the actual routing table and override map. Settles it: simulate the router against live suite inputs or trace the dispatch table for each documented item; `Read` or `Executed`.
+7. Moving a helper or test module across directory depth levels breaks relative source-path resolution (such as `__file__` or `import.meta.url`) or parent test-runner hook matching (such as `conftest.py`).
+   Look at: parent-relative path lookups in moved files and test name or parameter filters in parent runner configs or hooks. Settles it: compute the resolved path from the new depth and inspect parent hook checks; `Read`.
 
 ## Hypothesis templates
 
@@ -27,3 +31,5 @@ Theme id: `deletion-and-consolidation`. Lane for merges: A.
 - "Deleted test `<deleted_test>` covered `<scenario>`, which is not tested anywhere else in `HEAD`."
 - "Replacing `<old_fn>` with consolidated `<new_fn>` drops handling for `<branch_or_option>` expected by `<caller>`."
 - "Config or documentation file `<doc_or_config>` still references removed `<flag_or_path>`."
+- "Module docstring in `<new_module>` lists `<suite_or_case>`, but router `<router_table>` dispatches it to `<other_module>`."
+- "Moving `<module>` changes directory depth and breaks relative path lookup or parent runner hook matching in `<hook_file>`."
