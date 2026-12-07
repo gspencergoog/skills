@@ -1018,10 +1018,11 @@ def _local_search_task(
     mode: SearchMode,
     limit: int,
     embedder: Any | None,
-) -> tuple[list[dict[str, Any]], dict[str, dict[str, str | None]]]:
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, str | None]], list[str]]:
     from search_engine import hybrid_rrf_search, repo_watermarks
 
     store = PackratStore(db_path, read_only=True)
+    warnings: list[str] = []
     try:
         hits = hybrid_rrf_search(
             store,
@@ -1031,9 +1032,10 @@ def _local_search_task(
             limit=limit,
             embedder=embedder,
             allow_cache_rebuild=False,
+            warnings=warnings,
         )
         wms = repo_watermarks(store)
-        return [asdict(h) for h in hits], wms
+        return [asdict(h) for h in hits], wms, warnings
     finally:
         store.close()
 
@@ -1136,10 +1138,10 @@ def hybrid_search(
     if config.mode == "local":
         if not has_local:
             return {"hits": [], "repo_watermarks": {}, "warnings": []}
-        hits, wms = _local_search_task(
+        hits, wms, warnings = _local_search_task(
             Path(db_path), query, active_filters, mode, limit, embedder
         )
-        return {"hits": hits, "repo_watermarks": wms, "warnings": []}
+        return {"hits": hits, "repo_watermarks": wms, "warnings": warnings}
 
     active_transport = transport or HttpCmdTransport(config)
     if config.mode == "remote":
@@ -1164,10 +1166,10 @@ def hybrid_search(
     if not config.remote_url:
         if not has_local:
             return {"hits": [], "repo_watermarks": {}, "warnings": []}
-        hits, wms = _local_search_task(
+        hits, wms, warnings = _local_search_task(
             Path(db_path), query, active_filters, mode, limit, embedder
         )
-        return {"hits": hits, "repo_watermarks": wms, "warnings": []}
+        return {"hits": hits, "repo_watermarks": wms, "warnings": warnings}
 
     if not has_local:
         return remote_search(
@@ -1202,7 +1204,7 @@ def hybrid_search(
             mode=mode,
             limit=limit,
         )
-        local_hits, local_wms = local_fut.result()
+        local_hits, local_wms, local_warnings = local_fut.result()
         try:
             remote_env = remote_fut.result()
         except (HttpHelperError, OSError) as exc:
@@ -1210,10 +1212,13 @@ def hybrid_search(
                 "hits": local_hits,
                 "repo_watermarks": local_wms,
                 "warnings": [
-                    f"Remote search unavailable ({exc}); using local results."
+                    *local_warnings,
+                    f"Remote search unavailable ({exc}); using local results.",
                 ],
             }
-    return _merge_search_results(local_hits, local_wms, remote_env, limit)
+    merged = _merge_search_results(local_hits, local_wms, remote_env, limit)
+    merged["warnings"] = [*local_warnings, *merged["warnings"]]
+    return merged
 
 
 # ----- SQL Routing & `--with-remote` Staging ----------------------------------

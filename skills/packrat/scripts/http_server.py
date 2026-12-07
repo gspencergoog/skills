@@ -79,6 +79,7 @@ try:
         repo_watermarks,
     )
     from .service import disk_usage_stats
+    from .vertex_embedder import EmbeddingBackendError
 except ImportError:
     from db_store import PackratStore, mirror_freshness_key  # type: ignore[no-redef]
     from embedder import Embedder  # type: ignore[no-redef]
@@ -133,6 +134,7 @@ except ImportError:
         repo_watermarks,
     )
     from service import disk_usage_stats  # type: ignore[no-redef]
+    from vertex_embedder import EmbeddingBackendError  # type: ignore[no-redef]
 
 MAX_REQUEST_BODY_BYTES = 1 * 1024 * 1024
 MAX_SQL_STDOUT_BYTES = 16 * 1024 * 1024
@@ -177,6 +179,12 @@ _AGENT_ENV_KEYS: tuple[str, ...] = (
     "CURSOR_AGENT",
     "GH_TOKEN",
     "GITHUB_TOKEN",
+)
+
+
+EMBEDDING_UNAVAILABLE_MESSAGE = "Embedding backend is unavailable."
+EMBEDDING_FALLBACK_WARNING = (
+    "Vector search skipped (embedding backend unavailable); FTS5 results only."
 )
 
 
@@ -1408,6 +1416,16 @@ class _PackratRequestHandler(BaseHTTPRequestHandler):
                 )
             except sqlite3.OperationalError as exc:
                 self._send_api_error(_map_sqlite_error(exc))
+            except EmbeddingBackendError as exc:
+                self.server.log_embedding_error(str(exc))
+                self._send_api_error(
+                    _ApiError(
+                        503,
+                        "embedding_backend_error",
+                        EMBEDDING_UNAVAILABLE_MESSAGE,
+                        retryable=False,
+                    )
+                )
             except Exception:  # noqa: BLE001
                 self._send_api_error(
                     _ApiError(500, "internal_error", "Internal server error.")
@@ -2066,6 +2084,7 @@ class PackratHttpServer(ThreadingHTTPServer):
         self, ctx: _RequestContext, body: Mapping[str, Any]
     ) -> SearchResponseEnvelope:
         query, mode, limit, filters = _parse_search_body(body)
+        embed_warnings: list[str] = []
         hits = hybrid_rrf_search(
             ctx.read_store,
             query=query,
@@ -2074,12 +2093,22 @@ class PackratHttpServer(ThreadingHTTPServer):
             limit=limit,
             embedder=self.embedder,
             allow_cache_rebuild=False,
+            warnings=embed_warnings,
         )
+        for detail in embed_warnings:
+            self.log_embedding_error(detail)
+        client_warnings = [EMBEDDING_FALLBACK_WARNING] if embed_warnings else []
         return SearchResponseEnvelope(
             hits=[asdict(h) for h in hits],
             repo_watermarks=repo_watermarks(ctx.read_store),
-            warnings=_search_warnings(ctx.read_store, filters.repo, bool(hits)),
+            warnings=client_warnings
+            + _search_warnings(ctx.read_store, filters.repo, bool(hits)),
         )
+
+    def log_embedding_error(self, detail: str) -> None:
+        """Logs embedding backend details server-side; clients only get a fixed message."""
+        if self.access_log is not None:
+            self.access_log(f"embedding_backend_error: {detail}")
 
     def _handle_sql(
         self, ctx: _RequestContext, body: Mapping[str, Any]

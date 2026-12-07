@@ -27,7 +27,7 @@ Content tables carry a `repo_id` column (foreign key to `repos.repo_id`, deleted
 | `doc_sections` | `(repo_id, file_path, section_id)` | `level`, `heading`, `breadcrumb`, `anchor_slug`, `line_start`, `line_end`, `subtree_line_end`, `content`, `sha`, `blob_oid` |
 | `chunks` | `chunk_id` | `repo_id`, `source_kind`, `source_ref`, `file_path`, `item_number`, `title`, `text`, `content_sha256`, `is_untrusted`, `updated_at` |
 | `chunks_fts` | FTS5 virtual table | `chunk_id`, `source_kind`, `source_ref`, `title`, `text` (tokenized with `porter unicode61`) |
-| `chunk_embeddings` | `chunk_id` | `model_id`, `dim` (`384`), `scale` (`REAL`), `vector_u8` (`BLOB`), `content_sha256`, `updated_at` |
+| `chunk_embeddings` | `chunk_id` | `model_id` (`snowflake-arctic-embed-xs`, `deterministic-384-v2`, or `vertex:<model>@384`), `dim` (`384`), `scale` (`REAL`), `vector_u8` (`BLOB`), `content_sha256`, `updated_at` |
 
 ### Timeline Events
 

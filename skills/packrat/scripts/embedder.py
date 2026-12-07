@@ -5,6 +5,8 @@ FLOAT32 vectors:
 1. OnnxArcticEmbedder: local Snowflake/snowflake-arctic-embed-xs via onnxruntime + tokenizers.
 2. DeterministicHashEmbedder: zero-network 384-dim semantic cluster + feature-hash
    embedder ported from inflight's src/arcs/embedder.ts.
+
+The opt-in `vertex` backend (`vertex_embedder.py`) replaces both when configured.
 """
 
 from __future__ import annotations
@@ -31,6 +33,12 @@ from models import (
     utc_now_iso,
 )
 from progress import NULL_REPORTER, ProgressReporter
+from vertex_embedder import (
+    EmbedderConfig,
+    VertexEmbedder,
+    load_embedder_config,
+    vertex_model_id,
+)
 
 DEFAULT_MODEL_DIR = DEFAULT_DATA_DIR / "models" / "snowflake-arctic-embed-xs"
 ARCTIC_MODEL_ID = "snowflake-arctic-embed-xs"
@@ -1418,14 +1426,31 @@ class OnnxArcticEmbedder:
         return vecs[0] if vecs else [0.0] * EMBEDDING_DIM
 
 
+def _resolve_embedder_config(
+    config: EmbedderConfig | None, model_dir: Path
+) -> EmbedderConfig:
+    """Returns `config`, else the user config; an explicit `model_dir` pins the local backends."""
+    if config is not None:
+        return config
+    if model_dir != DEFAULT_MODEL_DIR:
+        return EmbedderConfig()
+    return load_embedder_config()
+
+
 def get_default_embedder_model_id(
     model_dir: Path = DEFAULT_MODEL_DIR,
     prefer_onnx: bool = True,
     allow_download: bool = False,
     *,
     reporter: ProgressReporter = NULL_REPORTER,
+    config: EmbedderConfig | None = None,
 ) -> str:
     """Resolves the active embedder model_id without constructing an ONNX InferenceSession."""
+    cfg = _resolve_embedder_config(config, model_dir)
+    if cfg.backend == "vertex":
+        return vertex_model_id(cfg.vertex_model)
+    if cfg.backend == "deterministic":
+        return DETERMINISTIC_MODEL_ID
     if prefer_onnx and ensure_onnx_deps():
         if _find_onnx_model_files(model_dir) is None and allow_download:
             ensure_onnx_model(
@@ -1442,13 +1467,22 @@ def get_default_embedder(
     allow_download: bool = False,
     *,
     reporter: ProgressReporter = NULL_REPORTER,
+    config: EmbedderConfig | None = None,
 ) -> Embedder:
-    """Returns OnnxArcticEmbedder when model files and runtime exist, else DeterministicHashEmbedder."""
+    """Returns VertexEmbedder when configured, else OnnxArcticEmbedder or DeterministicHashEmbedder.
+
+    Raises:
+        EmbeddingBackendError: The `vertex` backend is selected but misconfigured.
+    """
+    cfg = _resolve_embedder_config(config, model_dir)
+    if cfg.backend == "vertex":
+        return VertexEmbedder.from_config(cfg)
     model_id = get_default_embedder_model_id(
         model_dir=model_dir,
         prefer_onnx=prefer_onnx,
         allow_download=allow_download,
         reporter=reporter,
+        config=cfg,
     )
     if model_id == ARCTIC_MODEL_ID:
         try:
@@ -1471,6 +1505,7 @@ def _format_chunk_for_embedding(chunk: TextChunk) -> str:
 
 
 EMBEDDING_PAGE_SIZE = 2048
+DEFAULT_EMBED_BATCH_SIZE = 64
 
 
 def _fetch_unembedded_page(
@@ -1612,6 +1647,40 @@ def _resolve_active_embedder_and_first_page(
     return active_embedder, first_page, supports_paging
 
 
+def _embed_and_persist_batch(
+    store: PackratStore,
+    embedder: Embedder,
+    batch: Sequence[TextChunk],
+    now: str,
+    *,
+    is_final_batch: bool,
+) -> int:
+    """Embeds and upserts one batch, bumping `vector_cache_seq` only on the final batch."""
+    vectors = _embed_chunk_batch(embedder, batch)
+    records = _build_embedding_records(batch, vectors, embedder.model_id, now)
+    _upsert_embedding_batch(store, records, allow_seq_bump=is_final_batch)
+    return len(records)
+
+
+@dataclass
+class _VectorCacheGuard:
+    """Tracks rows committed without a `vector_cache_seq` bump during one sync run."""
+
+    pending: bool = False
+
+    def invalidate_if_pending(
+        self, store: PackratStore, reporter: ProgressReporter
+    ) -> None:
+        """Bumps `vector_cache_seq` so `.mmap` caches never score stale vectors."""
+        bump = getattr(store, "bump_vector_cache_seq", None)
+        if not self.pending or not callable(bump):
+            return
+        try:
+            bump()
+        except Exception as exc:  # noqa: BLE001 - must not mask the original error
+            reporter.warn("packrat", f"could not invalidate the vector cache ({exc})")
+
+
 @dataclass(frozen=True)
 class EmbeddingSyncResult:
     """Result from `sync_repo_embeddings` including whether `max_chunks` capped the run."""
@@ -1699,6 +1768,7 @@ def _sync_embedding_page(
     total_pending: int | None,
     now: str,
     reporter: ProgressReporter,
+    guard: _VectorCacheGuard,
 ) -> tuple[list[TextChunk], bool, int, int | None, bool]:
     """Embeds and persists all slices of one page, returning updated loop state."""
     page_len = len(current_page)
@@ -1734,11 +1804,14 @@ def _sync_embedding_page(
                 supports_paging=supports_paging,
                 last_chunk_id=last_chunk_id,
             )
-        vectors = _embed_chunk_batch(active_embedder, batch)
-        records = _build_embedding_records(batch, vectors, active_embedder.model_id, now)
-        is_final_batch = capped or (hit_page_end and not next_page)
-        _upsert_embedding_batch(store, records, allow_seq_bump=is_final_batch)
-        total_embedded += len(records)
+        reached_cap = (
+            max_chunks is not None and total_embedded + len(batch) >= max_chunks
+        )
+        is_final_batch = capped or reached_cap or (hit_page_end and not next_page)
+        total_embedded += _embed_and_persist_batch(
+            store, active_embedder, batch, now, is_final_batch=is_final_batch
+        )
+        guard.pending = not is_final_batch
         reporter.advance(total_embedded, total_pending)
         if capped:
             return [], supports_paging, total_embedded, total_pending, True
@@ -1749,7 +1822,7 @@ def sync_repo_embeddings(
     store: PackratStore,
     repo_id: int | None,
     embedder: Embedder | None = None,
-    batch_size: int = 64,
+    batch_size: int | None = None,
     *,
     page_size: int = EMBEDDING_PAGE_SIZE,
     max_chunks: int | None = None,
@@ -1758,10 +1831,12 @@ def sync_repo_embeddings(
     reporter: ProgressReporter = NULL_REPORTER,
     repo_label: str = "packrat",
 ) -> EmbeddingSyncResult:
-    """Incremental embedding sync: embeds only chunks whose content_sha256 has changed."""
+    """Incremental embedding sync: embeds only chunks whose content_sha256 has changed.
+
+    `batch_size` defaults to the embedder's `preferred_batch_size`, else 64.
+    """
     if max_chunks is not None and max_chunks <= 0:
         return EmbeddingSyncResult(embedded_count=0, capped=True)
-    effective_batch_size = max(1, int(batch_size))
     effective_page_size = max(1, int(page_size))
     active_embedder, current_page, supports_paging = (
         _resolve_active_embedder_and_first_page(
@@ -1777,6 +1852,11 @@ def sync_repo_embeddings(
     if active_embedder is None or not current_page:
         return EmbeddingSyncResult(embedded_count=0, capped=False)
 
+    preferred = getattr(active_embedder, "preferred_batch_size", None)
+    raw_batch_size = batch_size if batch_size is not None else preferred
+    effective_batch_size = max(
+        1, int(DEFAULT_EMBED_BATCH_SIZE if raw_batch_size is None else raw_batch_size)
+    )
     now = utc_now_iso()
     total_pending = _resolve_total_pending(
         store,
@@ -1792,22 +1872,29 @@ def sync_repo_embeddings(
     reporter.start_phase(
         repo_label, f"embeddings ({active_embedder.model_id})", total=total_pending
     )
-    while current_page and not capped:
-        current_page, supports_paging, total_embedded, total_pending, capped = (
-            _sync_embedding_page(
-                store,
-                repo_id,
-                active_embedder,
-                current_page,
-                effective_batch_size=effective_batch_size,
-                effective_page_size=effective_page_size,
-                supports_paging=supports_paging,
-                max_chunks=max_chunks,
-                total_embedded=total_embedded,
-                total_pending=total_pending,
-                now=now,
-                reporter=reporter,
+    guard = _VectorCacheGuard()
+    try:
+        while current_page and not capped:
+            current_page, supports_paging, total_embedded, total_pending, capped = (
+                _sync_embedding_page(
+                    store,
+                    repo_id,
+                    active_embedder,
+                    current_page,
+                    effective_batch_size=effective_batch_size,
+                    effective_page_size=effective_page_size,
+                    supports_paging=supports_paging,
+                    max_chunks=max_chunks,
+                    total_embedded=total_embedded,
+                    total_pending=total_pending,
+                    now=now,
+                    reporter=reporter,
+                    guard=guard,
+                )
             )
-        )
-    reporter.finish_phase()
+    except BaseException:
+        guard.invalidate_if_pending(store, reporter)
+        raise
+    finally:
+        reporter.finish_phase()
     return EmbeddingSyncResult(embedded_count=total_embedded, capped=capped)

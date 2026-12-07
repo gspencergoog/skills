@@ -17,7 +17,7 @@ description: >-
 
 The name comes from packrat middens: nests where packrats hoard material for thousands of years, which scientists later dig through to reconstruct the past. This tool hoards a repository's history the same way.
 
-`packrat` maintains a local, multi-repository knowledge base at `~/.local/share/packrat/repos.sqlite` (`PRAGMA journal_mode = WAL`). It pairs SQLite with read-only DuckDB v2.0 analytical views (`~/.local/share/packrat/init.sql`) and offline 384-dimensional vector embeddings. Content tables carry a `repo_id` column; the service, change-feed, and embedding tables are keyed by item or chunk instead (see [references/schema_and_recipes.md](references/schema_and_recipes.md)). No repositories are registered by default; add each GitHub repository you want to track with `packrat repo add`.
+`packrat` maintains a local, multi-repository knowledge base at `~/.local/share/packrat/repos.sqlite` (`PRAGMA journal_mode = WAL`). It pairs SQLite with read-only DuckDB v2.0 analytical views (`~/.local/share/packrat/init.sql`) and 384-dimensional vector embeddings (offline by default, or Vertex AI; see [Embedding backends](#embedding-backends)). Content tables carry a `repo_id` column; the service, change-feed, and embedding tables are keyed by item or chunk instead (see [references/schema_and_recipes.md](references/schema_and_recipes.md)). No repositories are registered by default; add each GitHub repository you want to track with `packrat repo add`.
 
 ## Tool Boundaries
 
@@ -363,6 +363,25 @@ Each registered repository has a mode, shown as `repo_mode` in the reader views.
 | `items` | Automatically, by the first lease, notification, or viewer search for a repository nobody registered | Only items that are watched, notified, or in a viewer set. No backfill, `/events` polling, or code indexing |
 
 `packrat sync` skips `items` repositories. Running `packrat repo add <owner>/<name> [--github-only]` on an `items` repository promotes it to `mirror`, and the next sync backfills its history. A PR missing from an `items` repository may still exist on GitHub.
+
+## Embedding backends
+
+By default, `packrat` embeds chunks locally with `snowflake-arctic-embed-xs` (ONNX, downloaded from Hugging Face on the first sync of the default database, or with `sync --download-model`). When the ONNX runtime or model is missing, it falls back to the zero-network `deterministic-384-v2` embedder.
+
+Choose the backend with `embedder.backend` in `~/.config/packrat/config.json` or with `PACKRAT_EMBEDDER`, which overrides the file. Valid values are `auto` (the default described above), `deterministic` (always `deterministic-384-v2`, with no network access and no model download), and `vertex`. To use Vertex AI text embeddings, select `vertex` and set the project, either in the file or with `PACKRAT_VERTEX_PROJECT`, `PACKRAT_VERTEX_LOCATION`, and `PACKRAT_VERTEX_MODEL`. The project falls back to `GOOGLE_CLOUD_PROJECT`, the location defaults to `us-central1`, and the model defaults to `text-embedding-005`:
+
+```json
+{
+  "embedder": {"backend": "vertex", "project": "my-gcp-project", "location": "us-central1", "model": "text-embedding-005"}
+}
+```
+
+- The `deterministic` and `vertex` backends never download the ONNX model, even with `--download-model`. The `vertex` backend calls the Vertex AI `:predict` REST endpoint with `outputDimensionality` `384`, task type `RETRIEVAL_DOCUMENT` for chunks and `RETRIEVAL_QUERY` for searches, and authenticates with Application Default Credentials (`google-auth` when installed, otherwise `gcloud auth application-default print-access-token`). Run `gcloud auth application-default login` first, and enable the Vertex AI API on the project.
+- Vectors are stored under `model_id` `vertex:<model>@384`. Search only compares vectors from the active model, and `sync` re-embeds every chunk whose stored `model_id` differs, so switching backends (or models) re-embeds the whole database. Vertex bills per input character, and `--max-embed-chunks` caps each run.
+- `sync` sends up to 250 chunks per request, capped at about 60,000 characters (`gemini-embedding-001` takes one text per request), and retries `429`, `5xx`, and network errors with exponential backoff.
+- A misconfigured or failing `vertex` backend never falls back to a local embedder. `sync` records the error for each repository and keeps the rest of the run, and hybrid `search` returns FTS5 results only with a note (on stderr locally, or as a generic entry in `warnings` from `packrat serve`). `--mode vector` prints the error and exits `1`, and `POST /api/v1/search` returns `503` `embedding_backend_error`. `packrat serve` sends clients only a fixed message and writes the details to its access log. A malformed `config.json` or an unknown `backend` value exits `2`.
+- Chunk text, including untrusted GitHub prose, is sent to Vertex AI only as embedding input.
+- Set the backend in `config.json` rather than the environment when `packrat auto-sync` or `packrat serve` should use it, since those processes may not inherit your shell variables. Under systemd or launchd, either install `google-auth` in the service's Python environment, so ADC works without `gcloud`, or make sure `gcloud` is on the service's `PATH`. Set `GOOGLE_APPLICATION_CREDENTIALS` (through a systemd drop-in or launchd override, since `packrat auto-sync on` rewrites the unit) only when using a service-account key file with `google-auth`.
 
 ## Rate budget
 

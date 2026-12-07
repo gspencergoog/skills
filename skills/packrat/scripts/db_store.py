@@ -605,6 +605,11 @@ class PackratStore(LiveStoreMixin):
             (iso_at(now),),
         )
 
+    def bump_vector_cache_seq(self) -> None:
+        """Invalidates `.mmap` vector caches after embeddings changed without a bump."""
+        with self.conn:
+            self._bump_vector_cache_seq_in_tx()
+
     def vector_cache_watermark(self) -> list[Any]:
         """Computes an O(log N) watermark over service_state, chunk_embeddings, chunks, and mirror repos."""
         row = self.conn.execute(
