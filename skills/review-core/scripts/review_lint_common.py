@@ -581,6 +581,67 @@ def _collect_ai_labels(vdict: dict[str, Any]) -> list[str]:
     return labels
 
 
+def _truncate_snippet(text: str, limit: int = 80) -> str:
+    """Collapses whitespace and truncates `text` to at most `limit` characters."""
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= limit:
+        return collapsed
+    if limit < 3:
+        return collapsed[: max(0, limit)]
+    return collapsed[: limit - 3].rstrip() + "..."
+
+
+def _long_sentence_suffix(
+    long_sents: Sequence[dict[str, Any]], max_items: int = 2
+) -> str:
+    """Formats up to `max_items` longest offending sentences as a diagnostic suffix."""
+    entries = [
+        (int(s.get("word_count", 0)), _truncate_snippet(text))
+        for s in long_sents
+        if isinstance((text := s.get("text")), str) and text.strip()
+    ]
+    if not entries or max_items <= 0:
+        return ""
+    entries.sort(key=lambda item: item[0], reverse=True)
+    formatted = "; ".join(f"{wc}w: {snippet!r}" for wc, snippet in entries[:max_items])
+    return f" Offending: {formatted}"
+
+
+def _format_pcc_breakdown(raw_breakdown: Any, max_reasons: int = 2) -> str:
+    """Formats up to `max_reasons` non-empty string breakdown reasons."""
+    if not isinstance(raw_breakdown, list) or max_reasons <= 0:
+        return ""
+    reasons = [
+        " ".join(item.split())
+        for item in raw_breakdown
+        if isinstance(item, str) and item.strip()
+    ][:max_reasons]
+    return f" [{'; '.join(reasons)}]" if reasons else ""
+
+
+def _complex_sentence_suffix(
+    complex_sents: Sequence[dict[str, Any]], max_items: int = 2
+) -> str:
+    """Formats up to `max_items` most complex offending sentences as a suffix."""
+    entries = [
+        (
+            int(s.get("cognitive_complexity", 0)),
+            _truncate_snippet(text),
+            _format_pcc_breakdown(s.get("breakdown")),
+        )
+        for s in complex_sents
+        if isinstance((text := s.get("text")), str) and text.strip()
+    ]
+    if not entries or max_items <= 0:
+        return ""
+    entries.sort(key=lambda item: item[0], reverse=True)
+    formatted = "; ".join(
+        f"PCC {score}: {snippet!r}{reasons}"
+        for score, snippet, reasons in entries[:max_items]
+    )
+    return f" Offending: {formatted}"
+
+
 def _prose_quality_violations(
     item_id: str,
     line: int,
@@ -598,22 +659,24 @@ def _prose_quality_violations(
         ]
         if long_sents:
             longest = max(int(s["word_count"]) for s in long_sents)
+            suffix = _long_sentence_suffix(long_sents)
             out.append(
                 Violation(
                     "comment-sentence-length",
                     f"'{item_id}' {where} has {len(long_sents)} sentence(s) exceeding "
-                    f"{MAX_SENTENCE_WORDS} words (longest: {longest} words).",
+                    f"{MAX_SENTENCE_WORDS} words (longest: {longest} words).{suffix}",
                     line,
                 )
             )
     complex_sents = vdict.get("complex_sentences_found", [])
     if complex_sents:
         worst = max(int(s["cognitive_complexity"]) for s in complex_sents)
+        suffix = _complex_sentence_suffix(complex_sents)
         out.append(
             Violation(
                 "comment-sentence-complexity",
                 f"'{item_id}' {where} has {len(complex_sents)} sentence(s) with cognitive "
-                f"complexity PCC > {MAX_SENTENCE_PCC} (max PCC: {worst}).",
+                f"complexity PCC > {MAX_SENTENCE_PCC} (max PCC: {worst}).{suffix}",
                 line,
             )
         )
@@ -781,21 +844,22 @@ _LINE_SPAN_RE = re.compile(
     r"(?<!\d)L?(\d{1,7})(?!\d)(?:\s*(?:-|\u2013|\u2014|\.\.|to)\s*L?(\d{1,7})(?!\d))?"
 )
 
-# A Markdown code span, closed by a backtick run as long as the one that opens it.
-_CODE_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.DOTALL)
+# One run of backticks used to locate CommonMark code-span openers and closers.
+_BACKTICK_RUN_RE = re.compile(r"(?<!`)(`+)(?!`)")
 # The content of a code span that holds nothing but one double-quoted string.
 _QUOTED_CODE_SPAN_RE = re.compile(r'\s*"((?:\\.|[^"\\])+)"\s*')
-# Quoted text in prose, in straight or curly marks. A straight opening mark must
-# start a word and a closing mark must end one, so inch marks and stray marks
-# do not pair up across unrelated text.
-_PLAIN_QUOTE_RE = re.compile(
-    r'(?<![\w"\\])"(?=\S)(?:\\.|[^"\\])+?(?<=\S)"(?![\w"])|\u201c[^\u201d]+\u201d',
-    re.DOTALL,
-)
+# Opening mark of a plain quotation in prose (straight or curly). A straight
+# opening mark must not follow a word character, quote, or backslash and must
+# not open an empty literal (`""`), so inch marks and empty strings are ignored.
+_OPEN_QUOTE_RE = re.compile(r'(?<![\w"\\])"(?=[^\s"])|\u201c')
+# Closing straight quotation mark ending a non-whitespace token.
+_CLOSE_STRAIGHT_QUOTE_RE = re.compile(r'(?<=\S)"(?![\w"])')
 # A backticked evidence tier that marks where text about files ends.
 _OTHER_TIER_RE = re.compile(r"`(?:Executed|Fetched|Deduction|Speculation)`")
 # An omission mark inside a quotation, with or without square brackets.
 _ELLIPSIS_RE = re.compile(r"\[\s*(?:\.{3,}|\u2026)\s*\]|\.{3,}|\u2026")
+# Splits a quotation at ellipses or slash-joined code spans (`` `line 1` / `line 2` ``).
+_QUOTE_SPLIT_RE = re.compile(rf"{_ELLIPSIS_RE.pattern}|`\s*/\s*`")
 
 # A path-like token with an optional line list, such as `pkg/a.py:12, 30-34`.
 _LINE_SPEC = r"L?\d{1,7}(?!\d)(?:\s?(?:-|\u2013|\.\.)\s?L?\d{1,7}(?!\d))?"
@@ -816,6 +880,9 @@ _MARKDOWN_LINK_RE = re.compile(r"\[(?P<label>[^\]\n]*)\]\((?P<target>[^()\s]+)\)
 _LINK_FRAGMENT_RE = re.compile(r"L\d{1,7}(?:-L?\d{1,7})?")
 _LABEL_LINES_RE = re.compile(rf":(?P<lines>{_LINE_LIST})\s*$")
 
+# Repeated backslashes collapsed before escape normalization so double-escaped
+# quotes (`\\n`, `\\(`, `\\.`) match source escape sequences uniformly.
+_MATCH_MULTI_BACKSLASH_RE = re.compile(r"\\{2,}")
 # Written escapes that stand for whitespace or for one punctuation mark.
 _MATCH_ESCAPED_SPACE_RE = re.compile(r"\\[nrt]")
 _MATCH_ESCAPED_PUNCT_RE = re.compile(r"\\([!-/:-@\[-`{-~])")
@@ -1313,11 +1380,12 @@ def _nearest_runs(
 def _normalize_for_match(text: str) -> str:
     """Reduces text to the characters a quote and its source must share.
 
-    Drops whitespace, backticks, and asterisks, turns written escapes such as
-    `\\n` and `\\"` into what they stand for, and straightens curly quotation
-    marks. The same reduction is applied to both sides, so a quote still has
-    to appear character for character in the file.
+    Collapses repeated backslashes, drops whitespace, backticks, and asterisks,
+    turns written escapes such as `\\n` and `\\"` into what they stand for, and
+    straightens curly quotation marks. The same reduction is applied to both
+    sides, so a quote still has to appear character for character in the file.
     """
+    text = _MATCH_MULTI_BACKSLASH_RE.sub(r"\\", text)
     text = _MATCH_ESCAPED_SPACE_RE.sub(" ", text)
     text = _MATCH_ESCAPED_PUNCT_RE.sub(r"\1", text)
     return _MATCH_DROPPED_RE.sub("", text.translate(_MATCH_QUOTE_MARKS))
@@ -1576,34 +1644,147 @@ class _Target:
     spans: tuple[tuple[int, int], ...]
 
 
+def _odd_backslashes_before(text: str, idx: int) -> bool:
+    """Reports whether `text[idx]` is preceded by an odd run of backslashes."""
+    count = 0
+    pos = idx - 1
+    while pos >= 0 and text[pos] == "\\":
+        count += 1
+        pos -= 1
+    return count % 2 == 1
+
+
+def _find_closing_ticks(text: str, pos: int, ticks: str) -> tuple[int, int] | None:
+    """Finds the next CommonMark closing backtick run matching `ticks`."""
+    while (match := _BACKTICK_RUN_RE.search(text, pos)) is not None:
+        if match.group(1) == ticks:
+            return match.start(), match.end()
+        pos = match.end()
+    return None
+
+
+def _next_unescaped_tick(text: str, pos: int) -> re.Match[str] | None:
+    """Finds the next backtick run at or after `pos` not escaped by a backslash."""
+    while (match := _BACKTICK_RUN_RE.search(text, pos)) is not None:
+        if not _odd_backslashes_before(text, match.start()):
+            return match
+        pos = match.end()
+    return None
+
+
+def _has_even_unescaped_quotes(body: str) -> bool:
+    """Reports whether `body` contains an even number of unescaped straight quotes."""
+    count = sum(
+        1
+        for idx, ch in enumerate(body)
+        if ch == '"' and not _odd_backslashes_before(body, idx)
+    )
+    return count % 2 == 0
+
+
+def _skip_nested_code_span(text: str, pos: int) -> int | None:
+    """Returns end index of a balanced code span at `pos`, or None if unclosed."""
+    match = _BACKTICK_RUN_RE.match(text, pos)
+    if match is None or _odd_backslashes_before(text, pos):
+        return None
+    found = _find_closing_ticks(text, match.end(), match.group(1))
+    if found is None:
+        return None
+    c_start, c_end = found
+    if _has_even_unescaped_quotes(text[match.end() : c_start]):
+        return c_end
+    return None
+
+
+def _is_closing_straight_quote(text: str, start: int, pos: int) -> bool:
+    """Reports whether `text[pos]` legally closes a straight quote opening at `start`."""
+    return pos > start + 1 and bool(_CLOSE_STRAIGHT_QUOTE_RE.match(text, pos))
+
+
+def _find_plain_quote_end(text: str, start: int) -> int | None:
+    """Finds the exclusive end index of a plain quotation opening at `start`."""
+    if text[start] == "\u201c":
+        end = text.find("\u201d", start + 1)
+        return end + 1 if end > start + 1 else None
+    pos = start + 1
+    while pos < len(text):
+        ch = text[pos]
+        if ch == "\\":
+            pos += 2
+        elif ch == "`":
+            pos = _skip_nested_code_span(text, pos) or (pos + 1)
+        elif ch == '"':
+            return pos + 1 if _is_closing_straight_quote(text, start, pos) else None
+        else:
+            pos += 1
+    return None
+
+
+def _consume_plain_quote(
+    text: str,
+    match: re.Match[str],
+    quotes: list[_Quote],
+    view: list[str],
+) -> int:
+    """Consumes one plain quotation starting at `match` and returns next cursor."""
+    end = _find_plain_quote_end(text, match.start())
+    if end is None:
+        return match.end()
+    quotes.append(_Quote(match.start(), end, text[match.start() + 1 : end - 1]))
+    view[match.start() : end] = " " * (end - match.start())
+    return end
+
+
+def _consume_code_span(
+    text: str,
+    match: re.Match[str],
+    quotes: list[_Quote],
+    view: list[str],
+) -> int:
+    """Consumes one CommonMark code span starting at `match` and returns next cursor."""
+    found = _find_closing_ticks(text, match.end(), match.group(1))
+    if found is None:
+        return match.end()
+    c_start, c_end = found
+    quoted = _QUOTED_CODE_SPAN_RE.fullmatch(text[match.end() : c_start])
+    if quoted:
+        quotes.append(_Quote(match.start(), c_end, quoted.group(1)))
+        view[match.start() : c_end] = " " * (c_end - match.start())
+    else:
+        tlen = len(match.group(1))
+        view[match.start() : match.start() + tlen] = " " * tlen
+        view[c_start:c_end] = " " * tlen
+    return c_end
+
+
 def _scan_evidence(text: str) -> tuple[list[_Quote], str]:
     """Finds quoted snippets and returns them with a view for citation matching.
 
-    A snippet is text in double quotation marks, or a code span that holds
-    nothing but such text. Other code spans are never read as quotes, because
-    reviewers use them for symbol names and paraphrased code. The view is
-    `text` with every quote blanked and code-span backticks turned into spaces,
-    so a citation pattern cannot match inside a quote.
+    Scans left to right so CommonMark code spans and plain quotations never
+    steal delimiters from each other. A snippet is text in double quotation
+    marks, or a code span that holds nothing but such text. Other code spans
+    are never read as quotes, because reviewers use them for symbol names and
+    paraphrased code. The view is `text` with every quote blanked and
+    code-span backticks turned into spaces, so a citation pattern cannot match
+    inside a quote.
     """
     quotes: list[_Quote] = []
-    masked = list(text)
     view = list(text)
-    for span in _CODE_SPAN_RE.finditer(text):
-        start, end = span.span()
-        quoted = _QUOTED_CODE_SPAN_RE.fullmatch(span.group(2))
-        if quoted:
-            quotes.append(_Quote(start, end, quoted.group(1)))
-            view[start:end] = " " * (end - start)
+    tick_match = _next_unescaped_tick(text, 0)
+    quote_match = _OPEN_QUOTE_RE.search(text, 0)
+    while tick_match is not None or quote_match is not None:
+        if tick_match is not None and (
+            quote_match is None or tick_match.start() < quote_match.start()
+        ):
+            pos = _consume_code_span(text, tick_match, quotes, view)
         else:
-            ticks = len(span.group(1))
-            view[start : start + ticks] = " " * ticks
-            view[end - ticks : end] = " " * ticks
-        masked[start:end] = "\x00" * (end - start)
-    for match in _PLAIN_QUOTE_RE.finditer("".join(masked)):
-        start, end = match.span()
-        quotes.append(_Quote(start, end, text[start + 1 : end - 1]))
-        view[start:end] = " " * (end - start)
-    return sorted(quotes, key=lambda quote: quote.start), "".join(view)
+            assert quote_match is not None
+            pos = _consume_plain_quote(text, quote_match, quotes, view)
+        if tick_match is not None and tick_match.start() < pos:
+            tick_match = _next_unescaped_tick(text, pos)
+        if quote_match is not None and quote_match.start() < pos:
+            quote_match = _OPEN_QUOTE_RE.search(text, pos)
+    return quotes, "".join(view)
 
 
 def _looks_like_path(token: str) -> bool:
@@ -1738,15 +1919,20 @@ def _segment_needle(segment: str) -> str:
 
 
 def _quote_segments(text: str) -> list[str]:
-    """Splits a quotation at its ellipses into the parts long enough to check.
+    """Splits a quotation at ellipses or slash-joined code spans into checked parts.
 
     A quoted single token is a name or a literal value, not a quotation, so it
     yields no parts.
     """
     if not re.search(r"\S\s+\S", text):
         return []
+    body = text
+    if re.search(r"`\s*/\s*`", body):
+        body = body.removeprefix("`")
+        if body.endswith("`") and not _odd_backslashes_before(body, len(body) - 1):
+            body = body[:-1]
     segments: list[str] = []
-    for part in _ELLIPSIS_RE.split(text):
+    for part in _QUOTE_SPLIT_RE.split(body):
         segment = re.sub(r"\s+", " ", part).strip()
         if len(_trim_segment(segment)) >= _MIN_QUOTE_CHARS:
             segments.append(segment)

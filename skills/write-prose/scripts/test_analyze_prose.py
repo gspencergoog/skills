@@ -12,6 +12,7 @@ from unittest import mock
 
 import prose_lexicon
 from analyze_prose import (
+    _FINITE_VERBS_SET,
     INSTALL_HINT_MESSAGE,
     _is_likely_noun_token,
     _load_spacy_model,
@@ -620,6 +621,37 @@ class AnalyzeProseTests(unittest.TestCase):
             with self.subTest(sentence=sentence):
                 res = analyze_prose("-", engine="stdlib", text=sentence)
                 self.assertEqual(res["violations"]["noun_clusters_found"], [])
+
+    def test_stdlib_noun_clusters_break_on_comparison_and_lifecycle_verbs(self):
+        clean_cases = (
+            "Host history durability differs across platforms.",
+            "Sandbox compatibility outranks zero-RPC overhead.",
+            "Sandbox compatibility beats zero-RPC overhead.",
+            "The scanner respects CommonMark code spans.",
+            "The background daemon encounters upstream timeouts.",
+            "Client session budgets expire before failover.",
+            "Schema defaults satisfy input validators.",
+            "Cache entry lifetime varies across regions.",
+        )
+        for sentence in clean_cases:
+            with self.subTest(sentence=sentence):
+                res = analyze_prose("-", engine="stdlib", text=sentence)
+                self.assertEqual(res["violations"]["noun_clusters_found"], [])
+
+        # True 4-noun stacks remain flagged.
+        for bad_phrase in (
+            "The database connection pool timeout fired.",
+            "The user authentication session token expired.",
+        ):
+            with self.subTest(bad_phrase=bad_phrase):
+                res = analyze_prose("-", engine="stdlib", text=bad_phrase)
+                self.assertGreaterEqual(
+                    len(res["violations"]["noun_clusters_found"]), 1
+                )
+
+        # Every entry in _FINITE_VERBS_SET must be lowercase (no dead entries).
+        non_lower = [w for w in _FINITE_VERBS_SET if w != w.lower()]
+        self.assertEqual(non_lower, [])
 
     def test_cli_exit_code_reflects_violations(self):
         script_path = str(pathlib.Path(__file__).resolve().parent / "analyze_prose.py")

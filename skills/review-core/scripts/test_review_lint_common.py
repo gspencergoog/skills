@@ -349,6 +349,144 @@ class ReviewLintCommonTests(unittest.TestCase):
         self.assertEqual(v.lineno, 14)
         self.assertEqual(v.fix, "Do X")
 
+    def test_prose_diagnostics_include_longest_sentences(self) -> None:
+        def stub_analyze(*_args: object, **_kwargs: object) -> dict[str, object]:
+            return {
+                "summary": {"total_words": 90, "total_sentences": 4},
+                "violations": {
+                    "sentences_exceeding_25_words": [
+                        {"word_count": 32, "text": "Short third longest sentence."},
+                        {"word_count": 48, "text": "   "},
+                        {"word_count": 45, "text": None},
+                        {
+                            "word_count": 41,
+                            "text": (
+                                "Alpha\n   very long offending sentence that exceeds "
+                                "eighty characters so truncation adds an ellipsis at the end."
+                            ),
+                        },
+                        {"word_count": 36, "text": "Beta second longest sentence."},
+                    ]
+                },
+            }
+
+        item = rlc.Item("M1", "Long prose", {"Body": "x", "Why": "y"}, 12)
+        violations = rlc.check_prose(
+            [item], CODE_PROFILE, stub_analyze, check_details=False
+        )
+        length_vs = [v for v in violations if v.rule == "comment-sentence-length"]
+        self.assertEqual(len(length_vs), 1)
+        msg = length_vs[0].message
+        self.assertIn("exceeding 30 words (longest: 48 words).", msg)
+        self.assertIn("Offending: 41w: 'Alpha very long offending", msg)
+        self.assertIn("...'; 36w: 'Beta second longest sentence.'", msg)
+        self.assertNotIn("Short third longest", msg)
+        self.assertNotIn("\n", msg)
+        # Truncated snippet stays <= limit, including small limits.
+        self.assertLessEqual(len(rlc._truncate_snippet("a " * 60, limit=80)), 80)
+        self.assertEqual(rlc._truncate_snippet("abcdef", limit=2), "ab")
+        self.assertEqual(rlc._truncate_snippet("abcdef", limit=0), "")
+        self.assertEqual(
+            rlc._long_sentence_suffix(
+                [{"word_count": 35, "text": "hello"}], max_items=0
+            ),
+            "",
+        )
+
+    def test_prose_diagnostics_include_complex_sentence_and_breakdown(self) -> None:
+        complex_details = (
+            "The parser, which when tokens that are not yet validated arrive "
+            "while the buffer is still locked, fails unless the caller retries."
+        )
+        item = rlc.Item(
+            "M4",
+            "Details PCC",
+            {
+                "Body": "Missing guard.",
+                "Why": "Drops headers.",
+                "Details": complex_details,
+            },
+            40,
+        )
+        violations = rlc.check_prose([item], CODE_PROFILE, analyze_prose)
+        pcc_vs = [v for v in violations if v.rule == "comment-sentence-complexity"]
+        self.assertEqual(len(pcc_vs), 1)
+        msg = pcc_vs[0].message
+        self.assertIn("PCC > 5 (max PCC:", msg)
+        self.assertIn("Offending: PCC ", msg)
+        self.assertIn("The parser, which when tokens", msg)
+        self.assertIn("[+1:", msg)
+        # Verify multi-sentence sort/cap (2 max) and breakdown reason cap (2 max).
+        suffix = rlc._complex_sentence_suffix(
+            [
+                {
+                    "cognitive_complexity": 6,
+                    "text": "Third worst.",
+                    "breakdown": ["+1: r1"],
+                },
+                {
+                    "cognitive_complexity": 9,
+                    "text": "First worst.",
+                    "breakdown": ["+1: a", "+2: b", "+3: c"],
+                },
+                {
+                    "cognitive_complexity": 7,
+                    "text": "Second worst.",
+                    "breakdown": ["", None, "+2: kept"],
+                },
+            ]
+        )
+        self.assertEqual(
+            suffix,
+            " Offending: PCC 9: 'First worst.' [+1: a; +2: b]; "
+            "PCC 7: 'Second worst.' [+2: kept]",
+        )
+        self.assertEqual(
+            rlc._complex_sentence_suffix(
+                [{"cognitive_complexity": 7, "text": "hello"}], max_items=0
+            ),
+            "",
+        )
+
+    def test_prose_diagnostics_handle_missing_text_or_breakdown(self) -> None:
+        def stub_analyze(*_args: object, **_kwargs: object) -> dict[str, object]:
+            return {
+                "summary": {"total_words": 50, "total_sentences": 2},
+                "violations": {
+                    "sentences_exceeding_25_words": [{"word_count": 35}],
+                    "complex_sentences_found": [
+                        {"cognitive_complexity": 7, "breakdown": "not-a-list"}
+                    ],
+                },
+            }
+
+        item = rlc.Item("M5", "Minimal stub", {"Body": "x", "Why": "y"}, 50)
+        violations = rlc.check_prose(
+            [item], CODE_PROFILE, stub_analyze, check_details=False
+        )
+        by_rule = {v.rule: v.message for v in violations}
+        self.assertEqual(
+            by_rule["comment-sentence-length"],
+            "'M5' comment has 1 sentence(s) exceeding 30 words (longest: 35 words).",
+        )
+        self.assertEqual(
+            by_rule["comment-sentence-complexity"],
+            "'M5' comment has 1 sentence(s) with cognitive complexity PCC > 5 (max PCC: 7).",
+        )
+        # Valid text with non-list breakdown exercises _format_pcc_breakdown's guard.
+        self.assertEqual(
+            rlc._complex_sentence_suffix(
+                [
+                    {
+                        "cognitive_complexity": 7,
+                        "text": "Has text.",
+                        "breakdown": "not-a-list",
+                    }
+                ]
+            ),
+            " Offending: PCC 7: 'Has text.'",
+        )
+
 
 def _numbered(prefix: str, count: int) -> list[str]:
     return [f"{prefix} line {number}\n" for number in range(1, count + 1)]
@@ -1614,6 +1752,151 @@ class GroundingQuoteTests(StagedDiffCase):
         evidence = f'`Read`: `pkg/store.py:{ROW_LINE}` "this text is in no file at all"'
         rules = self.quote_rules(evidence, file="pkg/nope.py", line=1)
         self.assertEqual(rules, ["anchor-file-missing", "evidence-quote-mismatch"])
+
+    def test_double_escaped_backslashes_match_source_escapes(self) -> None:
+        self.write(
+            "pkg/prompts.py",
+            "def build(rules, block):\n"
+            '    return f"{rules}\\n\\n{block}"\n'
+            r"FETCH_RE = r'(?<![\w$.])fetch\s*\(|\bwindow\s*\.\s*fetch\b'" + "\n",
+        )
+        ok_fstring = (
+            "`Read`: `pkg/prompts.py:2` "
+            r'`"return f\"{rules}\\n\\n{block}\""`'
+        )
+        ok_regex = (
+            "`Read`: `pkg/prompts.py:3` "
+            r'`"FETCH_RE = r\x27(?<![\\w$.])fetch\\s*\\(|\\bwindow\\s*\\.\\s*fetch\\b\x27"`'
+        ).replace(r"\x27", "'")
+        self.assertEqual(
+            self.rules(_item(file="pkg/prompts.py", line=2, evidence=ok_fstring)), []
+        )
+        self.assertEqual(
+            self.rules(_item(file="pkg/prompts.py", line=3, evidence=ok_regex)), []
+        )
+        bad_fstring = ok_fstring.replace("{block}", "{footer}")
+        self.assertEqual(
+            self.rules(_item(file="pkg/prompts.py", line=2, evidence=bad_fstring)),
+            ["evidence-quote-mismatch"],
+        )
+
+    def test_slash_joined_code_span_lines_check_each_segment(self) -> None:
+        self.write(
+            "pkg/worker.py",
+            "def tampered(url: str, dest: Path) -> None:\n"
+            '    Path(dest).write_bytes(b"not the pinned bytes")\n',
+        )
+        ok_joined = (
+            "`Read`: `pkg/worker.py:1-2` "
+            '"`def tampered(url: str, dest: Path) -> None:` / '
+            '`Path(dest).write_bytes(b"not the pinned bytes")`"'
+        )
+        self.assertEqual(
+            self.rules(_item(file="pkg/worker.py", line=1, evidence=ok_joined)), []
+        )
+        bad_second = ok_joined.replace("not the pinned bytes", "fabricated payload")
+        (violation,) = self.check(
+            _item(file="pkg/worker.py", line=1, evidence=bad_second)
+        )
+        self.assertEqual(violation.rule, "evidence-quote-mismatch")
+        self.assertNotIn("`Path(", violation.message)
+        self.assertIn("fabricated payload", violation.message)
+
+    def test_escaped_backticks_and_unbalanced_ticks_do_not_merge_quotes(self) -> None:
+        self.write(
+            "docs/feature.md",
+            "The feature relies on `MessageProcessor.catalogs` and `ExecutionContext.validationConfig`.\n"
+            "The core APIs are covered by `test_v10_cases` in `conformance/core.yaml`.\n",
+        )
+        self.write(
+            "pkg/regex.py",
+            'MATCH_RE = re.compile(r"[\\s`*]+")\n'
+            "def second_helper(value): return value\n",
+        )
+        # Escaped backticks inside a quote with an unclosed leading backtick before `" and `:2`.
+        ev_doc = (
+            "`Read`: `docs/feature.md:1` "
+            r'"`The feature relies on \`MessageProcessor.catalogs\` and \`ExecutionContext.validationConfig\`" '
+            r'and `:2` "`The core APIs are covered by \`test_v10_cases\` in \`conformance/core.yaml\`"`'
+        )
+        self.assertEqual(
+            self.rules(_item(file="docs/feature.md", line=1, evidence=ev_doc)), []
+        )
+        ev_doc_bad = ev_doc.replace("test_v10_cases", "fabricated_cases")
+        self.assertEqual(
+            self.rules(_item(file="docs/feature.md", line=1, evidence=ev_doc_bad)),
+            ["evidence-quote-mismatch"],
+        )
+        # Odd literal backtick inside a regex quote does not swallow the closing quote.
+        ev_regex = (
+            "`Read`: `pkg/regex.py:1` "
+            r'"MATCH_RE = re.compile(r\"[\\s`*]+\")" '
+            'and `pkg/regex.py:2` "def second_helper(value): return value"'
+        )
+        self.assertEqual(
+            self.rules(_item(file="pkg/regex.py", line=1, evidence=ev_regex)), []
+        )
+        ev_regex_bad = ev_regex.replace("second_helper", "fabricated_helper")
+        self.assertEqual(
+            self.rules(_item(file="pkg/regex.py", line=1, evidence=ev_regex_bad)),
+            ["evidence-quote-mismatch"],
+        )
+        # CommonMark trailing-backslash, space, and single-quote code spans never hide
+        # fabricated quotes or invent cross-span false positives.
+        for code_span in (r"`\`", r"`path\\`", r"``a\\``", "` `", '`"`'):
+            with self.subTest(code_span=code_span):
+                ev_fab = (
+                    f"`Read`: `pkg/store.py:{ROW_LINE}` strips {code_span} in "
+                    '"fabricated text that should fail" (`pkg/routes.py:8`)'
+                )
+                self.assertEqual(self.quote_rules(ev_fab), ["evidence-quote-mismatch"])
+        ev_two_quote_spans = f'`Read`: `pkg/store.py:{ROW_LINE}` replaces `"` with an escaped `"` in output'
+        self.assertEqual(self.quote_rules(ev_two_quote_spans), [])
+        # Plain quote sitting between two code spans cannot steal backticks.
+        ev_between_spans = (
+            f'`Read`: `pkg/store.py:{CACHED_LINE}` "cached = self.cache.get((tenant, key))" '
+            '`pkg/routes.py:8` says "fabricated text that should fail" and `foo`'
+        )
+        self.assertEqual(
+            self.quote_rules(ev_between_spans, line=CACHED_LINE),
+            ["evidence-quote-mismatch"],
+        )
+        # Escaped backtick before a backticked quote never consumes the real opener.
+        ev_escaped_before = (
+            f'`Read`: `pkg/store.py:{ROW_LINE}` mentions \\` "x" '
+            '`"fabricated text that should fail"`'
+        )
+        self.assertEqual(
+            self.quote_rules(ev_escaped_before), ["evidence-quote-mismatch"]
+        )
+        # Even backslashes or non-space punctuation after a quote with odd backtick still fail.
+        ev_even_bs = (
+            f"`Read`: `pkg/store.py:{ROW_LINE}` "
+            r'"fabricated quote `\\" and `pkg/routes.py:8` '
+            '"def lookup(store: Store, request):"'
+        )
+        self.assertEqual(self.quote_rules(ev_even_bs), ["evidence-quote-mismatch"])
+        ev_emdash = (
+            f"`Read`: `pkg/store.py:{ROW_LINE}` "
+            '"fabricated quote with ` backtick"\u2014and `pkg/routes.py:8`'
+        )
+        self.assertEqual(self.quote_rules(ev_emdash), ["evidence-quote-mismatch"])
+        # Empty string literals (`""`) and stray quotes do not merge into later quotes.
+        ev_empty_str = (
+            f'`Read`: `pkg/store.py:{CACHED_LINE}` returns "" instead of '
+            '"cached = self.cache.get((tenant, key))"'
+        )
+        self.assertEqual(self.quote_rules(ev_empty_str, line=CACHED_LINE), [])
+        ev_stray_quote = (
+            f'`Read`: `pkg/store.py:{CACHED_LINE}` has "unclosed and '
+            '"cached = self.cache.get((tenant, key))"'
+        )
+        self.assertEqual(self.quote_rules(ev_stray_quote, line=CACHED_LINE), [])
+        # Unclosed leading backtick before `" (`citation`)` still catches fabricated text.
+        ev_unclosed = (
+            f'`Read`: "`fabricated unclosed quote text" (`pkg/store.py:{ROW_LINE}`)'
+        )
+        self.assertEqual(self.quote_rules(ev_unclosed), ["evidence-quote-mismatch"])
 
 
 class WorkerPlaybookFeedbackTests(unittest.TestCase):
