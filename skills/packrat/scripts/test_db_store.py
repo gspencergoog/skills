@@ -1167,6 +1167,133 @@ class TestLiveStore(unittest.TestCase):
         stored = self._view("SELECT state, total, head_oid FROM pr_rollup")[0]
         self.assertEqual(stored, {"state": None, "total": None, "head_oid": "sha9"})
 
+    def test_pending_workflow_approvals_round_trip_and_head_invalidation(self) -> None:
+        from models import PendingWorkflowRunRecord
+        from reader_ops import execute_reader_batch
+
+        rid = self.repo.repo_id
+        self.store.upsert_pr_live(
+            self._pr(is_cross_repository=True, merge_state_status="BLOCKED"), now=T0
+        )
+        row = self._view(
+            "SELECT pending_workflow_approvals, pending_workflow_runs_json "
+            "FROM v_pr_live WHERE item_key = ?",
+            self.key,
+        )[0]
+        self.assertEqual(
+            row, {"pending_workflow_approvals": None, "pending_workflow_runs_json": None}
+        )
+
+        runs = [
+            PendingWorkflowRunRecord(
+                run_id=202,
+                name="Web CI",
+                url="https://github.com/octo-org/widgets/actions/runs/202",
+                event="pull_request",
+            ),
+            PendingWorkflowRunRecord(
+                run_id=101,
+                name="Lint",
+                url="https://github.com/octo-org/widgets/actions/runs/101",
+                event="pull_request",
+            ),
+            # Duplicate run_id should collapse to one entry.
+            PendingWorkflowRunRecord(
+                run_id=101,
+                name="Lint",
+                url="https://github.com/octo-org/widgets/actions/runs/101",
+                event="pull_request",
+            ),
+        ]
+        self.assertTrue(
+            self.store.set_pending_workflow_approvals(rid, 7, "sha1", runs, now=T0 + 5)
+        )
+        # Identical write (even reordered) is a no-op with no extra change row.
+        seq_after_set = self.store.max_change_seq()
+        self.assertFalse(
+            self.store.set_pending_workflow_approvals(
+                rid, 7, "sha1", list(reversed(runs)), now=T0 + 6
+            )
+        )
+        self.assertEqual(self.store.max_change_seq(), seq_after_set)
+
+        # Stale head_oid write is ignored.
+        self.assertFalse(
+            self.store.set_pending_workflow_approvals(rid, 7, "other", [], now=T0 + 7)
+        )
+
+        # Same-head upsert_pr_live and set_rollup_etags preserve cached approvals.
+        self.assertEqual(
+            self.store.upsert_pr_live(
+                self._pr(is_cross_repository=True, merge_state_status="BLOCKED"),
+                now=T0 + 8,
+            ),
+            [],
+        )
+        self.store.set_rollup_etags(self.key, "sha1", "e1", "s1", now=T0 + 9)
+
+        view_row = self._view(
+            "SELECT pending_workflow_approvals, pending_workflow_runs_json "
+            "FROM v_pr_live WHERE item_key = ?",
+            self.key,
+        )[0]
+        self.assertEqual(view_row["pending_workflow_approvals"], 2)
+        parsed = json.loads(view_row["pending_workflow_runs_json"])
+        self.assertEqual([item["name"] for item in parsed], ["Lint", "Web CI"])
+        self.assertEqual([item["id"] for item in parsed], [101, 202])
+
+        # reader_ops exposes the same columns on pr_live.
+        batch = execute_reader_batch(
+            self.store,
+            {"items": {"keys": [self.key], "include_live": True, "include_basic": False}},
+        )
+        live_row = batch["items"]["pr_live"][0]
+        self.assertEqual(live_row["pending_workflow_approvals"], 2)
+        self.assertEqual(
+            live_row["pending_workflow_runs_json"], view_row["pending_workflow_runs_json"]
+        )
+
+        # Head change via upsert_pr_live clears cached approvals and reports changed fields.
+        changed = self.store.upsert_pr_live(
+            self._pr(
+                head_sha="sha2", is_cross_repository=True, merge_state_status="BLOCKED"
+            ),
+            now=T0 + 10,
+        )
+        self.assertIn("pending_workflow_approvals", changed)
+        self.assertIn("pending_workflow_runs_json", changed)
+        cleared = self._view(
+            "SELECT pending_workflow_approvals, pending_workflow_runs_json "
+            "FROM v_pr_live WHERE item_key = ?",
+            self.key,
+        )[0]
+        self.assertEqual(
+            cleared,
+            {"pending_workflow_approvals": None, "pending_workflow_runs_json": None},
+        )
+
+        # Checked with 0 pending stores 0 and '[]'; set_rollup_etags on new head clears.
+        self.assertTrue(
+            self.store.set_pending_workflow_approvals(rid, 7, "sha2", [], now=T0 + 11)
+        )
+        zero_row = self._view(
+            "SELECT pending_workflow_approvals, pending_workflow_runs_json "
+            "FROM v_pr_live WHERE item_key = ?",
+            self.key,
+        )[0]
+        self.assertEqual(
+            zero_row,
+            {"pending_workflow_approvals": 0, "pending_workflow_runs_json": "[]"},
+        )
+        self.store.set_rollup_etags(self.key, "sha3", "e3", "s3", now=T0 + 12)
+        raw_rollup = self._view(
+            "SELECT pending_workflow_approvals, pending_workflow_runs_json FROM pr_rollup"
+        )[0]
+        self.assertEqual(
+            raw_rollup,
+            {"pending_workflow_approvals": None, "pending_workflow_runs_json": None},
+        )
+
     # ----- per-PR child tables ----------------------------------------------------
 
     def test_replace_check_runs(self) -> None:
@@ -1476,7 +1603,7 @@ class TestLiveStore(unittest.TestCase):
     def test_watch_renew_expire_and_prune(self) -> None:
         k1, k2 = self.key, "Octo-Org/Widgets#8"
         self.store.add_watch("monitor", "c1", [k1, k2], 60, 100, now=T0)
-        self.store.add_watch("inflight", "x", [k1], 30, 50, now=T0)
+        self.store.add_watch("watchdog", "x", [k1], 30, 50, now=T0)
         self.assertEqual(len(self.store.active_watches(now=T0 + 49)), 3)
         self.assertEqual(len(self.store.active_watches(now=T0 + 50)), 2)
 

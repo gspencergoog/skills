@@ -342,7 +342,7 @@ class TestHygieneAndSecurityHeaders(_HttpServerFixture):
         )
         self.assertEqual(status, 200)
         self.assertEqual(health["owner_id"], "local")
-        self.assertEqual(health["schema_version"], 16)
+        self.assertEqual(health["schema_version"], 17)
 
         # Oversized body (> 1 MiB) returns 413 with security headers.
         big_body = b"x" * (1024 * 1024 + 16)
@@ -1288,7 +1288,7 @@ class TestRoutesVisibilityAndConcurrency(_HttpServerFixture):
         snap_check.write_bytes(outcomes[0][2])
         imported_store = PackratStore(snap_check, read_only=True)
         try:
-            self.assertEqual(imported_store.read_schema_and_views_version()[0], 16)
+            self.assertEqual(imported_store.read_schema_and_views_version()[0], 17)
             self.assertEqual(
                 [r.full_name for r in imported_store.list_repos()], ["flutter/flutter"]
             )

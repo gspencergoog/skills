@@ -643,13 +643,27 @@ class PackratService:
     # ----- workers -------------------------------------------------------------------
 
     def _call_hot_refresh(
-        self, keys: list[str], transport: Any | None = None
+        self,
+        keys: list[str],
+        transport: Any | None = None,
+        *,
+        force_workflow_approvals: bool = False,
     ) -> list[str]:
-        if transport is None:
+        kwargs: dict[str, Any] = {}
+        if transport is not None:
+            kwargs["transport"] = transport
+        if force_workflow_approvals:
+            kwargs["force_workflow_approvals"] = True
+        if not kwargs:
             return self.hot.refresh_hot(keys)
         try:
-            return self.hot.refresh_hot(keys, transport=transport)  # type: ignore[call-arg]
+            return self.hot.refresh_hot(keys, **kwargs)  # type: ignore[call-arg]
         except TypeError:
+            if transport is not None:
+                try:
+                    return self.hot.refresh_hot(keys, transport=transport)  # type: ignore[call-arg]
+                except TypeError:
+                    pass
             return self.hot.refresh_hot(keys)
 
     def _refresh_hot(
@@ -659,13 +673,26 @@ class PackratService:
         report: TickReport,
         *,
         transport: Any | None = None,
+        force_workflow_approvals: bool = False,
     ) -> bool:
         ok, changed = self._guarded(
-            "hot", report, lambda: self._call_hot_refresh(keys, transport=transport)
+            "hot",
+            report,
+            lambda: self._call_hot_refresh(
+                keys,
+                transport=transport,
+                force_workflow_approvals=force_workflow_approvals,
+            ),
         )
         if not ok and transport is not None:
             ok, changed = self._guarded(
-                "hot", report, lambda: self._call_hot_refresh(keys, transport=None)
+                "hot",
+                report,
+                lambda: self._call_hot_refresh(
+                    keys,
+                    transport=None,
+                    force_workflow_approvals=force_workflow_approvals,
+                ),
             )
         if not ok:
             return False
@@ -711,7 +738,9 @@ class PackratService:
                 if self.transport_for_owner is not None
                 else None
             )
-            ok = self._refresh_hot(owner_keys, now, report, transport=tx)
+            ok = self._refresh_hot(
+                owner_keys, now, report, transport=tx, force_workflow_approvals=True
+            )
             self._record_owner_refresh_result(owner_id, owner_keys, ok)
 
     def _drain_requests(self, now: float, report: TickReport) -> None:
@@ -725,7 +754,7 @@ class PackratService:
         if not keys:
             return
         report.requested.extend(k for k in keys if k not in report.requested)
-        if self._refresh_hot(keys, now, report):
+        if self._refresh_hot(keys, now, report, force_workflow_approvals=True):
             for key in keys:
                 self._request_attempts.pop(key, None)
         else:

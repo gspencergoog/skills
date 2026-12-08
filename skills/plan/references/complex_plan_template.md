@@ -39,12 +39,16 @@ flowchart TD
 
 ### PRs
 
-|    # | Repo     | PR / Commit                                                 | Companion PR   | Wave   |
-| ---: | :------- | :---------------------------------------------------------- | :------------- | :----- |
-|    1 | [repo-a] | `feat(contracts): add v2 adapter and shared types`          | None           | 1      |
-|    2 | [repo-a] | `feat(pkg-a): migrate package A to v2 contract`             | `[repo-b]#142` | 2 (2A) |
-|    3 | [repo-a] | `feat(pkg-b): migrate package B to v2 contract`             | None           | 2 (2B) |
-|    4 | [repo-a] | `refactor(exports): cut over public API and remove v1 shim` | `[repo-b]#143` | 3      |
+<!-- Evaluate what should consolidate into one reviewable PR instead of mapping 1:1 to design phases, waves, or parallel tracks. Parallel /swarm tracks do not require separate PRs: group small related consumer updates or encrypted and data files that review better together. Split rows only when reviewer boundaries, independent revertibility, or standalone precursor value outweigh CI and stack overhead. Use comma-separated wave IDs (such as `2 (2B, 2C)` or `1, 2 (2A, 2B)`) instead of hyphenated ranges. -->
+
+|    # | Repo     | PR / Commit                                                 | Companion PR   | Wave       |
+| ---: | :------- | :---------------------------------------------------------- | :------------- | :--------- |
+|    1 | [repo-a] | `feat(contracts): add v2 adapter and shared types`          | None           | 1          |
+|    2 | [repo-a] | `feat(pkg-a): migrate package A to v2 contract`             | `[repo-b]#142` | 2 (2A)     |
+|    3 | [repo-a] | `feat(pkg-b): migrate package B and client API`             | None           | 2 (2B, 2C) |
+|    4 | [repo-a] | `refactor(exports): cut over public API and remove v1 shim` | `[repo-b]#143` | 3          |
+
+[Tracks 2B and 2C share PR 3 because they have the same reviewers. Track 2A splits for its companion PR and separate rollback.]
 
 ## User Review Required
 
@@ -158,7 +162,7 @@ Implement the new subsystems and migrate independent packages or modules concurr
 **Wave 2 Verifier & Barrier Gate**:
 
 - Peer `verifier` confirms zero out-of-scope file edits, runs file-scoped Track 2A and Track 2B test suites, and checks cognitive complexity ($\le 15$).
-- Merge Track 2A and Track 2B branches back into the base branch before Wave 3 starts.
+- Merge Track 2A and Track 2B branches back into the base (or shared PR) branch before Wave 3 starts.
 - Wave barrier command: `[Cross-package integration test command after merge-back, before Wave 3 begins]`
 
 ---

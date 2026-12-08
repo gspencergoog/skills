@@ -1361,6 +1361,104 @@ class TestReaderCliMode(unittest.TestCase):
                 ops["viewer_items"], {"sets": ["authored_open"], "repo": "ACME/Widget"}
             )
 
+    def test_snapshots_preserve_pending_workflow_approvals_states(self) -> None:
+        from models import PendingWorkflowRun
+        from packrat_source import build_raw_pr
+
+        base_live = {
+            "item_key": "acme/widget#1",
+            "number": 1,
+            "title": "Fork change",
+            "url": "https://github.com/acme/widget/pull/1",
+            "state": "OPEN",
+            "is_draft": 0,
+            "author": "ext",
+            "author_type": "User",
+            "head_sha": "abc1234",
+            "head_ref": "feat",
+            "base_ref": "main",
+            "is_cross_repository": 1,
+            "mergeable": "MERGEABLE",
+            "merge_state_status": "BLOCKED",
+            "review_decision": "APPROVED",
+            "rollup_state": "SUCCESS",
+            "rollup_total": 1,
+            "updated_at": "2026-12-07T00:00:00Z",
+        }
+        unchecked = normalize_pr(
+            build_raw_pr(base_live, [], [], [], []), viewer="alice"
+        )
+        self.assertIsNone(unchecked.pending_workflow_approvals)
+        self.assertEqual(unchecked.pending_workflow_runs, [])
+
+        zero = normalize_pr(
+            build_raw_pr(
+                {**base_live, "pending_workflow_approvals": 0, "pending_workflow_runs_json": "[]"},
+                [],
+                [],
+                [],
+                [],
+            ),
+            viewer="alice",
+        )
+        self.assertEqual(zero.pending_workflow_approvals, 0)
+        self.assertEqual(zero.pending_workflow_runs, [])
+
+        runs_json = json.dumps(
+            [
+                {
+                    "id": 42,
+                    "name": "Flutter CI",
+                    "url": "https://github.com/acme/widget/actions/runs/42",
+                    "event": "pull_request",
+                }
+            ]
+        )
+        pending = normalize_pr(
+            build_raw_pr(
+                {
+                    **base_live,
+                    "pending_workflow_approvals": 1,
+                    "pending_workflow_runs_json": runs_json,
+                },
+                [],
+                [],
+                [],
+                [],
+            ),
+            viewer="alice",
+        )
+        self.assertEqual(pending.pending_workflow_approvals, 1)
+        self.assertEqual(
+            pending.pending_workflow_runs,
+            [
+                PendingWorkflowRun(
+                    id=42,
+                    name="Flutter CI",
+                    url="https://github.com/acme/widget/actions/runs/42",
+                    event="pull_request",
+                )
+            ],
+        )
+
+        # Malformed JSON falls back to an empty run list without raising.
+        bad_json = normalize_pr(
+            build_raw_pr(
+                {
+                    **base_live,
+                    "pending_workflow_approvals": 2,
+                    "pending_workflow_runs_json": "{not-json",
+                },
+                [],
+                [],
+                [],
+                [],
+            ),
+            viewer="alice",
+        )
+        self.assertEqual(bad_json.pending_workflow_approvals, 2)
+        self.assertEqual(bad_json.pending_workflow_runs, [])
+
 
 if __name__ == "__main__":
     unittest.main()

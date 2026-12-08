@@ -1054,6 +1054,17 @@ def migrate_0016_review_request_code_owner(conn: sqlite3.Connection) -> None:
     _add_missing_columns(conn, V16_COLUMNS)
 
 
+V17_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("pr_rollup", "pending_workflow_approvals", "INTEGER"),
+    ("pr_rollup", "pending_workflow_runs_json", "TEXT"),
+)
+
+
+def migrate_0017_pending_workflow_approvals(conn: sqlite3.Connection) -> None:
+    """Adds pending fork workflow-approval count and run metadata columns to `pr_rollup`."""
+    _add_missing_columns(conn, V17_COLUMNS)
+
+
 Migration = Callable[[sqlite3.Connection], None]
 
 MIGRATIONS: tuple[tuple[int, Migration], ...] = (
@@ -1073,6 +1084,7 @@ MIGRATIONS: tuple[tuple[int, Migration], ...] = (
     (14, migrate_0014_symbol_parsers),
     (15, migrate_0015_managed_git),
     (16, migrate_0016_review_request_code_owner),
+    (17, migrate_0017_pending_workflow_approvals),
 )
 
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1][0]
@@ -1088,6 +1100,7 @@ IMPORT_ROW_FIXUPS: dict[int, RowFixup | None] = {
     14: apply_v14_symbol_fixups,
     15: None,
     16: None,
+    17: None,
 }
 """Per-migration row rewrites that `packrat import` replays on rows copied from older sources.
 

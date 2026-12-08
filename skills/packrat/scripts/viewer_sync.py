@@ -1,7 +1,7 @@
 """The packrat service's `viewer` worker: the viewer's own PRs, review requests, and issues.
 
-`ViewerSync` runs five GitHub searches (ported from `inflight`'s
-`SEARCH_QUERY`) and records their members in the `viewer_sets` table:
+`ViewerSync` runs five GitHub searches and records their members in the
+`viewer_sets` table:
 
 - `authored`: PRs the viewer wrote (open, merged, or closed), updated within
   the lookback window, so recently merged PRs stay on the board.
@@ -49,7 +49,7 @@ WORKER_NAME = "viewer"
 """Worker name recorded in `api_calls`."""
 
 SEARCH_PAGE_SIZE = 20
-"""Search page size; `first: 50` returned HTTP 502 in the `inflight` spike."""
+"""Search page size; `first: 50` returned HTTP 502 in earlier GitHub GraphQL tests."""
 
 MIN_PAGE_SIZE = 5
 """Smallest page size tried after halving on server errors."""
@@ -58,7 +58,7 @@ PAGE_RECOVERY_COOLDOWN = 1
 """Clean search pages required after a 5xx step-down before doubling `_page_size`."""
 
 MAX_SEARCH_PAGES = 25
-"""Upper bound on search pages per refresh, matching `inflight`."""
+"""Upper bound on search pages per refresh."""
 
 VIEWER_LOGIN_STATE_KEY = "viewer_login"
 """`service_state` key holding the authenticated user's login (`v_service_health.viewer_login`)."""

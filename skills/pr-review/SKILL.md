@@ -36,7 +36,7 @@ This skill automates reviewing external GitHub Pull Requests (reviewing someone 
 | :--- | :--- | :--- |
 | *(none)* | Dynamic default delegated to `code-review` via Ring classification (Ring 0: `--fast`; Ring 1-2: Standard, or `--panel` above 350 substantive lines with a static risk signal; Ring 3: `--panel` above 225 substantive lines; Ring 4: `--max`). Explicit depth flags skip Ring evaluation. | Scaled to blast radius |
 | `--fast` | In-session review without subagents (one wide-window read pass followed by two sequential micro-passes); tier 1a/1b checks only | Minimal latency / no subagents |
-| `--claude` (or `--opus`) | Pins the single reviewer (or reviewer B under `--panel`) to the top-tier third-party model on Tier 1 `swarm` ([delegation.md](../review-core/references/delegation.md#model-classes)), or `model: "opus"` on Tier 2a Claude Code. | Uses 3P quota |
+| `--claude` | Pins the single reviewer (or reviewer B under `--panel`) to the top-tier third-party model on Tier 1 `swarm` ([delegation.md](../review-core/references/delegation.md#model-classes)), or `model: "opus"` on Tier 2a Claude Code. | Uses 3P quota |
 | `--panel` | 2 reviewers in parallel with non-overlapping criteria (lanes A and B) | About 2x reviewers |
 | `--verify` | Adds tier 2 (targeted tests, repro tests, and reverted mutations in throwaway checkouts) for trusted authors after the Pre-Execution Security Gate passes | Test runtime and dependency installs |
 | `--max` | Same as `--claude --panel --verify` | All of the above |

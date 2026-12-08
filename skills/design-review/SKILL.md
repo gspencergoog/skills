@@ -6,7 +6,7 @@ description: >-
   pre-mortem and simpler-baseline hypotheses, and citation audits. Use when the
   user asks for a design review, architecture critique, RFC or spec audit,
   module boundary evaluation, spec conformance check, or whole-file API audit
-  (--focus api-surface). Flags: --fast, --panel, --claude, --opus, --challenge,
+  (--focus api-surface). Flags: --fast, --panel, --claude, --challenge,
   --focus, --against, --post-design, --json. Don't use for diffs and pull
   requests (use code-review).
 ---
@@ -30,7 +30,7 @@ This skill conducts a structured, read-only architectural review of pre-code des
 | *(none)* | Scales automatically via `prepare_design_context.py` **Door Reversibility**: **Two-Way Door** internal designs run **Standard** (1 clean-room reviewer, `des-a`); **One-Way Door** designs (persisted schemas, wire protocols, public contracts, trust boundaries, cross-repo splits, or `> 400` substantive lines) escalate to `--panel` (`des-a` + `des-b`). |
 | `--fast` | Single-pass in-session review with self-critique; spawns zero swarm workers or subagents. Mutually exclusive with `--panel`, `--claude`, and `--challenge` (`--fast` wins). |
 | `--panel` | Runs 2 clean-room reviewers in parallel with orthogonal principle lanes (`Lane A` and `Lane B`). |
-| `--claude` / `--opus` | Pins `des-a` (in Standard mode) or `des-b` (under `--panel`) to the top-tier third-party model on Tier 1 `swarm` ([delegation.md](../review-core/references/delegation.md#model-classes)), or `model: "opus"` on Tier 2a Claude Code. |
+| `--claude` | Pins `des-a` (in Standard mode) or `des-b` (under `--panel`) to the top-tier third-party model on Tier 1 `swarm` ([delegation.md](../review-core/references/delegation.md#model-classes)), or `model: "opus"` on Tier 2a Claude Code. |
 | `--challenge` | Sends one refutation round when Step 5's Citation Audit disproves a `critical` or `high` finding. |
 | `--focus <id>` | Adds a domain playbook from [focus_playbooks/README.md](references/focus_playbooks/README.md) (such as `api-surface` for whole-file API audits) or quoted `adhoc:<slug>` text (repeatable up to 3). |
 | `--against <spec>` | Runs **Spec-Conformance Mode**, checking target code or an implementation plan against `<spec>`. |
@@ -104,5 +104,5 @@ Follow the shared handoff, wake-up, and two-request rules in [handoff_and_cleanu
 - **Caller Mode (`--post-design`)**: Skip standalone chat stop when `0` `critical`/`high` findings and `< 3` total findings/questions remain; return control to the calling workflow (`/design`) so it can fold minor polish and add `## Design Review Sign-Off`. When any `critical`/`high` blocker or `3+` items exist, render the `scorecard` and `triage_matrix` surfaces below and wait for the user's disposition before finalizing the spec.
 - **Standalone Mode**:
   1. When `render_sideshow` is available, read the `sideshow` skill and render `template: "scorecard"` (`mode: "pane"`, `surfaceId: "design-scorecard"`) populated from `design_review_results.json`'s numeric-only `scorecard` block (`intro`, `overall`, `rows`).
-  2. When `3` or more total findings and questions exist and `render_sideshow` is available, stack `template: "triage_matrix"` (`mode: "pane"`, `stack: true`, `surfaceId: "design-triage"`) redefining `bucket_picker` with `Revise design`, `Accept tradeoff`, and `Defer to /plan` chips and passing `triage_item` rows from `design_review_results.json`.
+  2. When `3` or more total findings and questions exist and `render_sideshow` is available, stack `template: "triage_matrix"` (`mode: "pane"`, `stack: true`, `surfaceId: "design-triage"`) passing `$/options` with `Revise design`, `Accept tradeoff`, and `Defer to /plan` (or redefining `bucket_picker`) and `triage_item` rows from `design_review_results.json`.
   3. Emit one concise chat message linking `design_review_results.md` (and `[Sideshow](sidecar://sideshow/sideshow/)` when rendered), stating the `Verdict` (`Ready` | `Minor Revisions Needed` | `Critical Blockers`), `Overall Score`, finding/question counts, any non-empty `packrat_user_note`, and asking which findings to revise or carry into `/plan`. **End the turn without modifying any repository files.**

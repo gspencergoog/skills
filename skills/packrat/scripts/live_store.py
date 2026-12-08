@@ -32,12 +32,14 @@ try:
         NotificationRecord,
         OpinionatedReviewRecord,
         PendingDeleteError,
+        PendingWorkflowRunRecord,
         PrLiveRecord,
         RepoConfig,
         ReviewRequestRecord,
         ServiceHeartbeat,
         ThreadActivityRecord,
         WatchLease,
+        canonical_pending_workflow_runs,
         format_item_key,
         iso_at,
         parse_item_key,
@@ -56,12 +58,14 @@ except ImportError:
         NotificationRecord,
         OpinionatedReviewRecord,
         PendingDeleteError,
+        PendingWorkflowRunRecord,
         PrLiveRecord,
         RepoConfig,
         ReviewRequestRecord,
         ServiceHeartbeat,
         ThreadActivityRecord,
         WatchLease,
+        canonical_pending_workflow_runs,
         format_item_key,
         iso_at,
         parse_item_key,
@@ -95,6 +99,10 @@ PR_LIVE_COLUMNS: tuple[str, ...] = (
 """`pull_requests` columns owned by live refreshes (compared for change detection)."""
 
 _ROLLUP_FIELDS: tuple[str, ...] = ("rollup_state", "rollup_total")
+_WORKFLOW_APPROVAL_FIELDS: tuple[str, ...] = (
+    "pending_workflow_approvals",
+    "pending_workflow_runs_json",
+)
 
 MIRROR_LIVE_FIELDS: tuple[str, ...] = (
     "node_id",
@@ -625,7 +633,9 @@ class LiveStoreMixin:
             f"""
             SELECT {cols}, p.body AS body, p.additions AS additions, p.deletions AS deletions,
                    ro.state AS rollup_state, ro.total AS rollup_total,
-                   ro.head_oid AS rollup_head_oid
+                   ro.head_oid AS rollup_head_oid,
+                   ro.pending_workflow_approvals AS pending_workflow_approvals,
+                   ro.pending_workflow_runs_json AS pending_workflow_runs_json
             FROM pull_requests p
             LEFT JOIN pr_rollup ro ON ro.repo_id = p.repo_id AND ro.pr_number = p.number
             WHERE p.repo_id = ? AND p.number = ?
@@ -634,10 +644,28 @@ class LiveStoreMixin:
         ).fetchone()
 
     @staticmethod
+    def _changed_workflow_approval_fields(
+        old: sqlite3.Row, rec: PrLiveRecord, same_head: bool
+    ) -> list[str]:
+        """Lists cached workflow-approval rollup fields that change or clear on update."""
+        if not rec.head_sha:
+            return []
+        changed: list[str] = []
+        for f in _WORKFLOW_APPROVAL_FIELDS:
+            new_val = getattr(rec, f)
+            old_val = old[f]
+            if new_val is not None and (not same_head or old_val != new_val):
+                changed.append(f)
+            elif new_val is None and not same_head and old_val is not None:
+                changed.append(f)
+        return changed
+
+    @staticmethod
     def _changed_live_fields(old: sqlite3.Row | None, rec: PrLiveRecord) -> list[str]:
         """Lists the live fields whose stored value differs from `rec`."""
         if old is None:
-            return [*PR_LIVE_COLUMNS, *_ROLLUP_FIELDS]
+            extra = [f for f in _WORKFLOW_APPROVAL_FIELDS if getattr(rec, f) is not None]
+            return [*PR_LIVE_COLUMNS, *_ROLLUP_FIELDS, *extra]
         changed = [c for c in PR_LIVE_COLUMNS if old[c] != _db_value(getattr(rec, c))]
         # Without a head SHA no rollup row is written, so there is nothing to
         # compare; reporting it would wake readers on every idle refresh (L5).
@@ -645,12 +673,11 @@ class LiveStoreMixin:
         for f in _ROLLUP_FIELDS if rec.head_sha else ():
             if not same_head or old[f] != getattr(rec, f):
                 changed.append(f)
-        if rec.body is not None and old["body"] != rec.body:
-            changed.append("body")
-        if rec.additions is not None and old["additions"] != rec.additions:
-            changed.append("additions")
-        if rec.deletions is not None and old["deletions"] != rec.deletions:
-            changed.append("deletions")
+        changed.extend(LiveStoreMixin._changed_workflow_approval_fields(old, rec, same_head))
+        for f in ("body", "additions", "deletions"):
+            new_val = getattr(rec, f)
+            if new_val is not None and old[f] != new_val:
+                changed.append(f)
         return changed
 
     def _write_pr_live_in_tx(self, rec: PrLiveRecord, now_iso: str) -> None:
@@ -686,13 +713,28 @@ class LiveStoreMixin:
         if rec.head_sha:
             self.conn.execute(
                 """
-                INSERT INTO pr_rollup (repo_id, pr_number, head_oid, state, total, fetched_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO pr_rollup (
+                  repo_id, pr_number, head_oid, state, total,
+                  pending_workflow_approvals, pending_workflow_runs_json, fetched_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(repo_id, pr_number) DO UPDATE SET
                   checks_etag = CASE WHEN pr_rollup.head_oid = excluded.head_oid
                                      THEN pr_rollup.checks_etag END,
                   status_etag = CASE WHEN pr_rollup.head_oid = excluded.head_oid
                                      THEN pr_rollup.status_etag END,
+                  pending_workflow_approvals = CASE
+                    WHEN excluded.pending_workflow_approvals IS NOT NULL
+                      THEN excluded.pending_workflow_approvals
+                    WHEN pr_rollup.head_oid = excluded.head_oid
+                      THEN pr_rollup.pending_workflow_approvals
+                  END,
+                  pending_workflow_runs_json = CASE
+                    WHEN excluded.pending_workflow_runs_json IS NOT NULL
+                      THEN excluded.pending_workflow_runs_json
+                    WHEN pr_rollup.head_oid = excluded.head_oid
+                      THEN pr_rollup.pending_workflow_runs_json
+                  END,
                   head_oid = excluded.head_oid, state = excluded.state,
                   total = excluded.total, fetched_at = excluded.fetched_at
                 """,
@@ -702,6 +744,8 @@ class LiveStoreMixin:
                     rec.head_sha,
                     rec.rollup_state,
                     rec.rollup_total,
+                    rec.pending_workflow_approvals,
+                    rec.pending_workflow_runs_json,
                     now_iso,
                 ),
             )
@@ -1659,6 +1703,148 @@ class LiveStoreMixin:
                 )
         return out
 
+    def get_workflow_approval_cache(
+        self, item_keys: Iterable[str]
+    ) -> dict[str, tuple[str | None, str | None, int | None]]:
+        """Returns `{canonical_key: (rollup_head_oid, merge_state_status, pending_count)}`."""
+        resolved = [
+            r
+            for k in item_keys
+            if (r := self._resolve_key(k, create=False)) is not None
+        ]
+        if not resolved:
+            return {}
+        pairs = list(dict.fromkeys((r[0], r[2]) for r in resolved))
+        key_by_pair = {(r[0], r[2]): r[1] for r in resolved}
+        values_sql = ", ".join("(?, ?)" for _ in pairs)
+        params = [v for pair in pairs for v in pair]
+        rows = self.conn.execute(
+            f"""
+            SELECT p.repo_id, p.number, p.merge_state_status,
+                   ro.head_oid AS rollup_head_oid,
+                   ro.pending_workflow_approvals AS pending_workflow_approvals
+            FROM pull_requests p
+            LEFT JOIN pr_rollup ro
+              ON ro.repo_id = p.repo_id AND ro.pr_number = p.number
+            WHERE p.live_fetched_at IS NOT NULL
+              AND (p.repo_id, p.number) IN (VALUES {values_sql})
+            """,
+            params,
+        ).fetchall()
+        out: dict[str, tuple[str | None, str | None, int | None]] = {}
+        for row in rows:
+            key = key_by_pair.get((int(row["repo_id"]), int(row["number"])))
+            if key is not None:
+                raw_count = row["pending_workflow_approvals"]
+                out[key] = (
+                    row["rollup_head_oid"],
+                    row["merge_state_status"],
+                    int(raw_count) if raw_count is not None else None,
+                )
+        return out
+
+    @staticmethod
+    def _encode_pending_workflow_runs(
+        runs: Sequence[PendingWorkflowRunRecord] | None,
+    ) -> tuple[int | None, str | None]:
+        """Encodes pending workflow runs into `(count, canonical_json)` column values."""
+        if runs is None:
+            return None, None
+        ordered = canonical_pending_workflow_runs(runs)
+        return len(ordered), json.dumps([r.to_dict() for r in ordered])
+
+    def _upsert_workflow_approvals_in_tx(
+        self,
+        repo_id: int,
+        pr_number: int,
+        head_oid: str,
+        *,
+        insert: bool,
+        new_count: int | None,
+        new_json: str | None,
+        now: float | None,
+    ) -> None:
+        """Inserts or updates `pr_rollup` workflow approval columns inside an open transaction."""
+        if insert:
+            self.conn.execute(
+                """
+                INSERT INTO pr_rollup (
+                  repo_id, pr_number, head_oid,
+                  pending_workflow_approvals, pending_workflow_runs_json, fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (repo_id, pr_number, head_oid, new_count, new_json, iso_at(now)),
+            )
+            return
+        self.conn.execute(
+            """
+            UPDATE pr_rollup
+            SET pending_workflow_approvals = ?, pending_workflow_runs_json = ?
+            WHERE repo_id = ? AND pr_number = ? AND head_oid = ?
+            """,
+            (new_count, new_json, repo_id, pr_number, head_oid),
+        )
+
+    def set_pending_workflow_approvals(
+        self,
+        repo_id: int,
+        pr_number: int,
+        head_oid: str,
+        runs: Sequence[PendingWorkflowRunRecord] | None,
+        now: float | None = None,
+    ) -> bool:
+        """Stores or clears cached pending workflow approvals for `(repo_id, pr_number, head_oid)`.
+
+        Returns True (and appends a `"pr"` change-feed row) when stored fields changed.
+        Ignores writes whose `head_oid` no longer matches `pr_rollup.head_oid`.
+        """
+        if not head_oid:
+            return False
+        new_count, new_json = self._encode_pending_workflow_runs(runs)
+        existing = self.conn.execute(
+            """
+            SELECT head_oid, pending_workflow_approvals, pending_workflow_runs_json
+            FROM pr_rollup WHERE repo_id = ? AND pr_number = ?
+            """,
+            (repo_id, pr_number),
+        ).fetchone()
+        if existing is not None and existing["head_oid"] != head_oid:
+            return False
+        if existing is None and runs is None:
+            return False
+        old_vals = (
+            (existing["pending_workflow_approvals"], existing["pending_workflow_runs_json"])
+            if existing is not None
+            else (None, None)
+        )
+        changed = [
+            col
+            for col, old_v, new_v in zip(
+                _WORKFLOW_APPROVAL_FIELDS, old_vals, (new_count, new_json)
+            )
+            if old_v != new_v
+        ]
+        if not changed:
+            return False
+        with self.conn:
+            self._upsert_workflow_approvals_in_tx(
+                repo_id,
+                pr_number,
+                head_oid,
+                insert=existing is None,
+                new_count=new_count,
+                new_json=new_json,
+                now=now,
+            )
+            key = self._item_key_for(repo_id, pr_number)
+            if self.personal_store is None:
+                self._append_change_in_tx(key, "pr", changed, now)
+        if key is not None and self.personal_store is not None:
+            self.personal_store.append_change(
+                key, "pr", changed, viewer_login=None, owner_id=None, now=now
+            )
+        return True
+
     def touch_live_fetched_at(
         self, item_keys: Iterable[str], now: float | None = None
     ) -> None:
@@ -1737,6 +1923,10 @@ class LiveStoreMixin:
                                THEN pr_rollup.state END,
                   total = CASE WHEN pr_rollup.head_oid = excluded.head_oid
                                THEN pr_rollup.total END,
+                  pending_workflow_approvals = CASE WHEN pr_rollup.head_oid = excluded.head_oid
+                                                    THEN pr_rollup.pending_workflow_approvals END,
+                  pending_workflow_runs_json = CASE WHEN pr_rollup.head_oid = excluded.head_oid
+                                                    THEN pr_rollup.pending_workflow_runs_json END,
                   head_oid = excluded.head_oid, checks_etag = excluded.checks_etag,
                   status_etag = excluded.status_etag, fetched_at = excluded.fetched_at
                 """,

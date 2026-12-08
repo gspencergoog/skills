@@ -7,7 +7,7 @@ description: >-
   consequence, with severity capped by the evidence. Syncs remote PRs to a temp
   checkout. Use when the user asks for a review, critique, second opinion on a
   diff, or spec check before implementation, or pass --api for API-focused
-  passes. Flags: --fast, --json, --claude, --opus, --panel, --verify, --max,
+  passes. Flags: --fast, --json, --claude, --panel, --verify, --max,
   --challenge, --focus, --no-focus, --api. Don't use for posting to GitHub (use
   pr-review), handling PR feedback (use pr-feedback-handler), or whole design
   documents or module architecture (use design-review).
@@ -35,7 +35,7 @@ Multi-pass workflow for reviewing code and technical documents (GitHub PRs, loca
 | *(none)* | Dynamic default determined by Ring classification (Ring 0: `--fast`; Ring 1-2: Standard, or `--panel` above 350 substantive lines with a static risk signal; Ring 3: `--panel` above 225 substantive lines; Ring 4: `--max`). Explicit depth flags skip Ring evaluation. | Scaled to blast radius |
 | `--fast` | In-session review without subagents (one wide-window read pass followed by two sequential micro-passes); tier 1a/1b checks only | Minimal latency / no subagents |
 | `--json [<path>]` | Emits `review_results.json` via `lint_review.py --export-json`, to `<path>` when given, otherwise to `<artifact-dir>/review_results.json` | Same as underlying mode |
-| `--claude` (or `--opus`) | Pins the single reviewer (or reviewer B under `--panel`) to the top-tier third-party model on Tier 1 `swarm` ([delegation.md](../review-core/references/delegation.md#model-classes)), or `model: "opus"` on Tier 2a Claude Code | Uses 3P quota |
+| `--claude` | Pins the single reviewer (or reviewer B under `--panel`) to the top-tier third-party model on Tier 1 `swarm` ([delegation.md](../review-core/references/delegation.md#model-classes)), or `model: "opus"` on Tier 2a Claude Code | Uses 3P quota |
 | `--panel` | 2 reviewers in parallel with non-overlapping criteria (lanes A and B), for code and documents | About 2× reviewers |
 | `--verify` | Adds tier 2 (targeted tests, repro tests, and reverted mutations in a per-reviewer throwaway checkout) for trusted changes that pass the Pre-Execution Security Gate | Test runtime and dependency installs |
 | `--max` | Same as `--claude --panel --verify` | All of the above |
@@ -45,7 +45,7 @@ Multi-pass workflow for reviewing code and technical documents (GitHub PRs, loca
 | `--no-focus` | Skip Step 2d; no focus reviewer and no theme hypotheses | None |
 | `--api` | Include the `### API Review Mandate` block in every general and lane reviewer brief regardless of ring (equivalent to `ring.api_mandate` true). Does not change depth. | None |
 
-`--fast` is mutually exclusive with `--claude`, `--panel`, `--verify`, and `--challenge`. If specified together, `--fast` takes precedence and the other flags are dropped (running strictly in-session without subagents). Under `--fast`, `--focus` themes fold into the in-session pass as Focus Priority. Expand `--max` first, before anything else runs. `--max` implies neither `--challenge` nor `--focus`. Flags combine, and repeating one is harmless, so `--max --claude` (or `--max --opus`) equals `--max`. Record the flags in effect after expansion. The report Summary lists them, along with any trust limit.
+`--fast` is mutually exclusive with `--claude`, `--panel`, `--verify`, and `--challenge`. If specified together, `--fast` takes precedence and the other flags are dropped (running strictly in-session without subagents). Under `--fast`, `--focus` themes fold into the in-session pass as Focus Priority. Expand `--max` first, before anything else runs. `--max` implies neither `--challenge` nor `--focus`. Flags combine, and repeating one is harmless, so `--max --claude` equals `--max`. Record the flags in effect after expansion. The report Summary lists them, along with any trust limit.
 
 ### Automatic Review Scaling via Reuse Rings
 
@@ -143,7 +143,7 @@ Before analyzing the diff, select the highest available delegation tier from [de
 
 1. **Fast In-Session (`--fast`)**: Read [reviewer_mandate.md](references/reviewer_mandate.md), complete one wide-window read pass over every `diff_chunk_*.diff` in `$diff_dir` and the modified checkout files ([reading rules](references/reviewer_mandate.md#reading-the-change), never substituting Stage 1 `-U0` or incremental diffs), run Tier 1a/1b checks, run the two sequential micro-passes in [reviewer_mandate.md](references/reviewer_mandate.md#fast-mode-micro-passes) (*Pass 1: Correctness, Callers, Concurrency & Security*; *Pass 2: System Fit, API, Agent Instructions & Tests*) plus any Focus Priority themes, apply the mandate's critique filters, reopen cited lines so quotes stay fresh, and proceed straight to Step 5 without citation auditing or challenge loops.
 2. **Tier 1: Jetski Root Session (`swarm` available)**: Call `swarm{action: "models", all: true}` and select models by class per [delegation.md](../review-core/references/delegation.md#model-classes), spawn or wake `rev-a` (plus `rev-b` under `--panel` and `rev-f*` for focus themes, using fresh `-2` suffixes on external PR Round 2+ re-reviews), emit `[Open the Swarm UI](sidecar://swarm/swarm_board/)`, and end the turn immediately on first swarm creation.
-3. **Tier 2a: Claude Code (`Agent` or `Task` available, no `swarm`)**: Spawn `general-purpose` subagent(s) in one turn (`model: "opus"` when `--claude` or `--opus` is active).
+3. **Tier 2a: Claude Code (`Agent` or `Task` available, no `swarm`)**: Spawn `general-purpose` subagent(s) in one turn (`model: "opus"` when `--claude` is active).
 4. **Tier 2b: Jetski Child Subagent (`invoke_subagent` available, `swarm` unavailable or non-root)**: Invoke `TypeName: "self"`, `Model: "inherit"`, and `enable_subagent_tools: false`.
 5. **Tier 3: Restricted Single-Agent or Swarm Worker**: Follow the `--fast` in-session flow (running Lane A then Lane B sequentially under `--panel`, and completing Steps 1 through 4 on the full diff before reading prior threads on re-reviews).
 

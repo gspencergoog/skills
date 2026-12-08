@@ -447,6 +447,34 @@ def _commit_node(live: RowLike, checks: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _parse_pending_run_item(item: Any) -> dict[str, Any] | None:
+    if not isinstance(item, Mapping):
+        return None
+    run_id = item.get("id")
+    if not isinstance(run_id, int) or isinstance(run_id, bool):
+        return None
+    return {
+        "id": run_id,
+        "name": str(item.get("name") or ""),
+        "url": str(item["url"]) if item.get("url") else None,
+        "event": str(item["event"]) if item.get("event") else None,
+    }
+
+
+def _parse_pending_workflow_runs(raw: Any) -> list[dict[str, Any]]:
+    if not raw:
+        return []
+    parsed: Any = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return []
+    if not isinstance(parsed, list):
+        return []
+    return [entry for item in parsed if (entry := _parse_pending_run_item(item)) is not None]
+
+
 def build_raw_pr(
     live: RowLike,
     checks: Sequence[RowLike],
@@ -479,6 +507,11 @@ def build_raw_pr(
         "baseRefName": _row_get(live, "base_ref"),
         "additions": _row_get(live, "additions"),
         "deletions": _row_get(live, "deletions"),
+        "isCrossRepository": _bool(_row_get(live, "is_cross_repository")),
+        "pendingWorkflowApprovals": _row_get(live, "pending_workflow_approvals"),
+        "pendingWorkflowRuns": _parse_pending_workflow_runs(
+            _row_get(live, "pending_workflow_runs_json")
+        ),
         "mergeable": _row_get(live, "mergeable"),
         "mergeStateStatus": _row_get(live, "merge_state_status"),
         "reviewDecision": _row_get(live, "review_decision"),

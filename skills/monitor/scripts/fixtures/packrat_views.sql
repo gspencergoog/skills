@@ -16,7 +16,8 @@ CREATE TABLE v_pr_live (
   is_cross_repository INTEGER, mergeable TEXT, merge_state_status TEXT, review_decision TEXT,
   additions INTEGER, deletions INTEGER,
   auto_merge_enabled_at TEXT, created_at TEXT, updated_at TEXT, merged_at TEXT, closed_at TEXT,
-  live_fetched_at TEXT, rollup_state TEXT, rollup_total INTEGER, rollup_fetched_at TEXT
+  live_fetched_at TEXT, rollup_state TEXT, rollup_total INTEGER, rollup_fetched_at TEXT,
+  pending_workflow_approvals INTEGER, pending_workflow_runs_json TEXT
 );
 
 CREATE TABLE v_pr_checks (

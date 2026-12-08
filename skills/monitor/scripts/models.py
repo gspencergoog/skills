@@ -197,6 +197,30 @@ class CheckRun:
         )
 
 
+@dataclass(frozen=True)
+class PendingWorkflowRun:
+    """GitHub Actions workflow run awaiting maintainer approval on a PR head commit."""
+
+    id: int
+    name: str
+    url: str | None = None
+    event: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializes the pending workflow run into a JSON-compatible dictionary."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PendingWorkflowRun:
+        """Deserializes a ``PendingWorkflowRun`` from stored JSON state."""
+        return cls(
+            id=int(data["id"]),
+            name=str(data.get("name") or ""),
+            url=str(data["url"]) if data.get("url") else None,
+            event=str(data["event"]) if data.get("event") else None,
+        )
+
+
 @dataclass
 class Thread:
     """Normalized review thread summary on a pull request."""
@@ -341,6 +365,20 @@ def _opt_int(value: Any) -> int | None:
     return None
 
 
+def _parse_pending_runs_state(raw: Any) -> list[PendingWorkflowRun]:
+    if not isinstance(raw, list):
+        return []
+    out: list[PendingWorkflowRun] = []
+    for item in raw:
+        if (
+            isinstance(item, dict)
+            and isinstance(item.get("id"), int)
+            and not isinstance(item.get("id"), bool)
+        ):
+            out.append(PendingWorkflowRun.from_dict(item))
+    return out
+
+
 def _snapshot_turn_fields(data: dict[str, Any]) -> dict[str, Any]:
     raw_viewer_review = data.get("viewer_last_review")
     viewer_last_review = (
@@ -356,6 +394,8 @@ def _snapshot_turn_fields(data: dict[str, Any]) -> dict[str, Any]:
         "discussion_watermark": data.get("discussion_watermark"),
         "additions": _opt_int(data.get("additions")),
         "deletions": _opt_int(data.get("deletions")),
+        "pending_workflow_approvals": _opt_int(data.get("pending_workflow_approvals")),
+        "pending_workflow_runs": _parse_pending_runs_state(data.get("pending_workflow_runs")),
     }
 
 
@@ -401,6 +441,8 @@ class PrSnapshot:
     discussion_watermark: str | None = None
     additions: int | None = None
     deletions: int | None = None
+    pending_workflow_approvals: int | None = None
+    pending_workflow_runs: list[PendingWorkflowRun] = field(default_factory=list)
 
     def effective_required_checks(self) -> list[CheckRun]:
         """Returns all checks on the pull request so status and rollup stay consistent."""
@@ -569,7 +611,14 @@ def needs_owner_approval(snap: PrSnapshot) -> bool:
     )
 
 
+def needs_ci_approval(snap: PrSnapshot) -> bool:
+    """Returns whether an open PR has GitHub Actions workflows awaiting maintainer approval."""
+    return snap.state == "OPEN" and (snap.pending_workflow_approvals or 0) > 0
+
+
 def _is_ci_ready(snap: PrSnapshot, *, allow_no_ci: bool = False) -> bool:
+    if needs_ci_approval(snap):
+        return False
     req_sum = snap.required_summary()
     if req_sum == "SUCCESS":
         return True

@@ -367,7 +367,9 @@ def _query_live_bundle(
                p.auto_merge_enabled_at, p.created_at, p.updated_at,
                p.merged_at, p.closed_at, p.live_fetched_at,
                ro.state AS rollup_state, ro.total AS rollup_total,
-               ro.fetched_at AS rollup_fetched_at
+               ro.fetched_at AS rollup_fetched_at,
+               ro.pending_workflow_approvals AS pending_workflow_approvals,
+               ro.pending_workflow_runs_json AS pending_workflow_runs_json
         FROM pull_requests p
         JOIN repos r ON r.repo_id = p.repo_id
         LEFT JOIN pr_rollup ro

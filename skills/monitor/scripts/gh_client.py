@@ -41,6 +41,7 @@ fragment PrFields on PullRequest {
   baseRefName
   additions
   deletions
+  isCrossRepository
   mergeable
   mergeStateStatus
   reviewDecision
@@ -212,6 +213,22 @@ def _alias_block(index: int, owner: str, name: str, number: int) -> str:
             committer {{
               user {{
                 login
+              }}
+            }}
+            checkSuites(first: 30) {{
+              nodes {{
+                conclusion
+                app {{
+                  slug
+                }}
+                workflowRun {{
+                  databaseId
+                  event
+                  url
+                  workflow {{
+                    name
+                  }}
+                }}
               }}
             }}
             statusCheckRollup {{

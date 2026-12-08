@@ -4,7 +4,7 @@ Supports two offline CPU backends producing 384-dimensional L2-normalized
 FLOAT32 vectors:
 1. OnnxArcticEmbedder: local Snowflake/snowflake-arctic-embed-xs via onnxruntime + tokenizers.
 2. DeterministicHashEmbedder: zero-network 384-dim semantic cluster + feature-hash
-   embedder ported from inflight's src/arcs/embedder.ts.
+   embedder.
 """
 
 from __future__ import annotations
@@ -1131,7 +1131,7 @@ _SUFFIX_RULES: tuple[tuple[str, int, str, bool], ...] = (
 
 @functools.lru_cache(maxsize=16384)
 def _stem_token(word: str) -> str:
-    """Applies lightweight morphological suffix stripping matching inflight's embedder."""
+    """Applies lightweight morphological suffix stripping for deterministic hashing."""
     if len(word) <= 3:
         return word
     for suffix, min_len, replacement, collapse in _SUFFIX_RULES:

@@ -1447,11 +1447,11 @@ class TestLiveCli(unittest.TestCase):
         self.store.add_watch(
             "monitor", "c1", ["Octo-Org/Widgets#5", "Octo-Org/Widgets#6"], 120, 900
         )
-        self.store.add_watch("inflight", "x", ["Octo-Org/Widgets#5"], 120, 900)
+        self.store.add_watch("watchdog", "x", ["Octo-Org/Widgets#5"], 120, 900)
         payload = self._run_json("status", "--json")
         service = payload["service"]
         assert isinstance(service, dict)
-        self.assertEqual(service["leases_by_consumer"], {"inflight": 1, "monitor": 2})
+        self.assertEqual(service["leases_by_consumer"], {"monitor": 2, "watchdog": 1})
         self.assertIsNone(service["beat_age_s"])
 
     # ----- auto-sync service mode ---------------------------------------------------

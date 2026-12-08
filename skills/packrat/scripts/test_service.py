@@ -335,7 +335,7 @@ class TestScheduling(ServiceHarness):
         self.assertIn("hot", report.deferred)
 
     def test_lease_sweep_refreshes_without_a_signal(self) -> None:
-        self.store.watches = [lease("o/r#1", 120), lease("o/r#1", 900, "inflight")]
+        self.store.watches = [lease("o/r#1", 120), lease("o/r#1", 900, "watchdog")]
         svc = self.make()
         self.assertEqual(svc.run_once(T0).swept, ["o/r#1"])
         self.assertEqual(svc.run_once(T0 + 300).swept, [])
@@ -1189,6 +1189,25 @@ class TestManagedGitAndScopedChild(ServiceHarness):
         self.assertTrue(r4.scoped_child_spawned)
         self.assertEqual(len(self.children), 2)
         self.assertEqual(svc._pending_index, set())
+
+
+class TestWorkflowApprovalRefresh(ServiceHarness):
+    def test_explicit_refresh_request_forces_workflow_approval_recheck(self) -> None:
+        calls: list[tuple[list[str], bool]] = []
+
+        def fake_refresh(
+            keys: list[str], *, force_workflow_approvals: bool = False
+        ) -> list[str]:
+            calls.append((list(keys), force_workflow_approvals))
+            return []
+
+        self.hot.refresh_hot = fake_refresh  # type: ignore[method-assign]
+        self.store.requests.append("octo-org/widgets#12")
+        self.signals.events.append(Dirty(hot={"octo-org/widgets#13"}))
+        svc = self.make()
+        svc.run_once(T0)
+        self.assertIn((["octo-org/widgets#12"], True), calls)
+        self.assertIn((["octo-org/widgets#13"], False), calls)
 
 
 if __name__ == "__main__":

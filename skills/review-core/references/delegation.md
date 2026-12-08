@@ -12,7 +12,7 @@ Select the highest available tier from this hierarchy:
    - Spawn `<prefix>a` (plus `<prefix>b` under `--panel` and any dedicated `<prefix>f*`) in a single turn via `swarm{action: "add", workspace: "inherit", ...}`. Never add a `monitor` worker.
    - State the total reviewer count in chat, include `[Open the Swarm UI](sidecar://swarm/swarm_board/)`, and **end the turn immediately** on the turn that creates the swarm. Do not call `read_board`, `post_message`, or `swarm_wait` on that first creation turn; those tools mount on the next turn when a worker wakes `@coordinator`. (If the swarm already exists from an earlier pass, call `swarm_wait{since: <last_seq>}` after adding or messaging workers.)
 3. **Tier 2a: Claude Code (`Agent` or `Task` tool available, no `swarm`)**:
-   - Spawn 1 `general-purpose` subagent (2 under `--panel`, plus 1 per focus reviewer, all in one turn). Pass `model: "opus"` to the single or lane B reviewer when `--claude` or `--opus` is active.
+   - Spawn 1 `general-purpose` subagent (2 under `--panel`, plus 1 per focus reviewer, all in one turn). Pass `model: "opus"` to the single or lane B reviewer when `--claude` is active.
 4. **Tier 2b: Jetski Child Subagent (`invoke_subagent` available, `swarm` unavailable or non-root)**:
    - Call `invoke_subagent` with `TypeName: "self"`, `Model: "inherit"`, and `enable_subagent_tools: false`, forbidding child subagent spawning in the prompt.
 5. **Tier 3: Restricted Single-Agent or Swarm Worker (no `swarm` / subagent tool, or brief forbids spawning helpers)**:
@@ -22,8 +22,8 @@ Select the highest available tier from this hierarchy:
 
 | Reviewer | Lane / Assignment | Model class (Tier 1 `swarm`) | Present when |
 | :--- | :--- | :--- | :--- |
-| `<prefix>a` | `general`, or `A` under `--panel` | Top-tier Gemini (top-tier third-party with `--claude`/`--opus` in Standard mode) | Every review except `--fast` |
-| `<prefix>b` | `B` | Top-tier Gemini, or top-tier third-party with `--claude`/`--opus` | `--panel`, `--max` |
+| `<prefix>a` | `general`, or `A` under `--panel` | Top-tier Gemini (top-tier third-party with `--claude` in Standard mode) | Every review except `--fast` |
+| `<prefix>b` | `B` | Top-tier Gemini, or top-tier third-party with `--claude` | `--panel`, `--max` |
 | `<prefix>f`, `<prefix>f2`, `<prefix>f3` | `focus:<theme-id>` (one theme each) | Top-tier Gemini | Explicit `--focus <id>` (up to 3), or strong triage match above 400 substantive lines within the depth cap |
 
 Tier 2 role names:
@@ -44,7 +44,7 @@ The roster gives each reviewer a model class, never a model ID. Resolve each cla
 
 Before spawning or waking workers, call `swarm{action: "models", all: true}` once:
 
-- Failover order: top-tier third-party (only with `--claude`/`--opus`) → top-tier Gemini → highest-ranked available top-tier model in a different quota pool → `auto`. Never fail over to a lower tier, and skip any rows that share an exhausted quota pool.
+- Failover order: top-tier third-party (only with `--claude`) → top-tier Gemini → highest-ranked available top-tier model in a different quota pool → `auto`. Never fail over to a lower tier, and skip any rows that share an exhausted quota pool.
 - If the preferred model has zero remaining quota at spawn time, skip all rows sharing that exhausted quota pool, step to the highest-ranked available model in a different quota pool (falling back to `auto`), and report the fallback in chat and in `## Summary`.
 - If a worker hits `RESOURCE_EXHAUSTED` or drops out of quota between passes, skip all rows sharing the exhausted quota pool and switch it in place via `swarm{action: "model", name: "<name>", model: "<fallback>"}` to the highest-ranked available model in a different quota pool (falling back to `auto`).
 - Focus reviewers always run on top-tier Gemini (failing over to `auto`) to protect third-party quota.

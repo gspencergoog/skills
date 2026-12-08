@@ -559,6 +559,89 @@ class TestNormalize(unittest.TestCase):
         self.assertEqual(snap.author_last_comment_at, "2026-10-27T20:10:00Z")
         self.assertEqual(snap.discussion_watermark, "IC_prose:2026-10-27T20:10:00Z")
 
+    def test_normalize_pr_extracts_pending_workflow_approvals_from_check_suites(self) -> None:
+        from models import PendingWorkflowRun
+
+        payload = json.loads(load_fixture("pr_open_ci_running.json"))
+        base_raw = payload["data"]["pr0"]["pullRequest"]
+        commit = base_raw["commits"]["nodes"][0]["commit"]
+        suites = {
+            "nodes": [
+                {
+                    "conclusion": "ACTION_REQUIRED",
+                    "app": {"slug": "github-actions"},
+                    "workflowRun": {
+                        "databaseId": 902,
+                        "event": "pull_request",
+                        "url": "https://github.com/acme/widget/actions/runs/902",
+                        "workflow": {"name": "Web CI"},
+                    },
+                },
+                {
+                    "conclusion": "ACTION_REQUIRED",
+                    "app": {"slug": "google-cla"},
+                    "workflowRun": None,
+                },
+                {
+                    "conclusion": "STARTUP_FAILURE",
+                    "app": {"slug": "github-actions"},
+                    "workflowRun": {
+                        "databaseId": 903,
+                        "event": "pull_request",
+                        "url": "https://github.com/acme/widget/actions/runs/903",
+                        "workflow": {"name": "Broken"},
+                    },
+                },
+                {
+                    "conclusion": "ACTION_REQUIRED",
+                    "app": {"slug": "github-actions"},
+                    "workflowRun": {
+                        "databaseId": 901,
+                        "event": "pull_request",
+                        "url": "https://github.com/acme/widget/actions/runs/901",
+                        "workflow": {"name": "Lint"},
+                    },
+                },
+            ]
+        }
+        fork_blocked = {
+            **base_raw,
+            "isDraft": False,
+            "isCrossRepository": True,
+            "mergeStateStatus": "BLOCKED",
+            "commits": {"nodes": [{"commit": {**commit, "checkSuites": suites}}]},
+        }
+        snap = normalize_pr(fork_blocked, viewer="bob")
+        self.assertEqual(snap.pending_workflow_approvals, 2)
+        self.assertEqual(
+            snap.pending_workflow_runs,
+            [
+                PendingWorkflowRun(
+                    id=901,
+                    name="Lint",
+                    url="https://github.com/acme/widget/actions/runs/901",
+                    event="pull_request",
+                ),
+                PendingWorkflowRun(
+                    id=902,
+                    name="Web CI",
+                    url="https://github.com/acme/widget/actions/runs/902",
+                    event="pull_request",
+                ),
+            ],
+        )
+
+        # Non-fork, draft, and CLEAN fork PRs leave pending_workflow_approvals as None.
+        for label, overrides in (
+            ("non_fork", {"isCrossRepository": False}),
+            ("draft", {"isDraft": True}),
+            ("clean", {"mergeStateStatus": "CLEAN"}),
+        ):
+            with self.subTest(case=label):
+                other = normalize_pr({**fork_blocked, **overrides}, viewer="bob")
+                self.assertIsNone(other.pending_workflow_approvals)
+                self.assertEqual(other.pending_workflow_runs, [])
+
 
 if __name__ == "__main__":
     unittest.main()

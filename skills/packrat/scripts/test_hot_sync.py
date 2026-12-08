@@ -16,14 +16,17 @@ from db_store import PackratStore
 from gh_transport import BudgetDeferred, GhApiError
 from hot_sync import (
     HotRefresher,
+    build_check_suites_batch_query,
+    build_check_suites_page_query,
     build_contexts_page_query,
     build_hot_query,
     build_node_id_query,
     build_threads_page_query,
     parse_hot_node,
+    parse_pending_workflow_runs,
     parse_thread,
 )
-from models import LatestReviewRecord, ReviewRequestRecord
+from models import LatestReviewRecord, PendingWorkflowRunRecord, ReviewRequestRecord
 from rate_budget import Priority
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -670,6 +673,336 @@ class TestHotRefresher(unittest.TestCase):
             KEY7,
         )
         self.assertEqual(build_row, [("FAILURE",)])
+
+    def test_pending_workflow_approvals_gating_caching_and_invalidation(self) -> None:
+        suite_responses: dict[str, dict[str, Any]] = {}
+        page_responses: dict[tuple[str, str], dict[str, Any]] = {}
+
+        def _make_suite(
+            run_id: int,
+            name: str,
+            *,
+            conclusion: str = "ACTION_REQUIRED",
+            slug: str = "github-actions",
+            event: str = "pull_request",
+        ) -> dict[str, Any]:
+            return {
+                "status": "COMPLETED",
+                "conclusion": conclusion,
+                "app": {"slug": slug},
+                "workflowRun": {
+                    "databaseId": run_id,
+                    "event": event,
+                    "url": f"https://github.com/octo-org/widgets/actions/runs/{run_id}",
+                    "workflow": {"name": name},
+                },
+            }
+
+        orig_graphql = self.transport.graphql
+
+        def suite_graphql(
+            query: str, variables: dict[str, Any], *, worker: str, priority: Priority
+        ) -> dict[str, Any]:
+            if "checkSuites(first:" in query:
+                self.transport.queries.append(query)
+                self.transport.calls.append((worker, priority))
+                page_match = re.search(
+                    r'node\(id: "([^"]+)"\).*?after: "([^"]+)"', query, re.S
+                )
+                if page_match:
+                    nid, cursor = page_match.groups()
+                    return {"data": {"node": copy.deepcopy(page_responses[(nid, cursor)])}}
+                data: dict[str, Any] = {}
+                for alias, nid in re.findall(r'(cs\d+): node\(id: "([^"]+)"\)', query):
+                    data[alias] = copy.deepcopy(suite_responses.get(nid))
+                return {"data": data}
+            return orig_graphql(query, variables, worker=worker, priority=priority)
+
+        self.transport.graphql = suite_graphql  # type: ignore[method-assign]
+
+        def _suite_queries() -> list[str]:
+            return [q for q in self.transport.queries if "checkSuites(first:" in q]
+
+        # Non-fork blocked PR (#7) and draft fork PR (#9) must make zero checkSuites calls.
+        self.hot.refresh_hot([KEY7, KEY9])
+        self.assertEqual(_suite_queries(), [])
+        self.assertEqual(
+            self._rows(
+                "SELECT item_key, pending_workflow_approvals, pending_workflow_runs_json "
+                "FROM v_pr_live ORDER BY item_key"
+            ),
+            [(KEY7, None, None), (KEY9, None, None)],
+        )
+
+        # Ready-for-review fork PR with CLEAN mergeStateStatus also makes zero calls.
+        clean_fork = copy.deepcopy(_fixture("hot_nodes_batch.json"))
+        pr9 = clean_fork["data"]["pr1"]
+        pr9["isDraft"] = False
+        pr9["mergeStateStatus"] = "CLEAN"
+        pr9["updatedAt"] = "2026-11-03T11:05:00Z"
+        pr9["reviewThreads"]["pageInfo"]["hasNextPage"] = False
+        pr9["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["pageInfo"][
+            "hasNextPage"
+        ] = False
+        self.transport.batch = clean_fork
+        self.hot.refresh_hot([KEY9])
+        self.assertEqual(_suite_queries(), [])
+        self.assertEqual(
+            self._rows(
+                "SELECT pending_workflow_approvals FROM v_pr_live WHERE item_key = ?",
+                KEY9,
+            ),
+            [(None,)],
+        )
+
+        # Blocked fork PR triggers a batched checkSuites query, follows pagination,
+        # filters out non-Actions apps and non-ACTION_REQUIRED suites, and stores sorted JSON.
+        blocked_fork = copy.deepcopy(clean_fork)
+        blocked_fork["data"]["pr1"]["mergeStateStatus"] = "BLOCKED"
+        blocked_fork["data"]["pr1"]["updatedAt"] = "2026-11-03T11:10:00Z"
+        suite_responses["PR_kwDOA9"] = {
+            "commits": {
+                "nodes": [
+                    {
+                        "commit": {
+                            "oid": "bbb222",
+                            "checkSuites": {
+                                "pageInfo": {"hasNextPage": True, "endCursor": "CS_P1"},
+                                "nodes": [
+                                    _make_suite(200, "Web CI"),
+                                    _make_suite(201, "CLA", slug="google-cla"),
+                                    _make_suite(202, "Scan", conclusion="SUCCESS"),
+                                    _make_suite(203, "Broken", conclusion="STARTUP_FAILURE"),
+                                    {
+                                        "status": "COMPLETED",
+                                        "conclusion": "ACTION_REQUIRED",
+                                        "app": {"slug": "github-actions"},
+                                        "workflowRun": None,
+                                    },
+                                ],
+                            },
+                        }
+                    }
+                ]
+            }
+        }
+        page_responses[("PR_kwDOA9", "CS_P1")] = {
+            "commits": {
+                "nodes": [
+                    {
+                        "commit": {
+                            "oid": "bbb222",
+                            "checkSuites": {
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": [_make_suite(100, "Docs CI")],
+                            },
+                        }
+                    }
+                ]
+            }
+        }
+        self.transport.batch = blocked_fork
+        self.transport.queries.clear()
+        self.assertEqual(self.hot.refresh_hot([KEY7, KEY9]), [KEY9])
+        self.assertEqual(len(_suite_queries()), 2)  # initial batch + 1 follow-up page
+        self.assertNotIn("PR_kwDOA7", _suite_queries()[0])
+        count, raw_json = self._rows(
+            "SELECT pending_workflow_approvals, pending_workflow_runs_json "
+            "FROM v_pr_live WHERE item_key = ?",
+            KEY9,
+        )[0]
+        self.assertEqual(count, 2)
+        self.assertEqual(
+            json.loads(raw_json),
+            [
+                {
+                    "id": 100,
+                    "name": "Docs CI",
+                    "url": "https://github.com/octo-org/widgets/actions/runs/100",
+                    "event": "pull_request",
+                },
+                {
+                    "id": 200,
+                    "name": "Web CI",
+                    "url": "https://github.com/octo-org/widgets/actions/runs/200",
+                    "event": "pull_request",
+                },
+            ],
+        )
+
+        # Unchanged sweep on the same head_sha uses the cache (zero checkSuites calls).
+        self.transport.queries.clear()
+        self.assertEqual(self.hot.refresh_hot([KEY9]), [])
+        self.assertEqual(_suite_queries(), [])
+
+        # Explicit packrat refresh (force_workflow_approvals=True) re-queries on same head.
+        suite_responses["PR_kwDOA9"] = {
+            "commits": {
+                "nodes": [
+                    {
+                        "commit": {
+                            "oid": "bbb222",
+                            "checkSuites": {
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": [_make_suite(200, "Web CI")],
+                            },
+                        }
+                    }
+                ]
+            }
+        }
+        self.transport.queries.clear()
+        self.assertEqual(
+            self.hot.refresh_hot([KEY9], force_workflow_approvals=True), [KEY9]
+        )
+        self.assertEqual(len(_suite_queries()), 1)
+        self.assertEqual(
+            self._rows(
+                "SELECT pending_workflow_approvals FROM v_pr_live WHERE item_key = ?",
+                KEY9,
+            ),
+            [(1,)],
+        )
+
+        # Mismatched commit OID in checkSuites response is ignored safely.
+        suite_responses["PR_kwDOA9"]["commits"]["nodes"][0]["commit"]["oid"] = "stale999"
+        self.assertEqual(
+            self.hot.refresh_hot([KEY9], force_workflow_approvals=True), []
+        )
+        self.assertEqual(
+            self._rows(
+                "SELECT pending_workflow_approvals FROM v_pr_live WHERE item_key = ?",
+                KEY9,
+            ),
+            [(1,)],
+        )
+
+        # Transition from BLOCKED (pending > 0) to CLEAN triggers one re-check -> 0;
+        # next CLEAN sweep makes zero extra calls.
+        cleaned = copy.deepcopy(blocked_fork)
+        cleaned["data"]["pr1"]["mergeStateStatus"] = "CLEAN"
+        cleaned["data"]["pr1"]["updatedAt"] = "2026-11-03T11:15:00Z"
+        suite_responses["PR_kwDOA9"] = {
+            "commits": {
+                "nodes": [
+                    {
+                        "commit": {
+                            "oid": "bbb222",
+                            "checkSuites": {
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": [_make_suite(200, "Web CI", conclusion="SUCCESS")],
+                            },
+                        }
+                    }
+                ]
+            }
+        }
+        self.transport.batch = cleaned
+        self.transport.queries.clear()
+        self.assertEqual(self.hot.refresh_hot([KEY9]), [KEY9])
+        self.assertEqual(len(_suite_queries()), 1)
+        self.assertEqual(
+            self._rows(
+                "SELECT pending_workflow_approvals, pending_workflow_runs_json "
+                "FROM v_pr_live WHERE item_key = ?",
+                KEY9,
+            ),
+            [(0, "[]")],
+        )
+        self.transport.queries.clear()
+        self.assertEqual(self.hot.refresh_hot([KEY9]), [])
+        self.assertEqual(_suite_queries(), [])
+
+        # New head_sha on DIRTY fork PR invalidates cache and re-queries.
+        new_head = copy.deepcopy(blocked_fork)
+        new_head["data"]["pr1"]["mergeStateStatus"] = "DIRTY"
+        new_head["data"]["pr1"]["headRefOid"] = "ddd444"
+        new_head["data"]["pr1"]["updatedAt"] = "2026-11-03T11:20:00Z"
+        new_head["data"]["pr1"]["commits"]["nodes"][0]["commit"]["oid"] = "ddd444"
+        suite_responses["PR_kwDOA9"] = {
+            "commits": {
+                "nodes": [
+                    {
+                        "commit": {
+                            "oid": "ddd444",
+                            "checkSuites": {
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": [_make_suite(300, "Mobile CI")],
+                            },
+                        }
+                    }
+                ]
+            }
+        }
+        self.transport.batch = new_head
+        self.transport.queries.clear()
+        self.assertEqual(self.hot.refresh_hot([KEY9]), [KEY9])
+        self.assertEqual(len(_suite_queries()), 1)
+        self.assertEqual(
+            self._rows(
+                "SELECT pending_workflow_approvals FROM v_pr_live WHERE item_key = ?",
+                KEY9,
+            ),
+            [(1,)],
+        )
+
+        # Closing the PR clears cached approvals with zero extra API calls.
+        closed = copy.deepcopy(new_head)
+        closed["data"]["pr1"]["state"] = "CLOSED"
+        closed["data"]["pr1"]["updatedAt"] = "2026-11-03T11:25:00Z"
+        self.transport.batch = closed
+        self.transport.queries.clear()
+        self.assertEqual(self.hot.refresh_hot([KEY9]), [KEY9])
+        self.assertEqual(_suite_queries(), [])
+        self.assertEqual(
+            self._rows(
+                "SELECT pending_workflow_approvals, pending_workflow_runs_json "
+                "FROM v_pr_live WHERE item_key = ?",
+                KEY9,
+            ),
+            [(None, None)],
+        )
+
+    def test_check_suites_query_builders_and_parser(self) -> None:
+        with self.assertRaises(ValueError):
+            build_check_suites_batch_query([])
+        q = build_check_suites_batch_query(["PR_a", 'PR_"b"'])
+        self.assertIn('cs0: node(id: "PR_a")', q)
+        self.assertIn('cs1: node(id: "PR_\\"b\\"")', q)
+        pq = build_check_suites_page_query("PR_a", 'CUR"1')
+        self.assertIn('after: "CUR\\"1"', pq)
+        parsed = parse_pending_workflow_runs(
+            {
+                "nodes": [
+                    {
+                        "conclusion": "ACTION_REQUIRED",
+                        "app": {"slug": "github-actions"},
+                        "workflowRun": {
+                            "databaseId": 55,
+                            "event": "pull_request",
+                            "url": "https://github.com/octo-org/widgets/actions/runs/55",
+                            "workflow": {"name": "Lint"},
+                        },
+                    },
+                    {
+                        "conclusion": "ACTION_REQUIRED",
+                        "app": {"slug": "third-party-cla"},
+                        "workflowRun": {"databaseId": 56, "workflow": {"name": "CLA"}},
+                    },
+                ]
+            }
+        )
+        self.assertEqual(
+            parsed,
+            [
+                PendingWorkflowRunRecord(
+                    run_id=55,
+                    name="Lint",
+                    url="https://github.com/octo-org/widgets/actions/runs/55",
+                    event="pull_request",
+                )
+            ],
+        )
 
 
 if __name__ == "__main__":

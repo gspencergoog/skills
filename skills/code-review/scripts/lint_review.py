@@ -735,7 +735,7 @@ def _parse_line_range(line_val: str) -> tuple[int, int]:
 _NESTED_PARENS = r"\((?:[^()\n]|\([^()\n]*\))*\)"
 _FLAG_TOKEN = (
     r"(?:`[^`\n]*`|--[\w-]+|\*\(none\)\*|\(none\)"
-    r"|\b(?i:none|default|standard|fast|panel|max|verify|claude|opus|challenge|api)\b)"
+    r"|\b(?i:none|default|standard|fast|panel|max|verify|claude|challenge|api)\b)"
 )
 _FLAG_ITEM = _FLAG_TOKEN + r"(?:\s*" + _NESTED_PARENS + r")?"
 _SENTENCE_END = r"(?:\.(?=\s|$)|[ \t]*$)"

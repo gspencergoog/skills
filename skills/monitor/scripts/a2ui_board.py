@@ -36,6 +36,7 @@ from models import (
     is_mute_active,
     is_post_review_commit,
     is_pr_merge_ready,
+    needs_ci_approval,
     needs_owner_approval,
     parse_iso_seconds,
     viewer_thread_progress,
@@ -43,7 +44,7 @@ from models import (
 from review_overrides import ReviewOverrides
 
 BASIC_CATALOG = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
-STATUS_CATALOG = "https://a2ui.org/specification/v1_0/catalogs/status/catalog.json"
+STATUS_CATALOG = "https://a2ui.org/specification/v1_0/catalogs/sideshow/catalog.json"
 VALID_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 BOARD_STEPS: list[dict[str, str]] = [
@@ -732,8 +733,9 @@ def lifecycle_step(snap: PrSnapshot) -> int:
         return 0
     if is_pr_merge_ready(snap):
         return 3
-    ci_green = snap.required_summary() == "SUCCESS" or (
-        snap.required_summary() == "NONE" and snap.rollup_state == "SUCCESS"
+    ci_green = not needs_ci_approval(snap) and (
+        snap.required_summary() == "SUCCESS"
+        or (snap.required_summary() == "NONE" and snap.rollup_state == "SUCCESS")
     )
     approved = (
         (
@@ -777,19 +779,29 @@ def _format_eta(eta_s: int | None) -> str:
 
 def _ci_badge(snap: PrSnapshot, eta_s: int | None) -> tuple[str, str]:
     summary = snap.required_summary()
-    if summary != "NONE":
-        if summary == "FAILURE":
-            return "CI failed", "danger"
-        if summary == "PENDING":
-            return f"CI running{_format_eta(eta_s)}", "active"
-        return "CI passed", "success"
-    if snap.rollup_state in ("FAILURE", "ERROR"):
+    if summary == "FAILURE" or (summary == "NONE" and snap.rollup_state in ("FAILURE", "ERROR")):
         return "CI failed", "danger"
-    if snap.rollup_state == "PENDING":
+    if summary == "PENDING" or (summary == "NONE" and snap.rollup_state == "PENDING"):
         return f"CI running{_format_eta(eta_s)}", "active"
-    if snap.rollup_state == "SUCCESS":
+    if needs_ci_approval(snap):
+        return "Needs CI approval", "warning"
+    if summary == "SUCCESS" or snap.rollup_state == "SUCCESS":
         return "CI passed", "success"
     return "No CI", "neutral"
+
+
+def _ci_approval_bullet(snap: PrSnapshot) -> str:
+    if not needs_ci_approval(snap):
+        return ""
+    count = int(snap.pending_workflow_approvals or 0)
+    noun = "workflow" if count == 1 else "workflows"
+    names = [run.name.strip() for run in snap.pending_workflow_runs if run.name.strip()]
+    if not names:
+        return f"{count} {noun} awaiting CI approval"
+    shown = ", ".join(names[:3])
+    extra = len(names) - 3
+    suffix = f", +{extra} more" if extra > 0 else ""
+    return f"{count} {noun} awaiting CI approval ({shown}{suffix})"
 
 
 def _owner_badge(snap: PrSnapshot) -> tuple[str, str]:
@@ -848,6 +860,7 @@ def _detail_bullets(snap: PrSnapshot, pr_events: list[Event]) -> str:
     for check in snap.effective_required_checks():
         if check.is_failed():
             add(f"CI failed ({check.name})")
+    add(_ci_approval_bullet(snap))
     if needs_owner_approval(snap):
         add(f"Needs OWNER approval ({', '.join(snap.code_owner_reviewers)})")
     if not snap.mine and not bullets:
@@ -1479,6 +1492,7 @@ def _review_detail_bullets(
         for check in snap.effective_required_checks()
         if check.is_failed()
     )
+    candidates.append(_ci_approval_bullet(snap))
     result = _dedup_bullets(candidates)
     return result if result else _dedup_bullets([_review_fallback_bullet(snap)])
 

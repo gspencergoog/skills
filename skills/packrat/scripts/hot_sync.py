@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from gh_transport import GhApiError
 from models import (
@@ -22,9 +22,11 @@ from models import (
     LatestReviewRecord,
     OpinionatedReviewRecord,
     PendingDeleteError,
+    PendingWorkflowRunRecord,
     PrLiveRecord,
     ReviewRequestRecord,
     ThreadActivityRecord,
+    canonical_pending_workflow_runs,
     format_item_key,
     parse_item_key,
 )
@@ -32,8 +34,14 @@ from rate_budget import Priority
 
 HOT_BATCH_SIZE = 20
 NODE_ID_BATCH_SIZE = 50
+CHECK_SUITES_PAGE_SIZE = 50
 MAX_EXTRA_PAGES = 10
-"""Safety cap on follow-up pages per PR for review threads or check contexts."""
+"""Safety cap on follow-up pages per PR for review threads, check contexts, or check suites."""
+
+WORKFLOW_APPROVAL_MERGE_STATES: frozenset[str] = frozenset(
+    {"BLOCKED", "UNKNOWN", "BEHIND", "DIRTY"}
+)
+"""Open non-draft fork PR `mergeStateStatus` values eligible for `checkSuites` approval checks."""
 
 HOT_PR_FRAGMENT = """
 fragment HotPrFields on PullRequest {
@@ -217,6 +225,60 @@ def build_contexts_page_query(node_id: str, number: int, after: str) -> str:
   node(id: {json.dumps(node_id)}) {{
     ... on PullRequest {{
       {_contexts_selection(number, after)}
+    }}
+  }}
+}}
+"""
+
+
+def _check_suites_selection(after: str | None = None) -> str:
+    """Returns the head-commit `checkSuites` selection for workflow approval checks."""
+    after_arg = f", after: {json.dumps(after)}" if after else ""
+    return f"""commits(last: 1) {{
+        nodes {{
+          commit {{
+            oid
+            checkSuites(first: {CHECK_SUITES_PAGE_SIZE}{after_arg}) {{
+              pageInfo {{ hasNextPage endCursor }}
+              nodes {{
+                status
+                conclusion
+                app {{ slug }}
+                workflowRun {{
+                  databaseId
+                  event
+                  url
+                  workflow {{ name }}
+                }}
+              }}
+            }}
+          }}
+        }}
+      }}"""
+
+
+def build_check_suites_batch_query(node_ids: Sequence[str]) -> str:
+    """Builds a batched GraphQL query fetching head-commit `checkSuites` for `node_ids`."""
+    if not node_ids:
+        raise ValueError("build_check_suites_batch_query requires at least one node_id")
+    blocks = [
+        f"""  cs{i}: node(id: {json.dumps(node_id)}) {{
+    ... on PullRequest {{
+      {_check_suites_selection()}
+    }}
+  }}"""
+        for i, node_id in enumerate(node_ids)
+    ]
+    body = "\n".join(blocks)
+    return f"query {{\n  rateLimit {{ cost remaining resetAt }}\n{body}\n}}\n"
+
+
+def build_check_suites_page_query(node_id: str, after: str) -> str:
+    """Builds a follow-up query for a PR's head-commit `checkSuites` after `after`."""
+    return f"""query {{
+  node(id: {json.dumps(node_id)}) {{
+    ... on PullRequest {{
+      {_check_suites_selection(after)}
     }}
   }}
 }}
@@ -511,6 +573,94 @@ def parse_latest_reviews(conn: Any) -> list[LatestReviewRecord]:
 def _parse_check_contexts(contexts: Any) -> list[CheckRunRecord]:
     """Parses all check-run and status-context nodes from a `contexts` connection."""
     return [c for c in map(parse_check_context, _nodes(contexts)) if c is not None]
+
+
+def _opt_nonempty_str(value: Any) -> str | None:
+    """Returns `value` when it is a non-empty string, otherwise `None`."""
+    return value if isinstance(value, str) and value else None
+
+
+def _parse_pending_workflow_run(suite: Any) -> PendingWorkflowRunRecord | None:
+    """Parses one `checkSuites` node into a pending workflow approval record, if eligible."""
+    if str(suite.get("conclusion") or "").upper() != "ACTION_REQUIRED":
+        return None
+    app_slug = _dict(suite.get("app")).get("slug")
+    if app_slug is not None and str(app_slug) != "github-actions":
+        return None
+    wf_run = _dict(suite.get("workflowRun"))
+    run_id = wf_run.get("databaseId")
+    if not isinstance(run_id, int) or isinstance(run_id, bool):
+        return None
+    return PendingWorkflowRunRecord(
+        run_id=run_id,
+        name=str(_dict(wf_run.get("workflow")).get("name") or ""),
+        url=_opt_nonempty_str(wf_run.get("url")),
+        event=_opt_nonempty_str(wf_run.get("event")),
+    )
+
+
+def parse_pending_workflow_runs(conn: Any) -> list[PendingWorkflowRunRecord]:
+    """Extracts `ACTION_REQUIRED` GitHub Actions workflow runs from a `checkSuites` connection."""
+    found = [r for r in map(_parse_pending_workflow_run, _nodes(conn)) if r is not None]
+    return list(canonical_pending_workflow_runs(found))
+
+
+def _is_workflow_approval_stale(
+    rec: PrLiveRecord,
+    fp: tuple[str | None, str | None, str | None, int | None] | None,
+    cached: tuple[str | None, str | None, int | None] | None,
+) -> bool:
+    """Returns True when cached workflow approvals should be re-fetched for `rec`."""
+    if fp is None:
+        return True
+    if (rec.updated_at, rec.head_sha, rec.rollup_state, rec.rollup_total) != fp:
+        return True
+    return cached is not None and cached[1] not in WORKFLOW_APPROVAL_MERGE_STATES
+
+
+def _workflow_approval_action(
+    rec: PrLiveRecord,
+    fp: tuple[str | None, str | None, str | None, int | None] | None,
+    cached: tuple[str | None, str | None, int | None] | None,
+    *,
+    checks_changed: bool,
+    force: bool,
+) -> Literal["skip", "clear", "fetch"]:
+    """Decides whether `rec` should skip, clear, or fetch `checkSuites` workflow approvals."""
+    if not rec.head_sha or not rec.node_id:
+        return "skip"
+    prev_pending = cached[2] if (cached is not None and cached[0] == rec.head_sha) else None
+    if rec.state != "OPEN" or rec.is_cross_repository is not True or rec.is_draft:
+        return "clear" if prev_pending is not None else "skip"
+    if rec.merge_state_status not in WORKFLOW_APPROVAL_MERGE_STATES:
+        return "fetch" if (prev_pending is not None and prev_pending > 0) else "skip"
+    if force or prev_pending is None or checks_changed:
+        return "fetch"
+    return "fetch" if _is_workflow_approval_stale(rec, fp, cached) else "skip"
+
+
+def _queue_workflow_approval(
+    canon_key: str,
+    rec: PrLiveRecord,
+    fp: tuple[str | None, str | None, str | None, int | None] | None,
+    approval_cache: Mapping[str, tuple[str | None, str | None, int | None]] | None,
+    to_clear: list[tuple[str, PrLiveRecord]] | None,
+    to_fetch: list[tuple[str, PrLiveRecord]] | None,
+    *,
+    checks_changed: bool,
+    force: bool,
+) -> None:
+    """Appends `(canon_key, rec)` to `to_clear` or `to_fetch` when workflow approval work is due."""
+    if to_clear is None or to_fetch is None:
+        return
+    cached = approval_cache.get(canon_key) if approval_cache else None
+    action = _workflow_approval_action(
+        rec, fp, cached, checks_changed=checks_changed, force=force
+    )
+    if action == "clear":
+        to_clear.append((canon_key, rec))
+    elif action == "fetch":
+        to_fetch.append((canon_key, rec))
 
 
 def parse_hot_node(repo_id: int, node: dict[str, Any]) -> HotPrSnapshot:
@@ -895,6 +1045,125 @@ class HotRefresher:
             )
         return canon_key if changed else None
 
+    def _extra_check_suites(
+        self,
+        node_id: str,
+        head_sha: str,
+        after: str | None,
+        *,
+        transport: GraphqlTransport | None = None,
+    ) -> tuple[list[PendingWorkflowRunRecord], bool, bool]:
+        """Fetches follow-up `checkSuites` pages; returns `(runs, truncated, oid_mismatch)`."""
+        out: list[PendingWorkflowRunRecord] = []
+        pages = 0
+        while after and pages < MAX_EXTRA_PAGES:
+            node = _dict(
+                self._query(
+                    build_check_suites_page_query(node_id, after),
+                    transport=transport,
+                ).get("node")
+            )
+            commit = _head_commit(node)
+            suite_oid = commit.get("oid")
+            if isinstance(suite_oid, str) and suite_oid and suite_oid != head_sha:
+                return [], False, True
+            conn = _dict(commit.get("checkSuites"))
+            out.extend(parse_pending_workflow_runs(conn))
+            after = _page_info(conn)
+            pages += 1
+        return out, bool(after), False
+
+    def _fetch_check_suites_chunk(
+        self,
+        items: Sequence[tuple[str, PrLiveRecord]],
+        *,
+        transport: GraphqlTransport | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Runs a batched `checkSuites` query, splitting recursively on transient errors."""
+        node_ids = [str(rec.node_id) for _, rec in items]
+        try:
+            data = self._query(
+                build_check_suites_batch_query(node_ids), transport=transport
+            )
+        except GhApiError as exc:
+            if len(items) <= 1 or exc.status in (401, 403):
+                raise
+            mid = len(items) // 2
+            left = self._fetch_check_suites_chunk(items[:mid], transport=transport)
+            right = self._fetch_check_suites_chunk(items[mid:], transport=transport)
+            return {**left, **right}
+        out: dict[str, dict[str, Any]] = {}
+        for i, (canon_key, _rec) in enumerate(items):
+            node = data.get(f"cs{i}")
+            if isinstance(node, dict):
+                out[canon_key] = node
+        return out
+
+    def _resolve_workflow_approval_runs(
+        self,
+        rec: PrLiveRecord,
+        node: dict[str, Any] | None,
+        *,
+        transport: GraphqlTransport | None = None,
+    ) -> list[PendingWorkflowRunRecord] | None:
+        """Collects canonical pending workflow runs for one PR node, or `None` to skip writing."""
+        if node is None or not rec.head_sha or not rec.node_id:
+            return None
+        commit = _head_commit(node)
+        suite_oid = commit.get("oid")
+        if isinstance(suite_oid, str) and suite_oid and suite_oid != rec.head_sha:
+            return None
+        conn = commit.get("checkSuites")
+        if not isinstance(conn, dict):
+            return None
+        runs = parse_pending_workflow_runs(conn)
+        extra, truncated, oid_mismatch = self._extra_check_suites(
+            rec.node_id, rec.head_sha, _page_info(conn), transport=transport
+        )
+        if oid_mismatch:
+            return None
+        all_runs = list(canonical_pending_workflow_runs([*runs, *extra]))
+        if truncated and not all_runs:
+            return None
+        return all_runs
+
+    @staticmethod
+    def _record_approval_write(
+        set_fn: Any,
+        canon_key: str,
+        rec: PrLiveRecord,
+        runs: Sequence[PendingWorkflowRunRecord] | None,
+        changed: list[str],
+    ) -> None:
+        """Persists workflow approval state for `rec` and records `canon_key` when it changed."""
+        if rec.head_sha and set_fn(rec.repo_id, rec.number, rec.head_sha, runs):
+            if canon_key not in changed:
+                changed.append(canon_key)
+
+    def _apply_workflow_approvals(
+        self,
+        to_clear: Sequence[tuple[str, PrLiveRecord]],
+        to_fetch: Sequence[tuple[str, PrLiveRecord]],
+        changed: list[str],
+        *,
+        transport: GraphqlTransport | None = None,
+    ) -> None:
+        """Clears stale workflow-approval rows and fetches `checkSuites` for gated fork PRs."""
+        set_fn = getattr(self.store, "set_pending_workflow_approvals", None)
+        if set_fn is None:
+            return
+        for canon_key, rec in to_clear:
+            self._record_approval_write(set_fn, canon_key, rec, None, changed)
+        if not to_fetch:
+            return
+        nodes_by_key = self._fetch_check_suites_chunk(to_fetch, transport=transport)
+        for canon_key, rec in to_fetch:
+            all_runs = self._resolve_workflow_approval_runs(
+                rec, nodes_by_key.get(canon_key), transport=transport
+            )
+            if all_runs is not None:
+                self._record_approval_write(set_fn, canon_key, rec, all_runs, changed)
+
     def _apply_node(
         self,
         node: dict[str, Any],
@@ -904,6 +1173,11 @@ class HotRefresher:
             str, tuple[str | None, str | None, str | None, int | None]
         ]
         | None = None,
+        approval_cache: Mapping[str, tuple[str | None, str | None, int | None]]
+        | None = None,
+        to_clear: list[tuple[str, PrLiveRecord]] | None = None,
+        to_fetch: list[tuple[str, PrLiveRecord]] | None = None,
+        force_workflow_approvals: bool = False,
         unchanged_keys: list[str] | None = None,
         repo_cache: dict[str, Any] | None = None,
         transport: GraphqlTransport | None = None,
@@ -929,14 +1203,26 @@ class HotRefresher:
             and unchanged_keys is not None
             and (rec.updated_at, rec.head_sha) == (fp[0], fp[1])
         ):
-            return self._apply_rollup_only(
+            result_key = self._apply_rollup_only(
                 rec, node, fp, canon_key, unchanged_keys, transport=transport
             )
-        snap = parse_hot_node(repo.repo_id, node)
-        self._complete(snap, node, transport=transport)
-        if not self._write(snap):
-            return None
-        return canon_key
+            checks_changed = result_key is not None
+        else:
+            snap = parse_hot_node(repo.repo_id, node)
+            self._complete(snap, node, transport=transport)
+            result_key = canon_key if self._write(snap) else None
+            checks_changed = False
+        _queue_workflow_approval(
+            canon_key,
+            rec,
+            fp,
+            approval_cache,
+            to_clear,
+            to_fetch,
+            checks_changed=checks_changed,
+            force=force_workflow_approvals,
+        )
+        return result_key
 
     def _split_refresh_batch(
         self,
@@ -944,14 +1230,23 @@ class HotRefresher:
         requested_keys: Sequence[str] | None,
         *,
         transport: GraphqlTransport | None = None,
+        force_workflow_approvals: bool = False,
     ) -> list[str]:
         """Splits a failed batch in half and refreshes each sub-batch."""
         mid = len(targets) // 2
         left_keys = requested_keys[:mid] if requested_keys is not None else None
         right_keys = requested_keys[mid:] if requested_keys is not None else None
         return self._refresh_batch(
-            targets[:mid], left_keys, transport=transport
-        ) + self._refresh_batch(targets[mid:], right_keys, transport=transport)
+            targets[:mid],
+            left_keys,
+            transport=transport,
+            force_workflow_approvals=force_workflow_approvals,
+        ) + self._refresh_batch(
+            targets[mid:],
+            right_keys,
+            transport=transport,
+            force_workflow_approvals=force_workflow_approvals,
+        )
 
     def _batch_fingerprints(
         self, requested_keys: Sequence[str] | None
@@ -961,6 +1256,15 @@ class HotRefresher:
             return {}
         get_fp = getattr(self.store, "get_live_pr_fingerprints", None)
         return get_fp(requested_keys) if get_fp is not None else {}
+
+    def _batch_workflow_approval_cache(
+        self, requested_keys: Sequence[str] | None
+    ) -> dict[str, tuple[str | None, str | None, int | None]]:
+        """Returns cached workflow-approval state for `requested_keys` when supported."""
+        if not requested_keys:
+            return {}
+        get_cache = getattr(self.store, "get_workflow_approval_cache", None)
+        return get_cache(requested_keys) if get_cache is not None else {}
 
     def _touch_unchanged(self, unchanged_keys: Sequence[str]) -> None:
         """Stamps `live_fetched_at` for PRs whose live payload did not change."""
@@ -976,6 +1280,7 @@ class HotRefresher:
         requested_keys: Sequence[str] | None = None,
         *,
         transport: GraphqlTransport | None = None,
+        force_workflow_approvals: bool = False,
     ) -> list[str]:
         """Refreshes one batch of `(node_id, number)` targets, splitting on transient errors."""
         try:
@@ -984,10 +1289,16 @@ class HotRefresher:
             if len(targets) <= 1 or exc.status in (401, 403):
                 raise
             return self._split_refresh_batch(
-                targets, requested_keys, transport=transport
+                targets,
+                requested_keys,
+                transport=transport,
+                force_workflow_approvals=force_workflow_approvals,
             )
         fingerprints = self._batch_fingerprints(requested_keys)
+        approval_cache = self._batch_workflow_approval_cache(requested_keys)
         unchanged_keys: list[str] = []
+        to_clear: list[tuple[str, PrLiveRecord]] = []
+        to_fetch: list[tuple[str, PrLiveRecord]] = []
         repo_cache: dict[str, Any] = {}
         changed: list[str] = []
         for i in range(len(targets)):
@@ -1003,12 +1314,19 @@ class HotRefresher:
                 node,
                 req_key,
                 fingerprints=fingerprints,
+                approval_cache=approval_cache,
+                to_clear=to_clear,
+                to_fetch=to_fetch,
+                force_workflow_approvals=force_workflow_approvals,
                 unchanged_keys=unchanged_keys,
                 repo_cache=repo_cache,
                 transport=transport,
             )
             if key:
                 changed.append(key)
+        self._apply_workflow_approvals(
+            to_clear, to_fetch, changed, transport=transport
+        )
         self._touch_unchanged(unchanged_keys)
         return changed
 
@@ -1017,6 +1335,7 @@ class HotRefresher:
         keys: Sequence[str],
         *,
         transport: GraphqlTransport | None = None,
+        force_workflow_approvals: bool = False,
     ) -> list[str]:
         """Refreshes the PRs in `keys` and returns the item keys whose stored data changed.
 
@@ -1036,6 +1355,7 @@ class HotRefresher:
                     targets[start:end],
                     resolved_keys[start:end],
                     transport=transport,
+                    force_workflow_approvals=force_workflow_approvals,
                 )
             )
         return changed

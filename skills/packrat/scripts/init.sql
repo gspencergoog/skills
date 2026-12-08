@@ -384,7 +384,9 @@ SELECT
   p.live_fetched_at,
   ro.state AS rollup_state,
   ro.total AS rollup_total,
-  ro.fetched_at AS rollup_fetched_at
+  ro.fetched_at AS rollup_fetched_at,
+  ro.pending_workflow_approvals AS pending_workflow_approvals,
+  ro.pending_workflow_runs_json AS pending_workflow_runs_json
 FROM kb.pull_requests p
 JOIN kb.repos r ON r.repo_id = p.repo_id
 LEFT JOIN kb.pr_rollup ro

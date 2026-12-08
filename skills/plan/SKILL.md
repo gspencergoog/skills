@@ -102,10 +102,14 @@ Draft the plan according to the chosen template and write it using `write_file` 
   - `- [ ] [MODIFY] [basename](file:///absolute/path/to/file)`
   - `- [ ] [DELETE] [basename](file:///absolute/path/to/file)`
 - Describe concrete function signatures, methods, error handling, and parameters rather than placeholders, following the **Proportion Rule**: include exact function signatures (names, parameter types, return types), spec constants or schema keys, and concrete test names with key assertions, and omit full function bodies unless an algorithm or exact copy is underdetermined by the signature and tests.
-- Follow the **PR Split Rule** when filling `### PRs` or `### Commits` on multi-wave plans:
-  - Separate schema, proto, or config precursors and mechanical refactors from behavioral changes.
+- Follow the **PR Split Rule** when filling `### PRs` or `### Commits` on multi-wave plans. Evaluate what should consolidate into one reviewable PR instead of mapping 1:1 to design phases, waves, or parallel execution tracks:
+  - Parallel `/swarm` tracks isolate file writes during execution; they do not require separate PRs. Multiple tracks and waves can merge into one PR branch at wave barriers.
+  - Consolidate small related consumer updates, tightly coupled helpers, or encrypted and data files that review better together into a single PR.
+  - Separate schema, proto, or config precursors and mechanical refactors from behavioral changes when those precursors have standalone review value.
   - Keep production code and its unit tests in the same PR or commit.
-  - Split two units only when a reviewer could reject one while approving the other, and every intermediate PR compiles and passes tests.
+  - Split two units only when reviewer boundaries (different owners or independent approval) or independent revertibility outweigh extra CI and stack overhead. Every intermediate PR must compile and pass tests.
+  - Use comma-separated wave IDs in the `Wave` column when a PR spans multiple waves (for example `1, 2, 3 (2A, 2B)` or `2 (2B, 2C)`) so `plan_surfaces.py` maps wave completion cleanly.
+  - Add one short sentence below the table explaining why waves or tracks are grouped or split.
 - For bug fixes and refactors, open `## Design` with one sentence answering whether this is the right architectural layer to fix the problem rather than patching a symptom downstream. Under `## Verification Plan` (`### Edge Cases`), apply the **Review Focus** rule: list the 3 to 5 implied failure modes most likely to bite a user that the prompt did not state explicitly, and assign each one to a specific wave or track test.
 - Include a Mermaid architecture or wave-DAG diagram following [mermaid-diagrams](../mermaid-diagrams/SKILL.md) for multi-component or multi-wave workflows.
 - Enforce function maintainability budgets ($\le 15$ per [cognitive-complexity](../cognitive-complexity/SKILL.md)).
@@ -114,7 +118,7 @@ Draft the plan according to the chosen template and write it using `write_file` 
 - End every sequential wave and parallel track with a runnable verification command (`**Wave 1 Verification**:` or `**Track 2A Verification**:`) and a wave-barrier gate. Parallel track verification commands must be **file-scoped** to the track's owned files (never directory-wide linters such as `ruff check .` or `eslint .`, or bare `pytest`, which can fail on unrelated files outside track ownership).
 - When parallel tracks use `/swarm` with `workspace: "share"`, follow four handoff rules:
   1. Commit (or merge to the base branch) Wave 1 before spawning Wave 2 `workspace: "share"` workers, and state that commit handoff in Wave 1.
-  2. Include an explicit merge-back step in the `[Parallel]` wave barrier before the next sequential wave starts.
+  2. Include an explicit merge-back step in the `[Parallel]` wave barrier (into the base or shared PR branch) before the next sequential wave starts.
   3. Remember that `workspace: "share"` isolates only the primary workspace repository; use dedicated git worktrees or a sequential wave for tracks touching a second repo.
   4. In repositories with untracked local environments (`node_modules`, `.venv`), note the worktree bootstrap step (`yarn install`, `uv sync`) or shared environment path in track verification setup.
 
@@ -176,7 +180,7 @@ To prevent confirmation bias from the drafting steps, run this review whenever `
 
 1. Execute the approved waves using the orchestrator specified in the plan's `Execution Strategy` table:
    - When `/swarm` is specified for a parallel wave, commit (or merge to the base branch) Wave 1 before spawning `workspace: "share"` (or `"branch"`) workers via `swarm(action="add")`. Pick concrete worker models from your environment's model selector or model list rather than passing `"auto"` or hardcoding model IDs.
-   - At the parallel wave barrier, run the barrier gate and merge parallel track branches back into the base branch before starting Wave 3 (or the next sequential wave).
+   - At the parallel wave barrier, run the barrier gate and merge parallel track branches back into the base (or shared PR) branch before starting Wave 3 (or the next sequential wave).
    - Do not downgrade parallel waves to sequential execution or ad-hoc `invoke_subagent` calls due to quota concerns. Swarm manages quota by distributing models across buckets and supports model failover at runtime via `swarm(action="model")`.
 2. Drive a `progress_board` pane with one item per wave and track using `python3 <skill-dir>/scripts/plan_surfaces.py progress <plan.md>` for the initial render (`replace: true`), then pass `--running`, `--done`, `--failed`, and `--delta` for data-only updates at each wave barrier (see [post_plan_ui.md](references/post_plan_ui.md#24-wave-progress-template-progress_board)). Without `render_sideshow`, post one status line per wave barrier and tick the plan's checkboxes.
 3. After the last wave, render the landing `confirm_gate` using [post_plan_ui.md](references/post_plan_ui.md#25-landing-gate-template-confirm_gate) (or its fallback question when `render_sideshow` is unavailable) before creating pull requests, pushing remote branches, or landing multi-PR stacks. Skip the gate when an approved single-branch plan commits directly to the local branch per repository rules (for example `AGENTS.md`).
@@ -187,7 +191,7 @@ ______________________________________________________________________
 
 - Use [design](../design/SKILL.md) to explore candidate architectures, weigh tradeoffs interactively, and converge on a single-direction design spec before running `plan`.
 - Use [design-review](../design-review/SKILL.md) to audit a design specification, RFC, or existing module architecture for boundary, tradeoff, and failure-mode gaps before planning.
-- Use [grill-me](../grill-me/SKILL.md) and the `sideshow` skill when requirements are underspecified or wave ordering needs interactive alignment (`wave_sequencer`, `decision_batch`, `assumption_ledger`).
+- Use [grill-me](../grill-me/SKILL.md) and the `sideshow` skill when requirements are underspecified or wave ordering needs interactive alignment (`sections[]` with `wave_dag`, `decision_batch`, `assumption_ledger`).
 - Use [duckdb](../duckdb/SKILL.md), [packrat](../packrat/SKILL.md), [context-indexer](../context-indexer/SKILL.md), and [sem-semantic-info](../sem-semantic-info/SKILL.md) in Step 2 to query specs, repo history, diffs, and symbol blast radius with low token cost.
 - Use [canonical_api_design.md](../review-core/references/canonical_api_design.md) and [cognitive-complexity](../cognitive-complexity/SKILL.md) to check API signatures and function complexity budgets ($\le 15$) in the design.
 - Use `swarm`, `run-workflow`, [ship-it](../ship-it/SKILL.md), and [commit-changes](../commit-changes/SKILL.md) to execute, test, and land the approved waves after the user clicks **"Proceed"**.

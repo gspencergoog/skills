@@ -7,6 +7,7 @@ from typing import Any
 from models import (
     FAILED_CONCLUSIONS,
     CheckRun,
+    PendingWorkflowRun,
     PrSnapshot,
     Thread,
     ViewerReview,
@@ -14,6 +15,10 @@ from models import (
     parse_iso_seconds,
     parse_pr_ref,
     pr_key,
+)
+
+_WORKFLOW_APPROVAL_MERGE_STATES: frozenset[str] = frozenset(
+    {"BLOCKED", "UNKNOWN", "BEHIND", "DIRTY"}
 )
 
 _STATUS_CONTEXT_MAP: dict[str, tuple[str, str | None]] = {
@@ -286,13 +291,13 @@ def _extract_threads(raw: dict[str, Any], truncated: list[str]) -> list[Thread]:
 
 def _extract_commit(
     raw: dict[str, Any], truncated: list[str]
-) -> tuple[str | None, str | None, str | None, list[CheckRun]]:
+) -> tuple[str | None, str | None, str | None, list[CheckRun], dict[str, Any]]:
     c_nodes = _conn_nodes(raw.get("commits"))
     if not c_nodes:
-        return None, None, None, []
+        return None, None, None, [], {}
     commit = c_nodes[-1].get("commit")
     if not isinstance(commit, dict):
-        return None, None, None, []
+        return None, None, None, [], {}
     committer = commit.get("committer") if isinstance(commit.get("committer"), dict) else {}
     user = committer.get("user") if isinstance(committer.get("user"), dict) else {}
     last_committer = str(user["login"]) if user.get("login") else None
@@ -302,7 +307,74 @@ def _extract_commit(
     rollup_dict = rollup if isinstance(rollup, dict) else None
     rollup_state = str(rollup_dict["state"]) if rollup_dict and rollup_dict.get("state") else None
     checks = normalize_checks(rollup_dict, truncated)
-    return last_committer, committed_date, rollup_state, checks
+    return last_committer, committed_date, rollup_state, checks, commit
+
+
+def _canonical_pending_runs(runs: list[PendingWorkflowRun]) -> list[PendingWorkflowRun]:
+    by_id = {run.id: run for run in runs}
+    return sorted(by_id.values(), key=lambda r: (r.name.lower(), r.name, r.id))
+
+
+def _parse_pending_run_node(suite: dict[str, Any]) -> PendingWorkflowRun | None:
+    if str(suite.get("conclusion") or "").upper() != "ACTION_REQUIRED":
+        return None
+    app = suite.get("app") if isinstance(suite.get("app"), dict) else {}
+    slug = app.get("slug")
+    if slug is not None and str(slug) != "github-actions":
+        return None
+    wf_run = suite.get("workflowRun") if isinstance(suite.get("workflowRun"), dict) else {}
+    run_id = _opt_int(wf_run.get("databaseId"))
+    if run_id is None:
+        return None
+    workflow = wf_run.get("workflow") if isinstance(wf_run.get("workflow"), dict) else {}
+    raw_url = wf_run.get("url")
+    raw_event = wf_run.get("event")
+    return PendingWorkflowRun(
+        id=run_id,
+        name=str(workflow.get("name") or ""),
+        url=str(raw_url) if isinstance(raw_url, str) and raw_url else None,
+        event=str(raw_event) if isinstance(raw_event, str) and raw_event else None,
+    )
+
+
+def _parse_explicit_pending_approvals(
+    raw: dict[str, Any],
+) -> tuple[int | None, list[PendingWorkflowRun]]:
+    count = _opt_int(raw.get("pendingWorkflowApprovals"))
+    raw_runs = raw.get("pendingWorkflowRuns")
+    if not isinstance(raw_runs, list):
+        return count, []
+    parsed = [
+        PendingWorkflowRun.from_dict(item)
+        for item in raw_runs
+        if isinstance(item, dict) and _opt_int(item.get("id")) is not None
+    ]
+    return count, _canonical_pending_runs(parsed)
+
+
+def _extract_pending_workflow_approvals(
+    raw: dict[str, Any], commit: dict[str, Any]
+) -> tuple[int | None, list[PendingWorkflowRun]]:
+    if "pendingWorkflowApprovals" in raw:
+        return _parse_explicit_pending_approvals(raw)
+    suites_conn = commit.get("checkSuites")
+    if not isinstance(suites_conn, dict):
+        return None, []
+    merge_state = str(raw.get("mergeStateStatus") or "UNKNOWN")
+    if (
+        _resolve_pr_state(raw) != "OPEN"
+        or bool(raw.get("isDraft", False))
+        or raw.get("isCrossRepository") is not True
+        or merge_state not in _WORKFLOW_APPROVAL_MERGE_STATES
+    ):
+        return None, []
+    runs = [
+        run
+        for suite in _conn_nodes(suites_conn)
+        if (run := _parse_pending_run_node(suite)) is not None
+    ]
+    ordered = _canonical_pending_runs(runs)
+    return len(ordered), ordered
 
 
 def _is_newer_or_equal_ts(candidate: str, current: str) -> bool:
@@ -484,7 +556,8 @@ def normalize_pr(raw: dict[str, Any], viewer: str, repo: str | None = None) -> P
     reviewers, code_owner_reviewers = _extract_reviewers(raw, truncated)
     approvals, changes_req = _extract_reviews(raw)
     threads = _extract_threads(raw, truncated)
-    last_committer, committed_date, rollup_state, checks = _extract_commit(raw, truncated)
+    last_committer, committed_date, rollup_state, checks, commit = _extract_commit(raw, truncated)
+    pending_count, pending_runs = _extract_pending_workflow_approvals(raw, commit)
     last_review = _extract_viewer_last_review(raw, viewer)
     viewer_comment_at, author_comment_at, watermark = _extract_comment_watermarks(
         raw, viewer, author, last_review
@@ -529,6 +602,8 @@ def normalize_pr(raw: dict[str, Any], viewer: str, repo: str | None = None) -> P
         discussion_watermark=watermark,
         additions=_opt_int(raw.get("additions")),
         deletions=_opt_int(raw.get("deletions")),
+        pending_workflow_approvals=pending_count,
+        pending_workflow_runs=pending_runs,
     )
 
 

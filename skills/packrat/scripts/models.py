@@ -870,6 +870,8 @@ class PrLiveRecord:
     closed_at: str | None = None
     rollup_state: str | None = None
     rollup_total: int | None = None
+    pending_workflow_approvals: int | None = None
+    pending_workflow_runs_json: str | None = None
     body: str | None = None
     additions: int | None = None
     deletions: int | None = None
@@ -928,6 +930,44 @@ class CheckRunRecord:
         So every row is a current result and readers should judge each one.
         """
         return self.run_key or f"{self.kind}:{self.name}"
+
+
+@dataclass(frozen=True)
+class PendingWorkflowRunRecord:
+    """A GitHub Actions workflow run awaiting maintainer approval (`ACTION_REQUIRED`).
+
+    Attributes:
+        run_id: GitHub Actions workflow run database ID.
+        name: Workflow name (untrusted repository text from `.github/workflows/`).
+        url: HTML URL of the workflow run, when available.
+        event: Triggering GitHub event name (such as `"pull_request"`), when known.
+    """
+
+    run_id: int
+    name: str
+    url: str | None = None
+    event: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Returns the compact JSON-serializable object stored in `pending_workflow_runs_json`."""
+        return {
+            "id": self.run_id,
+            "name": self.name,
+            "url": self.url,
+            "event": self.event,
+        }
+
+
+def canonical_pending_workflow_runs(
+    runs: Sequence[PendingWorkflowRunRecord],
+) -> tuple[PendingWorkflowRunRecord, ...]:
+    """Deduplicates pending workflow runs by `run_id` and returns them in canonical order."""
+    by_id: dict[int, PendingWorkflowRunRecord] = {}
+    for run in runs:
+        by_id[int(run.run_id)] = run
+    return tuple(
+        sorted(by_id.values(), key=lambda r: (r.name.lower(), r.name, r.run_id))
+    )
 
 
 @dataclass(frozen=True)
@@ -1009,7 +1049,7 @@ class WatchLease:
     """A consumer's lease on one item.
 
     Attributes:
-        consumer: Consumer kind, such as "monitor" or "inflight".
+        consumer: Consumer kind, such as "monitor" or "watchdog".
         consumer_id: Consumer instance, such as a conversation hash.
         freshness_s: Maximum acceptable data age in seconds.
         lease_expires_at: ISO-8601 UTC time when the lease lapses unless renewed.

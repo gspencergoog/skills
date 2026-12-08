@@ -19,7 +19,7 @@ See [post_plan_ui.md](post_plan_ui.md) for rendering the post-plan worksheet, ov
 ## At a glance
 
 - **Goal:** [One short sentence stating the outcome.]
-- **Shape:** [3 waves, 2 parallel tracks, and 3 commits or PRs.]
+- **Shape:** [3 waves, 2 parallel tracks, and 1 consolidated PR.]
 - **Decisions needed from you:** [1 (Q1 under Open Questions), or "none."]
 - **Biggest risk:** [One short sentence naming the main risk and its mitigation.]
 - **Not doing:** [Explicit non-goals in one short line.]
@@ -40,11 +40,13 @@ flowchart TD
 
 ### PRs
 
-|    # | Repo   | PR / Commit                                      | Wave       |
-| ---: | :----- | :----------------------------------------------- | :--------- |
-|    1 | [repo] | `feat(scope): add shared types and contracts`    | 1          |
-|    2 | [repo] | `feat(scope): implement service A and handler B` | 2 (2A, 2B) |
-|    3 | [repo] | `feat(scope): wire exports and CLI entry point`  | 3          |
+<!-- Evaluate what should consolidate into one reviewable PR instead of mapping 1:1 to design phases, waves, or parallel tracks. Parallel /swarm tracks do not require separate PRs: group small related consumer updates or encrypted and data files that review better together. Split rows only when reviewer boundaries, independent revertibility, or standalone precursor value outweigh CI and stack overhead. Use comma-separated wave IDs (such as `1, 2, 3 (2A, 2B)`) instead of hyphenated ranges. -->
+
+|    # | Repo   | PR / Commit                                                 | Wave             |
+| ---: | :----- | :---------------------------------------------------------- | :--------------- |
+|    1 | [repo] | `feat(scope): add types, service A, handler B, and exports` | 1, 2, 3 (2A, 2B) |
+
+[Waves 1 to 3 and Tracks 2A and 2B share one PR because the types and consumers review better together.]
 
 ## User Review Required
 
@@ -155,7 +157,7 @@ Independent implementation tracks touching strictly disjoint file sets (`validat
 **Wave 2 Verifier & Barrier Gate**:
 
 - Peer `verifier` checks that Track 2A and Track 2B stayed within their owned file boundaries and passed file-scoped track tests.
-- Merge Track 2A and Track 2B branches back into the base branch before Wave 3 starts.
+- Merge Track 2A and Track 2B branches back into the base (or shared PR) branch before Wave 3 starts.
 - Wave barrier command: `[Combined test & static analysis command after merge-back, before Wave 3 starts]`
 
 ---

@@ -2211,6 +2211,68 @@ class TestReviewBoard(unittest.TestCase):
         self.assertEqual(unknown_item["additionsText"], "")
         self.assertEqual(unknown_item["deletionsText"], "")
 
+    def test_needs_ci_approval_badge_detail_and_lifecycle(self) -> None:
+        from models import PendingWorkflowRun, PrSnapshot
+
+        runs = [
+            PendingWorkflowRun(id=1, name="Docs"),
+            PendingWorkflowRun(id=2, name="Flutter CI"),
+            PendingWorkflowRun(id=3, name="Presubmit Lint"),
+            PendingWorkflowRun(id=4, name="Web CI"),
+        ]
+        approved_blocked = make_snapshot(
+            review_decision="APPROVED",
+            rollup_state="SUCCESS",
+            merge_state="BLOCKED",
+            checks=[make_check("cla/google", "COMPLETED", "SUCCESS")],
+            pending_workflow_approvals=4,
+            pending_workflow_runs=runs,
+        )
+        item = item_for(approved_blocked)
+        self.assertEqual((item["ci"], item["ciTone"]), ("Needs CI approval", "warning"))
+        self.assertIn(
+            "- 4 workflows awaiting CI approval (Docs, Flutter CI, Presubmit Lint, +1 more)",
+            item["detail"],
+        )
+        self.assertEqual(item["step"], 2)
+
+        rev_item = review_item_for(approved_blocked, viewer="bob")
+        self.assertEqual((rev_item["ci"], rev_item["ciTone"]), ("Needs CI approval", "warning"))
+        self.assertIn(
+            "- 4 workflows awaiting CI approval (Docs, Flutter CI, Presubmit Lint, +1 more)",
+            rev_item["detail"],
+        )
+
+        # Unapproved PR with only CLA passing stays at lifecycle step 1 while CI awaits approval.
+        unapproved = make_snapshot(
+            review_decision="REVIEW_REQUIRED",
+            rollup_state="SUCCESS",
+            merge_state="BLOCKED",
+            checks=[make_check("cla/google", "COMPLETED", "SUCCESS")],
+            pending_workflow_approvals=1,
+            pending_workflow_runs=[],
+        )
+        unapproved_item = item_for(unapproved)
+        self.assertEqual(unapproved_item["step"], 1)
+        self.assertIn("- 1 workflow awaiting CI approval", unapproved_item["detail"])
+
+        # CI failure keeps danger badge precedence while still noting pending approval in detail.
+        failing = make_snapshot(
+            rollup_state="FAILURE",
+            merge_state="BLOCKED",
+            checks=[make_check("scan", "COMPLETED", "FAILURE")],
+            pending_workflow_approvals=2,
+            pending_workflow_runs=runs[:2],
+        )
+        failing_item = item_for(failing)
+        self.assertEqual((failing_item["ci"], failing_item["ciTone"]), ("CI failed", "danger"))
+        self.assertIn("2 workflows awaiting CI approval (Docs, Flutter CI)", failing_item["detail"])
+
+        # Round-trip serialization keeps pending workflow approval count and runs.
+        restored = PrSnapshot.from_dict(approved_blocked.to_dict())
+        self.assertEqual(restored.pending_workflow_approvals, 4)
+        self.assertEqual(restored.pending_workflow_runs, runs)
+
 
 if __name__ == "__main__":
     unittest.main()

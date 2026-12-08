@@ -18,6 +18,7 @@ from models import (
     is_mute_active,
     is_post_review_commit,
     is_pr_merge_ready,
+    needs_ci_approval,
     parse_iso_seconds,
 )
 from review_overrides import ReviewOverrides
@@ -233,7 +234,13 @@ def _diff_review_decision(prev: PrSnapshot, cur: PrSnapshot, _ctx: DiffContext) 
                 detail={"reviewers": list(cur.changes_requested)},
             )
         ]
-    action = "celebrate" if decision == "APPROVED" and cur.required_summary() == "SUCCESS" else None
+    action = (
+        "celebrate"
+        if decision == "APPROVED"
+        and cur.required_summary() == "SUCCESS"
+        and not needs_ci_approval(cur)
+        else None
+    )
     summary = "approved" if decision == "APPROVED" else f"review decision: {decision.lower()}"
     return [
         Event(
@@ -473,13 +480,16 @@ def _diff_checks(prev: PrSnapshot, cur: PrSnapshot, ctx: DiffContext) -> list[Ev
             events.append(ev)
     prev_summary = prev.required_summary()
     cur_summary = cur.required_summary()
-    if cur_summary == "SUCCESS" and prev_summary != "SUCCESS":
+    prev_green = prev_summary == "SUCCESS" and not needs_ci_approval(prev)
+    cur_green = cur_summary == "SUCCESS" and not needs_ci_approval(cur)
+    if cur_green and not prev_green:
         action = "celebrate" if cur.review_decision == "APPROVED" else None
+        from_val = "ACTION_REQUIRED" if prev_summary == "SUCCESS" else prev_summary
         events.append(
             Event(
                 pr=cur.key,
                 kind="ci_check",
-                from_value=prev_summary,
+                from_value=from_val,
                 to_value="ALL_GREEN",
                 actionable=action is not None,
                 suggested_action=action,

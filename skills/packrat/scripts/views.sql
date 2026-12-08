@@ -1,7 +1,7 @@
--- packrat-views-version: 7
+-- packrat-views-version: 8
 -- Read-only reader views for packrat's live GitHub data.
 --
--- Readers (/monitor, inflight, the watchdog) query only these views, never the
+-- Readers (/monitor and the watchdog) query only these views, never the
 -- tables behind them. The columns are a stable contract documented in
 -- references/reader_contract.md. PackratStore recreates the views only when a
 -- migration ran or when the SHA-256 of this file changed.
@@ -122,7 +122,9 @@ SELECT
   p.live_fetched_at AS live_fetched_at,
   ro.state AS rollup_state,
   ro.total AS rollup_total,
-  ro.fetched_at AS rollup_fetched_at
+  ro.fetched_at AS rollup_fetched_at,
+  ro.pending_workflow_approvals AS pending_workflow_approvals,
+  ro.pending_workflow_runs_json AS pending_workflow_runs_json
 FROM pull_requests p
 JOIN repos r ON r.repo_id = p.repo_id
 LEFT JOIN pr_rollup ro

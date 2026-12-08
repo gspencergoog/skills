@@ -897,6 +897,52 @@ class TestDiffEvents(unittest.TestCase):
         )
         self.assertEqual(diff_reviewer_snapshots(None, snap, DiffContext(viewer="bob")), [])
 
+    def test_pending_workflow_approvals_blocks_green_and_celebrate(self) -> None:
+        passing = [make_check("cla/google", "COMPLETED", "SUCCESS")]
+        prev_pending = make_snapshot(
+            review_decision="APPROVED",
+            rollup_state="PENDING",
+            merge_state="CLEAN",
+            checks=[make_check("cla/google", "IN_PROGRESS", None)],
+            pending_workflow_approvals=3,
+        )
+        cla_only = make_snapshot(
+            review_decision="APPROVED",
+            rollup_state="SUCCESS",
+            merge_state="CLEAN",
+            checks=passing,
+            pending_workflow_approvals=3,
+        )
+        self.assertFalse(is_green(cla_only))
+        events = diff_snapshots(prev_pending, cla_only, DiffContext(viewer="alice"))
+        self.assertFalse(any(ev.to_value == "ALL_GREEN" for ev in events))
+
+        # Review approval with pending workflow approvals must not suggest celebrate.
+        unapproved = make_snapshot(
+            review_decision="REVIEW_REQUIRED",
+            rollup_state="SUCCESS",
+            merge_state="BLOCKED",
+            checks=passing,
+            pending_workflow_approvals=3,
+        )
+        rev_events = diff_snapshots(unapproved, cla_only, DiffContext(viewer="alice"))
+        approval_ev = next(ev for ev in rev_events if ev.kind == "review_decision")
+        self.assertIsNone(approval_ev.suggested_action)
+
+        # Dropping pending_workflow_approvals from 3 to 0 emits ALL_GREEN.
+        cleared = make_snapshot(
+            review_decision="APPROVED",
+            rollup_state="SUCCESS",
+            merge_state="CLEAN",
+            checks=passing,
+            pending_workflow_approvals=0,
+        )
+        self.assertTrue(is_green(cleared))
+        clear_events = diff_snapshots(cla_only, cleared, DiffContext(viewer="alice"))
+        all_green = next(ev for ev in clear_events if ev.to_value == "ALL_GREEN")
+        self.assertEqual(all_green.from_value, "ACTION_REQUIRED")
+        self.assertEqual(all_green.suggested_action, "celebrate")
+
 
 if __name__ == "__main__":
     unittest.main()

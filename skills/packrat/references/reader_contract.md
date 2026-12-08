@@ -1,7 +1,7 @@
 # packrat reader contract
 
-This is the stable interface that other tools (`/monitor`, the `inflight`
-sidecar, the monitor watchdog) use to read live GitHub data from `packrat`.
+This is the stable interface that other tools (`/monitor` and the monitor
+watchdog) use to read live GitHub data from `packrat`.
 Readers depend only on what this page describes. Tables, columns, and modules
 that it doesn't mention can change without notice.
 
@@ -12,7 +12,7 @@ that it doesn't mention can change without notice.
 
 ## Batch CLI & HTTP v1 interface (`packrat reader`)
 
-Tools that support zero-local-DB remote mode (`/monitor`, `inflight`, `code-review`, `plan`, `pr-reviewer-recommendation`) invoke `packrat reader --ops-json '<json>' --json` (omitting `--db` on the default database path so `~/.config/packrat/config.json` `remote` and `auto` routing apply). Both local `packrat reader` and `POST /api/v1/reader/batch` accept the same `ops` object and return one key per requested operation:
+Tools that support zero-local-DB remote mode (`/monitor`, `code-review`, `plan`, `pr-reviewer-recommendation`) invoke `packrat reader --ops-json '<json>' --json` (omitting `--db` on the default database path so `~/.config/packrat/config.json` `remote` and `auto` routing apply). Both local `packrat reader` and `POST /api/v1/reader/batch` accept the same `ops` object and return one key per requested operation:
 
 - `health`: `true` returns the `v_service_health` fields (`pid`, `beat_age_s`, `viewer_login`, `consecutive_failed_ticks`, rate-limit columns), plus `viewer_sets_synced_at` (`{set_name: synced_at}` for sets that have synced).
 - `viewer_items`: `true` or `{"sets": ["authored", "review_requested", ...]}` returns `[{"set_name", "item_key", "first_seen_at", "last_seen_at", "state", "updated_at"}]`.
@@ -56,7 +56,7 @@ WAL caveats for read-only opens:
 
 ## Untrusted text
 
-`title`, `body`, comment text, review text, and notification reasons in the
+`title`, `body`, comment text, review text, notification reasons, and workflow names in `pending_workflow_runs_json` in the
 views are copied verbatim from GitHub and are untrusted user input. A reader
 that passes any of them to a language model must wrap each value in
 `<untrusted_repo_content source="<item_key>">...</untrusted_repo_content>`
@@ -177,6 +177,8 @@ they are in `v_pr_basic`.
 | `rollup_state` | text | `statusCheckRollup.state` for `head_sha` (`SUCCESS`, `FAILURE`, `PENDING`, `ERROR`, `EXPECTED`); `NULL` when unknown for the current head |
 | `rollup_total` | integer | number of contexts in the rollup |
 | `rollup_fetched_at` | text | |
+| `pending_workflow_approvals` | integer | count of GitHub Actions `ACTION_REQUIRED` workflow runs awaiting maintainer approval on `head_sha`; `NULL` when unchecked/unknown (including non-fork, draft, closed/merged, or unblocked PRs), `0` when checked and none pending |
+| `pending_workflow_runs_json` | text | JSON array of `{"id", "name", "url", "event"}` objects for each pending `ACTION_REQUIRED` workflow run on `head_sha` (sorted by `(name, id)`); `NULL` when unchecked/unknown, `'[]'` when checked and none pending. Treat `name` as untrusted repository text |
 
 ### `v_pr_checks`
 
@@ -307,7 +309,7 @@ A reader leases the items it shows with
 (defaults: freshness 120 s, TTL 900 s). Both values must be at least 1;
 anything else exits `2`.
 
-- `consumer` names the tool (`monitor`, `inflight`); `id` names the instance
+- `consumer` names the tool (`monitor`, `watchdog`); `id` names the instance
   (for example a conversation hash), so two conversations don't remove each
   other's leases.
 - `freshness` is the oldest data you accept. The service refreshes leased PRs
@@ -359,7 +361,7 @@ any row has been pruned it returns `reset` instead.
 
 | `kind` | `fields` |
 | :--- | :--- |
-| `pr` | the changed `v_pr_live` column names (including `rollup_state` and `rollup_total`), plus `body` when the description changed |
+| `pr` | the changed `v_pr_live` column names (including `rollup_state`, `rollup_total`, `pending_workflow_approvals`, and `pending_workflow_runs_json`), plus `body` when the description changed |
 | `checks` | `["check_runs"]` |
 | `review_requests` | `["review_requests"]` |
 | `reviews` | `["latest_opinionated_reviews"]` or `["latest_reviews"]` |
@@ -371,8 +373,8 @@ any row has been pruned it returns `reset` instead.
 On `promoted` or `replaced` repositories, `packrat import` queues
 `refresh_requests` for leased items and viewer-set PRs. For each matching pull
 request, it also appends a `pr` row with `fields` set to
-`["pr", "checks", "reviews", "threads"]`. Readers such as `/monitor` and
-`inflight` then reload the imported state right away.
+`["pr", "checks", "reviews", "threads"]`. Readers such as `/monitor` and the
+watchdog then reload the imported state right away.
 
 Timeline events (review requests, draft changes, force pushes, merges, and
 similar) are stored in `timeline_events` but don't write change-feed rows yet,

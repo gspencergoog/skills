@@ -45,8 +45,8 @@ Use a named `sideshow` template when every item in the turn shares one uniform s
 | Compare 2 to 3 strategies with stacked consequence cards, badges, trace, and multi-select hybrid chips | `consequence_cards` | inline (1 compact fork) or pane (with trace or 3+ cards) |
 | Compare 3 or more options across criteria with multi-select chips | `comparison_matrix` | pane |
 | Classify 3 to 12 items into delivery buckets | `triage_matrix` | pane |
-| Audit transitions and retry policies under a persistent state diagram | `state_walkthrough` | pane |
-| Assign work items to rollout waves under a dependency DAG | `wave_sequencer` | pane |
+| Audit transitions and retry policies under a persistent state diagram | `sections[]` (`transition_tabs`) | pane |
+| Assign work items to rollout waves under a dependency DAG | `sections[]` (`wave_dag`) | pane |
 
 ### Mixed-complexity, orthogonal-axis, or improvised Express surfaces (3-Tier Rubric)
 
@@ -79,4 +79,4 @@ Inspect the `<a2ui-action>` payload (or the interactive question tool / chat rep
 
 - **Settled items**: acknowledge the choices (including combined `"multipleSelection"` picks) and say how they shape the next steps; update `task.md` or `implementation_plan.md` if they exist.
 - **Unchecked assumptions or follow-up questions in `notes`**: keep every settled answer, trace the flagged item in the codebase (call sites, types, failure modes), and render a follow-up scoped to the unresolved items only.
-- **Deferred items (`choice: ["defer"]`, `wave: ["defer"]`), the Parking Lot**: note what depends on each, present a baseline plan with explicit `[DEFERRED: ...]` placeholders and say whether anything is blocked, then drain the lot in dependency order (foundational decisions first), using `wave_sequencer` when ordering itself is the question. When the lot is empty, present the completed plan.
+- **Deferred items (`choice: ["defer"]`, `wave: ["defer"]`), the Parking Lot**: note what depends on each, present a baseline plan with explicit `[DEFERRED: ...]` placeholders and say whether anything is blocked, then drain the lot in dependency order (foundational decisions first), using `sections[]` with `wave_dag` when ordering itself is the question. When the lot is empty, present the completed plan.
