@@ -10,6 +10,7 @@ FLOAT32 vectors:
 from __future__ import annotations
 
 import functools
+import hashlib
 import importlib.util
 import json
 import os
@@ -36,6 +37,15 @@ DEFAULT_MODEL_DIR = DEFAULT_DATA_DIR / "models" / "snowflake-arctic-embed-xs"
 ARCTIC_MODEL_ID = "snowflake-arctic-embed-xs"
 DETERMINISTIC_MODEL_ID = "deterministic-384-v2"
 RETRIEVAL_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+
+# To bump: take `sha` and each file's `lfs.sha256` (or the sha256 of the downloaded
+# bytes for non-LFS files) from
+# https://huggingface.co/api/models/Snowflake/snowflake-arctic-embed-xs/revision/main?blobs=true
+ARCTIC_HF_REVISION = "d8c86521100d3556476a063fc2342036d45c106f"
+ARCTIC_FILE_SHA256: dict[str, str] = {
+    "tokenizer.json": "91f1def9b9391fdabe028cd3f3fcc4efd34e5d1f08c3bf2de513ebb5911a1854",
+    "onnx/model_quantized.onnx": "e6aa5e656466a73d7c3111e9a3378bd13e5b93af30eaac2b3f13fd56692589a1",
+}
 
 CONCEPT_DIM = 30
 HASH_DIM = EMBEDDING_DIM - CONCEPT_DIM
@@ -1313,13 +1323,27 @@ def _download_url_to_path(url: str, dest: Path, timeout: float = 30.0) -> None:
         shutil.copyfileobj(resp, out_f)
 
 
+def _verify_sha256(path: Path, expected: str) -> None:
+    """Raises ValueError unless the SHA-256 of `path` equals `expected`."""
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    if digest.hexdigest() != expected:
+        raise ValueError(f"SHA-256 mismatch for {path.name.split('.tmp.')[0]}")
+
+
 def ensure_onnx_model(
     model_dir: Path = DEFAULT_MODEL_DIR,
     allow_download: bool = False,
     *,
     reporter: ProgressReporter = NULL_REPORTER,
 ) -> bool:
-    """Checks if Snowflake/snowflake-arctic-embed-xs ONNX files exist, optionally downloading them."""
+    """Checks if Snowflake/snowflake-arctic-embed-xs ONNX files exist, optionally downloading them.
+
+    Downloads are pinned to `ARCTIC_HF_REVISION` and checked against `ARCTIC_FILE_SHA256`
+    before the atomic rename. Files that already exist are used as they are.
+    """
     if _find_onnx_model_files(model_dir) is not None:
         return True
     if not allow_download or not ensure_onnx_deps():
@@ -1327,20 +1351,21 @@ def ensure_onnx_model(
 
     onnx_dir = model_dir / "onnx"
     onnx_dir.mkdir(parents=True, exist_ok=True)
-    base_url = "https://huggingface.co/Snowflake/snowflake-arctic-embed-xs/resolve/main"
-    files = {
-        model_dir / "tokenizer.json": f"{base_url}/tokenizer.json",
-        onnx_dir / "model_quantized.onnx": f"{base_url}/onnx/model_quantized.onnx",
-    }
+    base_url = (
+        "https://huggingface.co/Snowflake/snowflake-arctic-embed-xs/resolve/"
+        f"{ARCTIC_HF_REVISION}"
+    )
+    files = {model_dir / name: name for name in ARCTIC_FILE_SHA256}
     reporter.start_phase("packrat", f"download {ARCTIC_MODEL_ID}", total=len(files))
     pid = os.getpid()
     tmp_files: list[Path] = []
     try:
-        for idx, (dest, url) in enumerate(files.items(), start=1):
+        for idx, (dest, name) in enumerate(files.items(), start=1):
             if not dest.exists():
                 tmp_dest = dest.with_name(f"{dest.name}.tmp.{pid}")
                 tmp_files.append(tmp_dest)
-                _download_url_to_path(url, tmp_dest)
+                _download_url_to_path(f"{base_url}/{name}", tmp_dest)
+                _verify_sha256(tmp_dest, ARCTIC_FILE_SHA256[name])
                 os.replace(tmp_dest, dest)
             reporter.advance(idx, len(files), detail=dest.name)
         reporter.finish_phase()
