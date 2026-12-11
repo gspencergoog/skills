@@ -84,14 +84,14 @@ python3 <skill-dir>/scripts/monitor_prs.py \
   --once
 ```
 
-1. When `sideshow` is installed, `--conversation-id` creates or replaces the `stack_board` surface (`surfaceId: "monitor"`) directly in the store. When it creates the board, it also deletes any other surfaces (such as a prior `git-stack` or `progress_board` card) so `"monitor"` is the sole board in the pane. `payload.a2ui.store_status` reports the result:
+1. When `sideshow` is installed, `--conversation-id` creates or replaces the `stack_board` surface (`surfaceId: "monitor"`) directly in the store without touching other surfaces (such as `"monitor-cls"`). `payload.a2ui.store_status` reports the result:
    - `written`: the board file was replaced (`store_updated` is `true`).
    - `unchanged`: the board already shows the same pull requests. Only the status timestamp differs, so nothing was written. Under `--mine`, a new title, subtitle, or source badge is always written.
    - `dismissed`: the user closed the board (or pressed **Acknowledge**, which removes it), and this tick had no actionable event. The board stays gone until an actionable event, a `--once` pass, or the first sync of a newly started process. Do not re-render it.
    - `unavailable`: there is no store, the lock timed out, or a legacy flat store has not been migrated yet.
 
-   Only when `store_status` is `unavailable` and `render_sideshow` is available, read `<conversation-scratch-dir>/monitor/board.a2ui` and call `render_sideshow` once with `template: "stack_board"`, `surfaceId: "monitor"`, `mode: "pane"`, and `replace: true` (omitting `stack: true` so stale surfaces are cleared). Include `[Sideshow](sidecar://sideshow/sideshow/)` in your reply whenever the pane is created or updated.
-2. While `/monitor` is active, never call `render_sideshow` to create a separate `progress_board`, `stack_board`, or `git-stack` surface during remediation or stack rebases. `monitor_prs.py` owns the pane and updates `surfaceId: "monitor"` directly on each `--once` pass and polling tick.
+   Only when `store_status` is `unavailable` and `render_sideshow` is available, read `<conversation-scratch-dir>/monitor/board.a2ui` and call `render_sideshow` once with `template: "stack_board"`, `surfaceId: "monitor"`, `mode: "pane"`, `replace: true`, and `stack: true`. Include `[Sideshow](sidecar://sideshow/sideshow/)` in your reply whenever the pane is created or updated.
+2. While `/monitor` is active, never call `render_sideshow` to create a separate `progress_board`, `stack_board`, or `git-stack` surface during remediation or stack rebases. `monitor_prs.py` owns `surfaceId: "monitor"` and updates it directly on each `--once` pass and polling tick.
 3. Under `--reviews`, if `payload.untriaged_discussions` is non-empty, run [scripts/triage_discussions.py](scripts/triage_discussions.py) once to classify whether post-review discussions were shelved or deferred:
    ```bash
    python3 <skill-dir>/scripts/triage_discussions.py \

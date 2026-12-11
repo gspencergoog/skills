@@ -818,19 +818,20 @@ class TestPaneStore(unittest.TestCase):
         self.assertEqual(self._sync(_board_model([{"key": "c"}]), allow_create=False), "written")
         self.assertEqual(_read_seq(self.store_dir, "conv-1"), 4)
 
-    def test_creation_unlinks_foreign_surfaces_and_consumes_their_seqs(self) -> None:
-        foreign = self._write_foreign("git-stack", 4)
+    def test_creation_preserves_foreign_surfaces(self) -> None:
+        foreign = self._write_foreign("monitor-cls", 4)
         self.assertEqual(self._sync(_board_model([])), "written")
-        self.assertFalse(foreign.exists())
+        self.assertTrue(foreign.exists())
         lines = _surface_lines(self.store_dir, "conv-1", "monitor")
-        self.assertEqual(lines[0]["seq"], 6)
-        self.assertEqual(_read_seq(self.store_dir, "conv-1"), 6)
+        self.assertEqual(lines[0]["seq"], 5)
+        self.assertEqual(_read_seq(self.store_dir, "conv-1"), 5)
 
-        # Once the board exists, other surfaces are left alone.
-        other = self._write_foreign("decision_batch", 6)
+        # Updating the board also leaves other surfaces alone.
+        other = self._write_foreign("decision_batch", 5)
         self.assertEqual(self._sync(_board_model([{"key": "x"}])), "written")
+        self.assertTrue(foreign.exists())
         self.assertTrue(other.exists())
-        self.assertEqual(_read_seq(self.store_dir, "conv-1"), 7)
+        self.assertEqual(_read_seq(self.store_dir, "conv-1"), 6)
 
     def test_stale_lock_is_recovered(self) -> None:
         self.conv_dir.mkdir(parents=True)

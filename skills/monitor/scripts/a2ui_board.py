@@ -1973,7 +1973,6 @@ LOCK_RETRY_S = 0.005
 STALE_LOCK_S = 10.0
 LEGACY_WAIT_S = 2.0
 LEGACY_POLL_S = 0.05
-SURFACE_FILE_RE = re.compile(r"^[A-Za-z0-9-][A-Za-z0-9_-]*\.jsonl$")
 CALL_ID_PREFIX = "call_monitor"
 
 StoreStatus = Literal["written", "unchanged", "dismissed", "unavailable"]
@@ -2132,15 +2131,6 @@ def _is_unchanged(
     )
 
 
-def _foreign_surface_files(conv_dir: Path, surface_id: str) -> list[Path]:
-    own = f"{surface_id}.jsonl"
-    return sorted(
-        entry
-        for entry in conv_dir.iterdir()
-        if entry.name != own and SURFACE_FILE_RE.match(entry.name) and entry.is_file()
-    )
-
-
 def _await_migration(conv_root: Path, conversation_id: str) -> bool:
     """Waits, without the lock, for the TS migrator to fold a legacy flat file.
 
@@ -2174,9 +2164,7 @@ def _commit_board(
         return "dismissed"
     if current is not None and not force and _is_unchanged(current, data_model, target_components):
         return "unchanged"
-    # Creating the board keeps it the sole surface, as the append-only store did.
-    removed = _foreign_surface_files(conv_dir, surface_id) if current is None else []
-    seq = max(_read_seq(conv_dir), _line_seq(current)) + len(removed) + 1
+    seq = max(_read_seq(conv_dir), _line_seq(current)) + 1
     record = {
         "seq": seq,
         "callId": f"{CALL_ID_PREFIX}_{seq}",
@@ -2194,8 +2182,6 @@ def _commit_board(
     pid = os.getpid()
     line = json.dumps(record, separators=(",", ":")) + "\n"
     _write_atomic(surface_path, f".{surface_id}.tmp-{pid}", line)
-    for path in removed:
-        _unlink_quietly(path)
     _write_atomic(conv_dir / "_seq", f"._seq.tmp-{pid}", f"{seq}\n")
     return "written"
 
