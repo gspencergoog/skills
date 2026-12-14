@@ -335,6 +335,180 @@ class TestManagedGit(unittest.TestCase):
             self.assertIn("[octo/reported] git clone:", out)
             self.assertIn("[octo/reported] cloned main (", out)
 
+    def test_read_local_tip_and_git_status_propagate_timeout_while_fetch_and_ensure_handle_it(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            origin, _ = _init_origin(base, branch="main")
+            root = base / "git"
+            repo = RepoConfig(
+                repo_id=6,
+                owner="octo",
+                name="stalled",
+                full_name="octo/stalled",
+                default_branch="main",
+                git_source="managed",
+                git_url=origin.as_uri(),
+            )
+            ok_ens = managed_git.ensure_git(root, repo, extra_git_config=FILE_ALLOW)
+            self.assertEqual(ok_ens.error, "")
+            self.assertTrue(ok_ens.new_tip)
+
+            # _read_local_tip and git_status propagate TimeoutExpired so poll callers
+            # can distinguish a hung rev-parse from a missing clone/tip.
+            timeout_exc = subprocess.TimeoutExpired(["git", "rev-parse"], 10)
+            with (
+                mock.patch("managed_git.run_git_command", side_effect=timeout_exc),
+                self.assertRaises(subprocess.TimeoutExpired),
+            ):
+                managed_git.git_status(root, repo)
+
+            real_run = managed_git.run_git_command
+
+            # ensure_git handles rev-parse timeout cleanly.
+            def timeout_on_rev_parse(
+                repo_dir: Path | None, args: list[str], **kw: object
+            ) -> object:
+                if args and args[0] == "rev-parse":
+                    raise subprocess.TimeoutExpired(["git", "rev-parse"], 10)
+                return real_run(repo_dir, args, **kw)  # type: ignore[arg-type]
+
+            with mock.patch(
+                "managed_git.run_git_command", side_effect=timeout_on_rev_parse
+            ):
+                ens_to = managed_git.ensure_git(root, repo, extra_git_config=FILE_ALLOW)
+            self.assertTrue(ens_to.timed_out)
+            self.assertTrue(ens_to.error)
+
+            # fetch_git handles post-fetch rev-parse timeout cleanly (must NOT report
+            # success with empty new_tip).
+            rev_parse_calls = 0
+
+            def timeout_on_second_rev_parse(
+                repo_dir: Path | None, args: list[str], **kw: object
+            ) -> object:
+                nonlocal rev_parse_calls
+                if args and args[0] == "rev-parse":
+                    rev_parse_calls += 1
+                    if rev_parse_calls >= 2:
+                        raise subprocess.TimeoutExpired(["git", "rev-parse"], 10)
+                return real_run(repo_dir, args, **kw)  # type: ignore[arg-type]
+
+            with mock.patch(
+                "managed_git.run_git_command", side_effect=timeout_on_second_rev_parse
+            ):
+                post_to = managed_git.fetch_git(
+                    root, repo, maintenance="skip", extra_git_config=FILE_ALLOW
+                )
+            self.assertTrue(post_to.timed_out)
+            self.assertTrue(post_to.error)
+            self.assertEqual(post_to.new_tip, ok_ens.new_tip)
+
+            # fetch_git handles BOTH git fetch AND fallback rev-parse timing out.
+            def timeout_on_fetch_and_second_rev_parse(
+                repo_dir: Path | None, args: list[str], **kw: object
+            ) -> object:
+                nonlocal rev_parse_calls
+                if args and args[0] == "fetch":
+                    raise subprocess.TimeoutExpired(["git", "fetch"], 10)
+                if args and args[0] == "rev-parse":
+                    rev_parse_calls += 1
+                    if rev_parse_calls >= 2:
+                        raise subprocess.TimeoutExpired(["git", "rev-parse"], 10)
+                return real_run(repo_dir, args, **kw)  # type: ignore[arg-type]
+
+            rev_parse_calls = 0
+            with mock.patch(
+                "managed_git.run_git_command",
+                side_effect=timeout_on_fetch_and_second_rev_parse,
+            ):
+                both_to = managed_git.fetch_git(
+                    root, repo, maintenance="skip", extra_git_config=FILE_ALLOW
+                )
+            self.assertTrue(both_to.timed_out)
+            self.assertIn("fetch timed out", both_to.error.lower())
+            self.assertEqual(both_to.new_tip, ok_ens.new_tip)
+
+    def test_check_remote_ensure_git_and_fetch_git_handle_helper_timeouts(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            origin, _ = _init_origin(base, branch="main")
+            root = base / "git"
+            repo = RepoConfig(
+                repo_id=7,
+                owner="octo",
+                name="slow",
+                full_name="octo/slow",
+                default_branch="main",
+                git_source="managed",
+                git_url=origin.as_uri(),
+            )
+            timeout_exc = subprocess.TimeoutExpired(["git"], 10)
+
+            # 1. check_remote when validate_branch times out.
+            with mock.patch("managed_git.run_git_command", side_effect=timeout_exc):
+                chk = managed_git.check_remote(repo, extra_git_config=FILE_ALLOW)
+            self.assertTrue(chk.timed_out)
+            self.assertTrue(chk.error)
+
+            # 2. ensure_git when git init --bare times out.
+            real_run = managed_git.run_git_command
+
+            def timeout_on_init(
+                repo_dir: Path | None, args: list[str], **kw: object
+            ) -> object:
+                if args and args[0] == "init":
+                    raise subprocess.TimeoutExpired(["git", "init"], 30)
+                return real_run(repo_dir, args, **kw)  # type: ignore[arg-type]
+
+            with mock.patch("managed_git.run_git_command", side_effect=timeout_on_init):
+                ens = managed_git.ensure_git(root, repo, extra_git_config=FILE_ALLOW)
+            self.assertTrue(ens.timed_out)
+            self.assertTrue(ens.error)
+
+            # Clone cleanly, then simulate timeout in _converge_repo_config and maintenance during fetch_git.
+            ok_ens = managed_git.ensure_git(root, repo, extra_git_config=FILE_ALLOW)
+            self.assertEqual(ok_ens.error, "")
+
+            def timeout_on_remote_get(
+                repo_dir: Path | None, args: list[str], **kw: object
+            ) -> object:
+                if args[:2] == ["remote", "get-url"]:
+                    raise subprocess.TimeoutExpired(["git", "remote"], 10)
+                return real_run(repo_dir, args, **kw)  # type: ignore[arg-type]
+
+            with mock.patch(
+                "managed_git.run_git_command", side_effect=timeout_on_remote_get
+            ):
+                fetched_cfg = managed_git.fetch_git(
+                    root, repo, maintenance="skip", extra_git_config=FILE_ALLOW
+                )
+            self.assertTrue(fetched_cfg.timed_out)
+            self.assertTrue(fetched_cfg.error)
+
+            def timeout_on_maintenance(
+                repo_dir: Path | None, args: list[str], **kw: object
+            ) -> object:
+                if args and args[0] == "maintenance":
+                    raise subprocess.TimeoutExpired(["git", "maintenance"], 10)
+                return real_run(repo_dir, args, **kw)  # type: ignore[arg-type]
+
+            with mock.patch(
+                "managed_git.run_git_command", side_effect=timeout_on_maintenance
+            ):
+                fetched_gc = managed_git.fetch_git(
+                    root, repo, maintenance="auto", extra_git_config=FILE_ALLOW
+                )
+            self.assertTrue(fetched_gc.timed_out)
+            self.assertTrue(fetched_gc.error)
+
 
 if __name__ == "__main__":
     unittest.main()

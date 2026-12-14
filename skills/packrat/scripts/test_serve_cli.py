@@ -618,6 +618,63 @@ class TestManagedGitAdapterAndDryRun(unittest.TestCase):
             self.assertEqual(dry_git.fetch([repo.repo_id], budget_s=10.0), [])
             self.assertTrue(dry_git.calls)
 
+    def test_managed_git_adapter_poll_one_handles_git_status_timeout_and_skips_on_error(
+        self,
+    ) -> None:
+        import subprocess
+
+        from managed_git import GitResult
+        from serve_cli import GIT_BACKOFF_S, ManagedGitAdapter, read_git_poll
+
+        repo = self.store.register_repo(
+            "octo", "widgets", git_source="managed", update_binding=True
+        )
+        adapter = ManagedGitAdapter(self.store)
+
+        # 1. When check_remote fails or times out, git_status should not be invoked.
+        failed_remote = GitResult(
+            repo.repo_id, "", "", "", 1.0, error="ls-remote timed out", timed_out=True
+        )
+        err_buf = io.StringIO()
+        with (
+            mock.patch("serve_cli.check_remote", return_value=failed_remote),
+            mock.patch(
+                "serve_cli.git_status",
+                side_effect=AssertionError(
+                    "git_status should be skipped on remote timeout"
+                ),
+            ),
+            mock.patch("sys.stderr", err_buf),
+        ):
+            results = adapter.poll_remotes(1000.0, budget_s=20.0)
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0].timed_out)
+        poll_state = read_git_poll(self.store, repo.repo_id)
+        self.assertEqual(poll_state["backoff_until"], 1000.0 + GIT_BACKOFF_S)
+
+        # 2. When check_remote succeeds but the real git_status -> _read_local_tip
+        # rev-parse subprocess times out, back off and return timed_out=True
+        # without mocking git_status itself.
+        assert self.store.git_root is not None
+        fake_bare = self.store.git_root / "octo" / "widgets.git"
+        fake_bare.mkdir(parents=True)
+        ok_remote = GitResult(repo.repo_id, "", "abc123", "main", 0.5)
+        timeout_exc = subprocess.TimeoutExpired(["git", "rev-parse"], 10)
+        with (
+            mock.patch("serve_cli.check_remote", return_value=ok_remote),
+            mock.patch("managed_git.run_git_command", side_effect=timeout_exc),
+            mock.patch("sys.stderr", io.StringIO()),
+        ):
+            results2 = adapter.poll_remotes(1000.0 + GIT_BACKOFF_S + 1.0, budget_s=20.0)
+        self.assertEqual(len(results2), 1)
+        self.assertTrue(results2[0].timed_out)
+        self.assertIn("timed out", results2[0].error.lower())
+        poll_state2 = read_git_poll(self.store, repo.repo_id)
+        self.assertEqual(
+            poll_state2["backoff_until"],
+            1000.0 + GIT_BACKOFF_S + 1.0 + GIT_BACKOFF_S,
+        )
+
 
 class TestMultiUserServeWiring(unittest.TestCase):
     """Covers Commit 2 `DryRunStore` parity, HTTPS git protocol propagation, and `--http-listen`."""
@@ -677,6 +734,7 @@ class TestMultiUserServeWiring(unittest.TestCase):
                 svc.spawn(["python3", "packrat.py", "sync"])
                 passed_env = mock_popen.call_args.kwargs["env"]
                 self.assertEqual(passed_env["PACKRAT_GIT_ALLOWED_PROTOCOLS"], "https")
+                self.assertNotIn("preexec_fn", mock_popen.call_args.kwargs)
         finally:
             store.close()
 
@@ -724,7 +782,9 @@ class TestMultiUserServeWiring(unittest.TestCase):
             trust_edge_proxy=False,
         )
 
-        def fake_service_run(self_svc: Any, stop_evt: threading.Event) -> int:
+        def fake_service_run(
+            self_svc: Any, stop_evt: threading.Event, **_kwargs: Any
+        ) -> int:
             self_svc._beat(self_svc.clock())
             stop_evt.wait(timeout=5.0)
             return 0
@@ -767,6 +827,330 @@ class TestMultiUserServeWiring(unittest.TestCase):
             self.assertFalse(t.is_alive())
             self.assertEqual(rc_box, [0])
         self.assertTrue(personal_db.is_file())
+
+
+class TestServeCorruptionCircuitBreaker(unittest.TestCase):
+    """Tests that `packrat serve` pauses on corrupt DB instead of crash-looping."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="packrat-serve-corrupt-"))
+        self.db_path = self.tmp / "repos.sqlite"
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _serve_args(self, *, once: bool = False) -> argparse.Namespace:
+        return argparse.Namespace(
+            once=once,
+            dry_run=False,
+            json=False,
+            http_listen=None,
+            personal_db=None,
+            server_config=None,
+            trust_edge_proxy=False,
+        )
+
+    def test_cmd_serve_once_returns_nonzero_with_recovery_hint_on_corrupt_db(
+        self,
+    ) -> None:
+        self.db_path.write_bytes(b"not a valid sqlite database at all")
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            rc = serve_cli.cmd_serve(self._serve_args(once=True), self.db_path)
+        self.assertEqual(rc, 1)
+        output = err.getvalue()
+        self.assertIn("not a database", output.lower())
+        self.assertIn("packrat auto-sync off", output)
+
+    def test_cmd_serve_pauses_once_on_corrupt_db_stops_cleanly_and_recovers_on_replace(
+        self,
+    ) -> None:
+        import os
+        import threading
+        import time
+
+        from sync_runtime import read_db_corrupt_state
+
+        self.db_path.write_bytes(b"corrupt sqlite header bytes")
+        stop = threading.Event()
+        err = io.StringIO()
+        rc_box: list[int] = []
+
+        # Part 1: Daemon pauses cleanly without crash-looping or log spam, exits 0 on stop.
+        with mock.patch("sys.stderr", err):
+            t = threading.Thread(
+                target=lambda: rc_box.append(
+                    serve_cli.cmd_serve(
+                        self._serve_args(once=False),
+                        self.db_path,
+                        stop=stop,
+                        corrupt_poll_s=0.05,
+                    )
+                )
+            )
+            t.start()
+            deadline = time.monotonic() + 3.0
+            while (
+                read_db_corrupt_state(self.db_path) is None
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.02)
+            state = read_db_corrupt_state(self.db_path)
+            self.assertIsNotNone(state)
+            # Wait through several poll intervals to verify no repeated error logging.
+            time.sleep(0.2)
+            self.assertTrue(
+                t.is_alive(), "serve must stay paused rather than exit-looping"
+            )
+            stop.set()
+            t.join(timeout=3.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(rc_box, [0])
+        logged = err.getvalue()
+        self.assertEqual(logged.count("database corruption detected"), 1, logged)
+        self.assertIn("packrat auto-sync off", logged)
+
+        # Part 2: While paused, replacing repos.sqlite with a healthy DB triggers auto-resume.
+        stop2 = threading.Event()
+        resumed = threading.Event()
+        err2 = io.StringIO()
+        rc_box2: list[int] = []
+
+        def fake_run(self_svc: Any, stop_evt: threading.Event, **_kwargs: Any) -> int:
+            resumed.set()
+            stop_evt.set()
+            return 0
+
+        with (
+            mock.patch("sys.stderr", err2),
+            mock.patch.object(serve_cli._lazy("PackratService"), "run", fake_run),
+        ):
+            t2 = threading.Thread(
+                target=lambda: rc_box2.append(
+                    serve_cli.cmd_serve(
+                        self._serve_args(once=False),
+                        self.db_path,
+                        stop=stop2,
+                        corrupt_poll_s=0.05,
+                    )
+                )
+            )
+            t2.start()
+            deadline = time.monotonic() + 3.0
+            while "pausing" not in err2.getvalue() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertIn("pausing", err2.getvalue())
+
+            # Deleting the corrupt file alone must NOT auto-resume into an empty DB.
+            self.db_path.unlink()
+            self.assertFalse(resumed.wait(timeout=0.2))
+            self.assertFalse(self.db_path.exists())
+
+            # Replace corrupt file with a fresh valid SQLite DB.
+            fresh_path = self.tmp / "fresh.sqlite"
+            PackratStore(fresh_path).close()
+            os.replace(fresh_path, self.db_path)
+
+            self.assertTrue(resumed.wait(timeout=3.0), err2.getvalue())
+            t2.join(timeout=3.0)
+        self.assertEqual(rc_box2, [0])
+        self.assertIsNone(read_db_corrupt_state(self.db_path))
+        self.assertIn("database recovered; resuming service", err2.getvalue())
+
+    def test_service_status_and_format_surface_paused_corrupt_state(self) -> None:
+        from sync_runtime import write_db_corrupt_state
+
+        store = PackratStore(self.db_path)
+        try:
+            write_db_corrupt_state(self.db_path, "database disk image is malformed")
+            st = service_status(store, now=1_000.0)
+            self.assertEqual(st["db_corrupt"], "database disk image is malformed")
+            text = format_service_status(st)
+            self.assertIn("paused", text.lower())
+            self.assertIn("database disk image is malformed", text)
+            self.assertIn("packrat auto-sync off", text)
+            self.assertIn("packrat repo add", text)
+        finally:
+            store.close()
+
+    def test_cmd_serve_once_and_dry_run_do_not_install_stop_handlers(self) -> None:
+        PackratStore(self.db_path).close()
+        for once, dry_run in ((True, False), (False, True)):
+            with self.subTest(once=once, dry_run=dry_run):
+                args = argparse.Namespace(
+                    once=once,
+                    dry_run=dry_run,
+                    json=True,
+                    http_listen=None,
+                    personal_db=None,
+                    server_config=None,
+                    trust_edge_proxy=False,
+                )
+                with (
+                    mock.patch.object(
+                        serve_cli, "install_stop_handlers", create=True
+                    ) as mock_install,
+                    mock.patch("sys.stdout", io.StringIO()),
+                    mock.patch("sys.stderr", io.StringIO()),
+                    mock.patch.object(
+                        serve_cli._lazy("PackratService"),
+                        "run_once",
+                        return_value=serve_cli._lazy("TickReport")(at=1000.0),
+                    ),
+                ):
+                    rc = serve_cli.cmd_serve(args, self.db_path)
+                self.assertEqual(rc, 0)
+                mock_install.assert_not_called()
+
+    def test_cmd_serve_corrupt_personal_db_targets_personal_db_and_resumes_on_replace(
+        self,
+    ) -> None:
+        import os
+        import threading
+        import time
+
+        from personal_store import PersonalStore
+        from sync_runtime import read_db_corrupt_state
+
+        PackratStore(self.db_path).close()
+        personal_db = self.tmp / "custom_users.sqlite"
+        personal_db.write_bytes(b"corrupt personal sqlite bytes")
+
+        args = argparse.Namespace(
+            once=False,
+            dry_run=False,
+            json=False,
+            http_listen=None,
+            personal_db=str(personal_db),
+            server_config=None,
+            trust_edge_proxy=False,
+        )
+        stop = threading.Event()
+        resumed = threading.Event()
+        err = io.StringIO()
+        rc_box: list[int] = []
+
+        def fake_run(self_svc: Any, stop_evt: threading.Event, **_kwargs: Any) -> int:
+            resumed.set()
+            stop_evt.set()
+            return 0
+
+        with (
+            mock.patch("sys.stderr", err),
+            mock.patch.object(serve_cli._lazy("PackratService"), "run", fake_run),
+        ):
+            t = threading.Thread(
+                target=lambda: rc_box.append(
+                    serve_cli.cmd_serve(
+                        args, self.db_path, stop=stop, corrupt_poll_s=0.05
+                    )
+                )
+            )
+            t.start()
+            deadline = time.monotonic() + 3.0
+            while (
+                read_db_corrupt_state(self.db_path) is None
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.02)
+            state = read_db_corrupt_state(self.db_path)
+            self.assertIsNotNone(state)
+            assert state is not None
+            self.assertEqual(state.corrupt_db_path, str(personal_db))
+
+            # Status on the healthy repos.sqlite surfaces personal.sqlite corruption.
+            healthy_store = PackratStore(self.db_path, read_only=True)
+            try:
+                st = service_status(healthy_store, now=1_000.0)
+                self.assertEqual(st.get("db_corrupt_path"), str(personal_db))
+                self.assertIn(str(personal_db), st.get("recovery_hint", ""))
+                self.assertNotIn(str(self.db_path), st.get("recovery_hint", ""))
+                self.assertNotIn("packrat repo add", st.get("recovery_hint", ""))
+            finally:
+                healthy_store.close()
+
+            # Replacing personal.sqlite (without touching repos.sqlite) resumes serve.
+            fresh_personal = self.tmp / "fresh_personal.sqlite"
+            PersonalStore(fresh_personal).close()
+            os.replace(fresh_personal, personal_db)
+
+            self.assertTrue(resumed.wait(timeout=3.0), err.getvalue())
+            t.join(timeout=3.0)
+        self.assertEqual(rc_box, [0])
+        self.assertIsNone(read_db_corrupt_state(self.db_path))
+        logged = err.getvalue()
+        self.assertIn(str(personal_db), logged)
+        self.assertNotIn(f"remove `{self.db_path}`", logged)
+        self.assertIn("database recovered; resuming service", logged)
+
+    def test_cmd_serve_value_error_pauses_when_db_corrupt_and_reraises_when_healthy(
+        self,
+    ) -> None:
+        import threading
+        import time
+
+        from sync_runtime import read_db_corrupt_state
+
+        # 1. Corrupt DB + ValueError("Invalid isoformat string") -> pauses cleanly.
+        PackratStore(self.db_path).close()
+        stop = threading.Event()
+        err = io.StringIO()
+        rc_box: list[int] = []
+
+        def corrupt_then_value_error(
+            self_svc: Any, stop_evt: threading.Event, **_kwargs: Any
+        ) -> int:
+            del stop_evt
+            self_svc.store.close()
+            self.db_path.write_bytes(b"corrupted page bytes")
+            raise ValueError("Invalid isoformat string: '\\x10\\x08'")
+
+        with (
+            mock.patch("sys.stderr", err),
+            mock.patch.object(
+                serve_cli._lazy("PackratService"), "run", corrupt_then_value_error
+            ),
+        ):
+            t = threading.Thread(
+                target=lambda: rc_box.append(
+                    serve_cli.cmd_serve(
+                        self._serve_args(once=False),
+                        self.db_path,
+                        stop=stop,
+                        corrupt_poll_s=0.05,
+                    )
+                )
+            )
+            t.start()
+            deadline = time.monotonic() + 3.0
+            while (
+                read_db_corrupt_state(self.db_path) is None
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.02)
+            self.assertIsNotNone(read_db_corrupt_state(self.db_path))
+            stop.set()
+            t.join(timeout=3.0)
+        self.assertEqual(rc_box, [0])
+        self.assertIn("database corruption detected", err.getvalue())
+
+        # 2. Healthy DB + genuine ValueError -> re-raises unchanged.
+        healthy = self.tmp / "healthy.sqlite"
+        PackratStore(healthy).close()
+
+        def genuine_value_error(
+            self_svc: Any, stop_evt: threading.Event, **_kwargs: Any
+        ) -> int:
+            del self_svc, stop_evt
+            raise ValueError("unexpected genuine bug")
+
+        with (
+            mock.patch.object(
+                serve_cli._lazy("PackratService"), "run", genuine_value_error
+            ),
+            self.assertRaisesRegex(ValueError, "unexpected genuine bug"),
+        ):
+            serve_cli.cmd_serve(self._serve_args(once=False), healthy)
 
 
 if __name__ == "__main__":

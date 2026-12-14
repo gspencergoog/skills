@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+from db_store import probe_db_corruption
 from gh_transport import BudgetDeferred, GhApiError
 from models import (
     RepoConfig,
@@ -42,7 +43,12 @@ from models import (
     iso_at,
 )
 from rate_budget import Priority
-from sync_runtime import SyncLockInfo, acquire_sync_lock
+from sync_runtime import (
+    SyncLockInfo,
+    acquire_sync_lock,
+    is_db_corruption_error,
+    stat_file_token,
+)
 
 try:
     from .managed_git import GitResult, git_dir, remove_git
@@ -204,6 +210,14 @@ ChildSpawner = Callable[[Sequence[str]], ChildProcess]
 ScopedChildArgv = Callable[[Sequence[int]], Sequence[str]]
 
 
+class DatabaseCorruptError(sqlite3.DatabaseError):
+    """Raised by `PackratService.run()` when SQLite reports database corruption."""
+
+    def __init__(self, message: str, *, db_path: Path | None = None) -> None:
+        super().__init__(message)
+        self.db_path = db_path
+
+
 @dataclass
 class TickReport:
     """What one `run_once()` tick did.
@@ -255,6 +269,8 @@ class TickReport:
     yielded: list[str] = field(default_factory=list)
     upgrade_detected: bool = False
     wal_checkpoint: tuple[int, int, int] | None = None
+    db_corrupt: str | None = None
+    db_corrupt_path: Path | None = None
 
 
 class _PopenChild:
@@ -280,20 +296,28 @@ class _PopenChild:
                 self._proc.wait(timeout=2)
 
 
-def _nice_child() -> None:
-    os.nice(CHILD_NICE)
+def _apply_child_nice(pid: int) -> None:
+    """Raises `pid`'s niceness by `CHILD_NICE` without running `preexec_fn` after `fork()`."""
+    getpriority = getattr(os, "getpriority", None)
+    setpriority = getattr(os, "setpriority", None)
+    prio_process = getattr(os, "PRIO_PROCESS", None)
+    if getpriority is None or setpriority is None or prio_process is None:
+        return
+    with contextlib.suppress(OSError):
+        current = int(getpriority(prio_process, 0))
+        setpriority(prio_process, pid, min(19, current + CHILD_NICE))
 
 
 def spawn_niced_child(argv: Sequence[str]) -> ChildProcess:
-    """Starts `argv` in a new session with `os.nice(10)`, detached from stdio."""
+    """Starts `argv` in a new session with raised niceness, detached from stdio."""
     proc = subprocess.Popen(
         list(argv),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
-        preexec_fn=_nice_child,  # noqa: PLW1509 - the service is single-threaded
     )
+    _apply_child_nice(proc.pid)
     return _PopenChild(proc)
 
 
@@ -341,16 +365,6 @@ def _init_heartbeat_health(store: Any) -> tuple[str | None, int]:
     return None, 0
 
 
-def _file_header_token(path: Path) -> tuple[int, int, bytes]:
-    """Reads `(mtime_ns, size, header_136b)` for change detection without SQL queries."""
-    try:
-        with path.open("rb") as handle:
-            st = os.fstat(handle.fileno())
-            return st.st_mtime_ns, st.st_size, handle.read(136)
-    except OSError:
-        return 0, 0, b""
-
-
 def _store_db_token(store: Any) -> Any:
     """Returns a zero-SQL mutation token for a SQLite store, or None for test doubles."""
     conn = getattr(store, "conn", None)
@@ -364,8 +378,9 @@ def _store_db_token(store: Any) -> Any:
     path = Path(db_path)
     return (
         conn.total_changes,
-        _file_header_token(path),
-        _file_header_token(Path(f"{path}-wal")),
+        stat_file_token(path),
+        stat_file_token(Path(f"{path}-wal")),
+        stat_file_token(Path(f"{path}-shm")),
     )
 
 
@@ -521,6 +536,7 @@ class PackratService:
         self._next_viewer = 0.0
         self._next_timeline = 0.0
         self._next_prune = 0.0
+        self._wal_checkpoint_due = False
         self._next_child = 0.0
         self._last_mirror: float | None = None
         self._pending_mirror: set[int] = set()
@@ -593,6 +609,57 @@ class PackratService:
         child_pid = self.child.pid if self.child is not None else None
         return not (child_pid is not None and (holder is None or holder == child_pid))
 
+    def _personal_db_path(self) -> Path | None:
+        raw = getattr(self.personal_store, "db_path", None)
+        return Path(raw) if raw is not None and str(raw) != ":memory:" else None
+
+    def _main_db_path(self) -> Path | None:
+        raw = getattr(self.store, "db_path", None)
+        return Path(raw) if raw is not None and str(raw) != ":memory:" else None
+
+    def _call_personal(self, call: Callable[[], Any]) -> Any:
+        """Runs a `personal_store` call, tagging corruption errors with `personal_store.db_path`."""
+        try:
+            return call()
+        except sqlite3.DatabaseError as exc:
+            if is_db_corruption_error(exc):
+                raise DatabaseCorruptError(
+                    str(exc), db_path=self._personal_db_path()
+                ) from exc
+            raise
+
+    def _probe_corrupt_db(self) -> tuple[Path | None, str | None]:
+        """Probes `personal_store` then `store` with `PRAGMA quick_check(1)`."""
+        for candidate in (self._personal_db_path(), self._main_db_path()):
+            if candidate is None:
+                continue
+            err = probe_db_corruption(candidate)
+            if err is not None:
+                return candidate, err
+        return None, None
+
+    def _note_db_corruption(
+        self,
+        worker: str,
+        exc: sqlite3.DatabaseError,
+        report: TickReport,
+        *,
+        db_path: Path | None = None,
+    ) -> None:
+        """Records SQLite corruption on `report` so the service pauses cleanly."""
+        msg = str(exc)
+        if report.db_corrupt is None:
+            resolved_path = db_path or (
+                exc.db_path if isinstance(exc, DatabaseCorruptError) else None
+            )
+            if resolved_path is None:
+                probed_path, _ = self._probe_corrupt_db()
+                resolved_path = probed_path or self._main_db_path()
+            report.db_corrupt = msg
+            report.db_corrupt_path = resolved_path
+            self.log(f"database corruption detected in {worker}: {msg}")
+        report.errors.append(f"{worker}: {msg}")
+
     def _note_sqlite_error(
         self, worker: str, exc: sqlite3.OperationalError, report: TickReport
     ) -> None:
@@ -621,7 +688,16 @@ class PackratService:
             report.errors.append(f"{worker}: {exc}")
             self.log(f"{worker} failed: {exc}")
             return False, None
-        except sqlite3.OperationalError as exc:
+        except subprocess.TimeoutExpired as exc:
+            report.errors.append(f"{worker}: {exc}")
+            self.log(f"{worker} failed: {exc}")
+            return False, None
+        except sqlite3.DatabaseError as exc:
+            if is_db_corruption_error(exc):
+                self._note_db_corruption(worker, exc, report)
+                return False, None
+            if not isinstance(exc, sqlite3.OperationalError):
+                raise
             if self._check_upgrade(report, force_db=True):
                 return False, None
             self._note_sqlite_error(worker, exc, report)
@@ -728,7 +804,7 @@ class PackratService:
     def _drain_user_requests(self, now: float, report: TickReport) -> None:
         if self.personal_store is None:
             return
-        pairs = self.personal_store.take_user_refresh_requests()
+        pairs = self._call_personal(self.personal_store.take_user_refresh_requests)
         if not pairs:
             return
         by_owner = self._group_user_refresh_pairs(pairs, report.requested)
@@ -761,7 +837,8 @@ class PackratService:
             self._requeue.extend(k for k in keys if k not in self._requeue)
 
     def _requeue_user_failed(self, now: float) -> None:
-        if self.personal_store is None or not self._user_requeue:
+        personal_store = self.personal_store
+        if personal_store is None or not self._user_requeue:
             self._user_requeue = []
             return
         keep: list[tuple[str, str]] = []
@@ -777,7 +854,9 @@ class PackratService:
             keep.append(pair)
         self._user_requeue = []
         if keep:
-            self.personal_store.requeue_user_refresh_requests(keep, now)
+            self._call_personal(
+                lambda: personal_store.requeue_user_refresh_requests(keep, now)
+            )
 
     def _requeue_failed(self, now: float) -> None:
         """Re-queues this tick's failed refresh requests, dropping repeat failures."""
@@ -1259,7 +1338,18 @@ class PackratService:
         beat_at = max(now, self.clock())
         try:
             self._write_store_heartbeat(beat_at)
-        except sqlite3.OperationalError as exc:
+        except sqlite3.DatabaseError as exc:
+            if is_db_corruption_error(exc):
+                if report is not None:
+                    self._note_db_corruption(
+                        "heartbeat", exc, report, db_path=self._main_db_path()
+                    )
+                    return
+                raise DatabaseCorruptError(
+                    str(exc), db_path=self._main_db_path()
+                ) from exc
+            if not isinstance(exc, sqlite3.OperationalError):
+                raise
             if report is not None:
                 report.errors.append(f"heartbeat: {exc}")
             self.log(f"heartbeat failed: {exc}")
@@ -1294,24 +1384,56 @@ class PackratService:
             and self._next_watch_expiry <= iso_at(now)
         )
 
+    def _maybe_run_deferred_wal_checkpoint(self, report: TickReport) -> None:
+        """Runs a due WAL truncate checkpoint when no child is running (before spawning another)."""
+        if not self._wal_checkpoint_due or self.child is not None:
+            return
+        try:
+            self._run_wal_checkpoint(report)
+            self._wal_checkpoint_due = False
+        except sqlite3.DatabaseError as exc:
+            if is_db_corruption_error(exc):
+                self._note_db_corruption(
+                    "housekeeping", exc, report, db_path=self._main_db_path()
+                )
+                return
+            if not isinstance(exc, sqlite3.OperationalError):
+                raise
+            if self._check_upgrade(report, force_db=True):
+                return
+            self._note_sqlite_error("housekeeping", exc, report)
+
     def _housekeeping(
         self, now: float, active: Sequence[WatchLease], report: TickReport
     ) -> None:
+        if report.db_corrupt is not None:
+            return
         prune_due = now >= self._next_prune
         if self._check_upgrade(report, force_db=prune_due):
             return
         try:
             if self._should_prune_watches(now):
                 self.store.prune_expired_watches(now)
-                if self.personal_store is not None:
-                    self.personal_store.prune_expired_watches(now)
+                personal_store = self.personal_store
+                if personal_store is not None:
+                    self._call_personal(
+                        lambda: personal_store.prune_expired_watches(now)
+                    )
                 self._next_watch_expiry = _earliest_lease_expiry(active)
             if prune_due:
                 self.store.prune(now)
                 report.pruned = True
                 self._next_prune = now + PRUNE_INTERVAL_S
+                self._wal_checkpoint_due = True
+            if self._wal_checkpoint_due and self.child is None:
                 self._run_wal_checkpoint(report)
-        except sqlite3.OperationalError as exc:
+                self._wal_checkpoint_due = False
+        except sqlite3.DatabaseError as exc:
+            if is_db_corruption_error(exc):
+                self._note_db_corruption("housekeeping", exc, report)
+                return
+            if not isinstance(exc, sqlite3.OperationalError):
+                raise
             if self._check_upgrade(report, force_db=True):
                 return
             self._note_sqlite_error("housekeeping", exc, report)
@@ -1327,8 +1449,9 @@ class PackratService:
 
         Order: reap the child, drain refresh requests, poll signals and due
         check runs, refresh dirty and sweep-due leased items, then the viewer,
-        `items` timelines, mirror, and backfill child when due, and finally
-        housekeeping (upgrade check, pruning, WAL truncate, and heartbeat).
+        `items` timelines, mirror, any deferred WAL truncate checkpoint, and
+        backfill child when due, and finally housekeeping (upgrade check,
+        pruning, WAL truncate, and heartbeat).
         """
         moment = self.clock() if now is None else now
         report = TickReport(at=moment)
@@ -1338,8 +1461,11 @@ class PackratService:
             self._drain_pending_deletes(report)
             self._drain_requests(moment, report)
             active = list(self.store.active_watches(moment))
-            if self.personal_store is not None:
-                active.extend(self.personal_store.active_watches(moment))
+            personal_store = self.personal_store
+            if personal_store is not None:
+                active.extend(
+                    self._call_personal(lambda: personal_store.active_watches(moment))
+                )
             self._update_watch_expiry_cache(active)
             leases = _leases_by_key(active)
             dirty = _Dirty()
@@ -1357,25 +1483,52 @@ class PackratService:
             if report.mirror_ran:
                 self._drain_requests(moment, report)
             self._requeue_failed(moment)
-        except sqlite3.OperationalError as exc:
-            if not self._check_upgrade(report, force_db=True):
-                self._note_sqlite_error("sqlite", exc, report)
-        self._maybe_spawn_child(moment, report)
-        self._housekeeping(moment, active, report)
+        except sqlite3.DatabaseError as exc:
+            if is_db_corruption_error(exc):
+                self._note_db_corruption("sqlite", exc, report)
+            elif isinstance(exc, sqlite3.OperationalError):
+                if not self._check_upgrade(report, force_db=True):
+                    self._note_sqlite_error("sqlite", exc, report)
+            else:
+                raise
+        except ValueError as exc:
+            corrupt_path, probe_err = self._probe_corrupt_db()
+            if probe_err is None:
+                raise
+            self._note_db_corruption(
+                "sqlite",
+                DatabaseCorruptError(f"{exc} ({probe_err})", db_path=corrupt_path),
+                report,
+                db_path=corrupt_path,
+            )
+        if report.db_corrupt is None:
+            self._maybe_run_deferred_wal_checkpoint(report)
+        if report.db_corrupt is None:
+            self._maybe_spawn_child(moment, report)
+            self._housekeeping(moment, active, report)
         return report
 
-    def run(self, stop: threading.Event) -> int:
+    def run(self, stop: threading.Event, *, install_signals: bool = True) -> int:
         """Ticks until `stop` is set or an upgrade is detected, then stops the child and returns 0.
 
-        When called from the main thread, SIGTERM and SIGINT set `stop`, so the
-        current tick finishes before the service exits.
+        When called from the main thread with `install_signals=True`, SIGTERM
+        and SIGINT set `stop`, so the current tick finishes before the service
+        exits.
+
+        Raises:
+            DatabaseCorruptError: When SQLite reports database corruption so the
+                caller can close the database and pause instead of crash-looping.
         """
-        restore = install_stop_handlers(stop)
+        restore = install_stop_handlers(stop) if install_signals else (lambda: None)
         try:
             if self._upgrade_drift_reason(force_db=True) is None:
                 self._beat(self.clock())
             while not stop.is_set():
                 report = self.run_once()
+                if report.db_corrupt is not None:
+                    raise DatabaseCorruptError(
+                        report.db_corrupt, db_path=report.db_corrupt_path
+                    )
                 if report.upgrade_detected:
                     break
                 stop.wait(self.tick_s)
