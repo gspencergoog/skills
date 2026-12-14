@@ -210,6 +210,14 @@ def _read_local_tip(repo_dir: Path, branch: str) -> str:
     return lines[0].strip() if lines else ""
 
 
+def _read_local_tip_fallback(repo_dir: Path, branch: str, fallback: str) -> str:
+    """Best-effort `_read_local_tip` for already-failed/timed-out branches."""
+    try:
+        return _read_local_tip(repo_dir, branch)
+    except subprocess.TimeoutExpired:
+        return fallback
+
+
 def _parse_ls_remote_output(stdout: str, branch: str) -> tuple[str, str]:
     """Extracts `(remote_default_branch, tip_sha)` from `git ls-remote --symref`."""
     default_branch = ""
@@ -285,6 +293,16 @@ def check_remote(
         return GitResult(
             repo.repo_id, "", "", "", round(time.monotonic() - started, 3), str(exc)
         )
+    except subprocess.TimeoutExpired:
+        return GitResult(
+            repo.repo_id,
+            "",
+            "",
+            "",
+            round(time.monotonic() - started, 3),
+            error="ls-remote timed out",
+            timed_out=True,
+        )
 
     patterns = ["HEAD", f"refs/heads/{branch}"] if branch else ["HEAD"]
     args = ["ls-remote", "--symref", "--", clone_url, *patterns]
@@ -316,7 +334,18 @@ def check_remote(
             elapsed,
             error=_classify_git_error(repo, clone_url, res.stderr),
         )
-    remote_default, tip = _parse_ls_remote_output(res.stdout, branch)
+    try:
+        remote_default, tip = _parse_ls_remote_output(res.stdout, branch)
+    except subprocess.TimeoutExpired:
+        return GitResult(
+            repo.repo_id,
+            "",
+            "",
+            "",
+            round(time.monotonic() - started, 3),
+            error="ls-remote timed out",
+            timed_out=True,
+        )
     return GitResult(repo.repo_id, "", tip, remote_default, elapsed)
 
 
@@ -420,6 +449,7 @@ def _run_fetch_locked(
     timeout_s: int,
     maintenance: Literal["skip", "auto"],
     extra_git_config: Sequence[str],
+    old_tip: str = "",
 ) -> tuple[str, bool, str]:
     """Runs `git fetch` + optional `git maintenance run --auto`; returns `(new_tip, timed_out, err)`."""
     _clean_stale_tmp_packs(repo_dir)
@@ -433,21 +463,35 @@ def _run_fetch_locked(
             extra_config=extra_git_config,
         )
     except subprocess.TimeoutExpired:
-        return _read_local_tip(repo_dir, branch), True, "git fetch timed out"
+        return (
+            _read_local_tip_fallback(repo_dir, branch, old_tip),
+            True,
+            "git fetch timed out",
+        )
     if res.returncode != 0:
         return (
-            _read_local_tip(repo_dir, branch),
+            _read_local_tip_fallback(repo_dir, branch, old_tip),
             False,
             _classify_git_error(repo, clone_url, res.stderr),
         )
     if maintenance == "auto":
-        run_git_command(
-            repo_dir,
-            ["maintenance", "run", "--auto"],
-            timeout=min(timeout_s, 300),
-            extra_config=extra_git_config,
-        )
-    return _read_local_tip(repo_dir, branch), False, ""
+        try:
+            run_git_command(
+                repo_dir,
+                ["maintenance", "run", "--auto"],
+                timeout=min(timeout_s, 300),
+                extra_config=extra_git_config,
+            )
+        except subprocess.TimeoutExpired:
+            return (
+                _read_local_tip_fallback(repo_dir, branch, old_tip),
+                True,
+                "git maintenance timed out",
+            )
+    try:
+        return _read_local_tip(repo_dir, branch), False, ""
+    except subprocess.TimeoutExpired:
+        return old_tip, True, "git rev-parse timed out"
 
 
 def _resolve_branch_from_remote(
@@ -487,12 +531,23 @@ def _converge_and_fetch_ensure(
     marker = target / _CLONING_MARKER
     if not target.exists():
         target.parent.mkdir(parents=True, exist_ok=True)
-        init_res = run_git_command(
-            None,
-            ["init", "--bare", "--", str(target)],
-            timeout=30,
-            extra_config=extra_git_config,
-        )
+        try:
+            init_res = run_git_command(
+                None,
+                ["init", "--bare", "--", str(target)],
+                timeout=30,
+                extra_config=extra_git_config,
+            )
+        except subprocess.TimeoutExpired:
+            return GitResult(
+                repo.repo_id,
+                old_tip,
+                old_tip,
+                discovered,
+                round(time.monotonic() - started, 3),
+                "git init --bare timed out",
+                timed_out=True,
+            )
         if init_res.returncode != 0:
             err = init_res.stderr.strip() or "git init --bare failed"
             return GitResult(
@@ -506,6 +561,16 @@ def _converge_and_fetch_ensure(
         marker.write_text("cloning\n", encoding="utf-8")
     try:
         _converge_repo_config(target, clone_url, branch, extra_git_config)
+    except subprocess.TimeoutExpired:
+        return GitResult(
+            repo.repo_id,
+            old_tip,
+            old_tip,
+            discovered,
+            round(time.monotonic() - started, 3),
+            "git config timed out",
+            timed_out=True,
+        )
     except RuntimeError as exc:
         return GitResult(
             repo.repo_id,
@@ -526,6 +591,7 @@ def _converge_and_fetch_ensure(
         timeout_s=timeout_s,
         maintenance="skip",
         extra_git_config=extra_git_config,
+        old_tip=old_tip,
     )
     if reporter is not None:
         summary = (
@@ -565,6 +631,16 @@ def ensure_git(
         return GitResult(
             repo.repo_id, "", "", "", round(time.monotonic() - started, 3), str(exc)
         )
+    except subprocess.TimeoutExpired:
+        return GitResult(
+            repo.repo_id,
+            "",
+            "",
+            "",
+            round(time.monotonic() - started, 3),
+            "git branch validation timed out",
+            timed_out=True,
+        )
 
     with _repo_lock(root, repo.repo_id, blocking=blocking_lock) as locked:
         if not locked:
@@ -578,10 +654,31 @@ def ensure_git(
             )
         _assert_safe_dir(root, repo.owner, repo.name)
         marker = target / _CLONING_MARKER
-        old_tip = _read_local_tip(target, branch) if branch else ""
+        try:
+            old_tip = _read_local_tip(target, branch) if branch else ""
+        except subprocess.TimeoutExpired:
+            return GitResult(
+                repo.repo_id,
+                "",
+                "",
+                "",
+                round(time.monotonic() - started, 3),
+                "git rev-parse timed out",
+                timed_out=True,
+            )
         if target.exists() and not marker.exists() and old_tip:
             try:
                 _converge_repo_config(target, repo.clone_url, branch, extra_git_config)
+            except subprocess.TimeoutExpired:
+                return GitResult(
+                    repo.repo_id,
+                    old_tip,
+                    old_tip,
+                    "",
+                    round(time.monotonic() - started, 3),
+                    "git config timed out",
+                    timed_out=True,
+                )
             except RuntimeError as exc:
                 return GitResult(
                     repo.repo_id,
@@ -607,7 +704,18 @@ def ensure_git(
                 round(time.monotonic() - started, 3),
                 probe_err,
             )
-        old_tip = _read_local_tip(target, branch)
+        try:
+            old_tip = _read_local_tip(target, branch)
+        except subprocess.TimeoutExpired:
+            return GitResult(
+                repo.repo_id,
+                old_tip,
+                old_tip,
+                discovered,
+                round(time.monotonic() - started, 3),
+                "git rev-parse timed out",
+                timed_out=True,
+            )
         return _converge_and_fetch_ensure(
             target,
             repo,
@@ -641,6 +749,16 @@ def fetch_git(
         return GitResult(
             repo.repo_id, "", "", "", round(time.monotonic() - started, 3), str(exc)
         )
+    except subprocess.TimeoutExpired:
+        return GitResult(
+            repo.repo_id,
+            "",
+            "",
+            "",
+            round(time.monotonic() - started, 3),
+            "git branch validation timed out",
+            timed_out=True,
+        )
 
     if not target.exists():
         return ensure_git(
@@ -662,9 +780,30 @@ def fetch_git(
                 "repo lock held",
             )
         _assert_safe_dir(root, repo.owner, repo.name)
-        old_tip = _read_local_tip(target, branch)
+        try:
+            old_tip = _read_local_tip(target, branch)
+        except subprocess.TimeoutExpired:
+            return GitResult(
+                repo.repo_id,
+                "",
+                "",
+                "",
+                round(time.monotonic() - started, 3),
+                "git rev-parse timed out",
+                timed_out=True,
+            )
         try:
             _converge_repo_config(target, clone_url, branch, extra_git_config)
+        except subprocess.TimeoutExpired:
+            return GitResult(
+                repo.repo_id,
+                old_tip,
+                old_tip,
+                "",
+                round(time.monotonic() - started, 3),
+                "git config timed out",
+                timed_out=True,
+            )
         except RuntimeError as exc:
             return GitResult(
                 repo.repo_id,
@@ -681,6 +820,7 @@ def fetch_git(
             timeout_s=timeout_s,
             maintenance=maintenance,
             extra_git_config=extra_git_config,
+            old_tip=old_tip,
         )
         discovered = ""
         if "couldn't find remote ref" in fetch_err.lower():
@@ -698,7 +838,11 @@ def fetch_git(
                         timeout_s=timeout_s,
                         maintenance=maintenance,
                         extra_git_config=extra_git_config,
+                        old_tip=old_tip,
                     )
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    fetch_err = "git config timed out"
                 except RuntimeError as exc:
                     fetch_err = str(exc)
         marker = target / _CLONING_MARKER

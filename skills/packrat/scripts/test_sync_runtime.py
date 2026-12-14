@@ -473,5 +473,121 @@ class TestAutoSyncRunState(unittest.TestCase):
                 self.assertIsNone(read_auto_sync_run_state(db_path))
 
 
+class TestDbCorruptState(unittest.TestCase):
+    """Tests SQLite corruption error classification and serve-corrupt.json sidecar."""
+
+    def test_is_db_corruption_error_classifies_only_corruption_errors(self) -> None:
+        import sqlite3
+
+        from sync_runtime import is_db_corruption_error
+
+        self.assertTrue(
+            is_db_corruption_error(
+                sqlite3.DatabaseError("database disk image is malformed")
+            )
+        )
+        self.assertTrue(
+            is_db_corruption_error(sqlite3.DatabaseError("file is not a database"))
+        )
+        self.assertTrue(
+            is_db_corruption_error(
+                sqlite3.OperationalError("malformed database schema (commits)")
+            )
+        )
+        self.assertFalse(
+            is_db_corruption_error(sqlite3.OperationalError("database is locked"))
+        )
+        self.assertFalse(
+            is_db_corruption_error(sqlite3.OperationalError("no such column: foo"))
+        )
+        self.assertFalse(
+            is_db_corruption_error(
+                sqlite3.OperationalError("malformed MATCH expression: [foo")
+            )
+        )
+        self.assertFalse(
+            is_db_corruption_error(sqlite3.IntegrityError("UNIQUE constraint failed"))
+        )
+        self.assertFalse(
+            is_db_corruption_error(RuntimeError("database disk image is malformed"))
+        )
+
+    def test_corrupt_state_round_trips_and_invalidates_when_db_replaced(self) -> None:
+        from sync_runtime import (
+            SERVE_CORRUPT_STATE_FILENAME,
+            clear_db_corrupt_state,
+            read_db_corrupt_state,
+            write_db_corrupt_state,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "repos.sqlite"
+            db_path.write_bytes(b"corrupt-bytes")
+            written = write_db_corrupt_state(
+                db_path, "database disk image is malformed"
+            )
+            self.assertEqual(written, db_path.parent / SERVE_CORRUPT_STATE_FILENAME)
+            state = read_db_corrupt_state(db_path)
+            self.assertIsNotNone(state)
+            assert state is not None
+            self.assertEqual(state.error, "database disk image is malformed")
+            self.assertEqual(state.db_ino, db_path.stat().st_ino)
+
+            # Replacing the DB with a new file (new inode) invalidates the old marker.
+            rebuilt = Path(tmp) / "rebuilt.sqlite"
+            rebuilt.write_bytes(b"fresh")
+            os.replace(rebuilt, db_path)
+            self.assertIsNone(read_db_corrupt_state(db_path))
+
+            # Explicit clear removes the sidecar file.
+            write_db_corrupt_state(db_path, "file is not a database")
+            self.assertIsNotNone(read_db_corrupt_state(db_path))
+            clear_db_corrupt_state(db_path)
+            self.assertFalse(written.exists())
+            self.assertIsNone(read_db_corrupt_state(db_path))
+
+    def test_probe_db_corruption_and_personal_db_corrupt_state(self) -> None:
+        import sqlite3
+
+        from db_store import probe_db_corruption
+        from sync_runtime import (
+            read_db_corrupt_state,
+            write_db_corrupt_state,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.sqlite"
+            self.assertIsNone(probe_db_corruption(missing))
+
+            healthy = Path(tmp) / "repos.sqlite"
+            conn = sqlite3.connect(str(healthy))
+            try:
+                conn.execute("CREATE TABLE t(x INT)")
+                conn.commit()
+            finally:
+                conn.close()
+            self.assertIsNone(probe_db_corruption(healthy))
+
+            personal = Path(tmp) / "personal.sqlite"
+            personal.write_bytes(b"corrupt personal db bytes")
+            err = probe_db_corruption(personal)
+            self.assertIsNotNone(err)
+            assert err is not None
+            self.assertIn("not a database", err.lower())
+
+            # Sidecar stored beside repos.sqlite tracks personal.sqlite's inode.
+            write_db_corrupt_state(healthy, err, corrupt_db_path=personal)
+            state = read_db_corrupt_state(healthy)
+            self.assertIsNotNone(state)
+            assert state is not None
+            self.assertEqual(state.corrupt_db_path, str(personal))
+
+            # Replacing personal.sqlite invalidates the sidecar even though repos.sqlite didn't change.
+            fresh_personal = Path(tmp) / "fresh_personal.sqlite"
+            fresh_personal.write_bytes(b"replacement")
+            os.replace(fresh_personal, personal)
+            self.assertIsNone(read_db_corrupt_state(healthy))
+
+
 if __name__ == "__main__":
     unittest.main()

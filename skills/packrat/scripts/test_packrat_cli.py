@@ -3255,6 +3255,53 @@ class TestRemoteAndHybridCli(unittest.TestCase):
                     offenders.append(f"{path.relative_to(skill_root)}:{token}")
         self.assertEqual(offenders, [])
 
+    def test_status_reports_corrupt_db_with_recovery_hint_text_and_json(self) -> None:
+        corrupt_db = self.base / "corrupt.sqlite"
+        corrupt_db.write_bytes(b"corrupt sqlite file header")
+
+        out_text = io.StringIO()
+        err_text = io.StringIO()
+        with mock.patch("sys.stdout", out_text), mock.patch("sys.stderr", err_text):
+            rc_text = packrat.main(["--db", str(corrupt_db), "status"])
+        self.assertEqual(rc_text, 1)
+        combined = out_text.getvalue() + err_text.getvalue()
+        self.assertIn("CORRUPT", combined)
+        self.assertIn("packrat auto-sync off", combined)
+        self.assertIn("packrat repo add", combined)
+
+        out_json = io.StringIO()
+        err_json = io.StringIO()
+        with mock.patch("sys.stdout", out_json), mock.patch("sys.stderr", err_json):
+            rc_json = packrat.main(["--db", str(corrupt_db), "status", "--json"])
+        self.assertEqual(rc_json, 1)
+        parsed = json.loads(out_json.getvalue())
+        self.assertTrue(parsed["database_corrupt"])
+        self.assertIn("not a database", parsed["database_error"].lower())
+        self.assertIn("packrat auto-sync off", parsed["recovery_hint"])
+        self.assertIn("packrat repo add", parsed["recovery_hint"])
+
+    def test_import_corrupt_source_against_healthy_db_omits_delete_target_db_hint(
+        self,
+    ) -> None:
+        from db_store import PackratStore
+
+        healthy_db = self.base / "healthy_repos.sqlite"
+        PackratStore(healthy_db).close()
+        bad_source = self.base / "bad_export.sqlite"
+        bad_source.write_bytes(b"corrupt export snapshot bytes")
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            rc = packrat.main(
+                ["--db", str(healthy_db), "import", str(bad_source), "--progress", "off"]
+            )
+        self.assertEqual(rc, 1)
+        err_text = err.getvalue()
+        self.assertIn("Error:", err_text)
+        self.assertNotIn(f"remove `{healthy_db}`", err_text)
+        self.assertNotIn("packrat auto-sync off", err_text)
+
 
 if __name__ == "__main__":
     unittest.main()

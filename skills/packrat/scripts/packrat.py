@@ -58,6 +58,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "PackratStore": ("db_store", "PackratStore"),
     "render_init_sql": ("db_store", "render_init_sql"),
     "preview_import_database": ("db_store", "preview_import_database"),
+    "probe_db_corruption": ("db_store", "probe_db_corruption"),
     "validate_import_preflight": ("db_store", "validate_import_preflight"),
     "ensure_onnx_model": ("embedder", "ensure_onnx_model"),
     "get_default_embedder": ("embedder", "get_default_embedder"),
@@ -128,6 +129,9 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "write_git_poll": ("serve_cli", "write_git_poll"),
     "AutoSyncRunRecord": ("sync_runtime", "AutoSyncRunRecord"),
     "LockMode": ("sync_runtime", "LockMode"),
+    "db_corruption_recovery_hint": ("sync_runtime", "db_corruption_recovery_hint"),
+    "is_db_corruption_error": ("sync_runtime", "is_db_corruption_error"),
+    "read_db_corrupt_state": ("sync_runtime", "read_db_corrupt_state"),
     "SyncLockInfo": ("sync_runtime", "SyncLockInfo"),
     "SymbolParsers": ("symbol_parsers", "SymbolParsers"),
     "add_parsers_parser": ("parsers_cli", "add_parsers_parser"),
@@ -556,22 +560,36 @@ def _managed_git_status_payload(
     store: PackratStore, repo: RepoConfig, now: float
 ) -> dict[str, Any]:
     root = store.git_root
-    disk = (
-        _lazy("git_status")(root, repo)
-        if root is not None
-        else {
+    status_timed_out = False
+    if root is not None:
+        try:
+            disk = _lazy("git_status")(root, repo)
+        except subprocess.TimeoutExpired:
+            status_timed_out = True
+            disk = {
+                "git_dir": None,
+                "exists": True,
+                "cloning": False,
+                "local_tip": "",
+                "size_bytes": 0,
+            }
+    else:
+        disk = {
             "git_dir": None,
             "exists": False,
             "cloning": False,
             "local_tip": "",
             "size_bytes": 0,
         }
-    )
     poll = _lazy("read_git_poll")(store, repo.repo_id)
     local_tip = str(disk.get("local_tip") or "")
     remote_tip = str(poll.get("remote_sha") or "")
     fetched_at = poll.get("fetched_at")
-    last_error = str(poll.get("last_error") or "")
+    last_error = (
+        "git status timed out"
+        if status_timed_out
+        else str(poll.get("last_error") or "")
+    )
     backoff = float(poll.get("backoff_until") or 0.0)
     size_bytes = int(disk.get("size_bytes") or 0)
     state, line = _format_managed_git_line(
@@ -809,6 +827,50 @@ def _cmd_status_missing_local(args: argparse.Namespace, db_path: Path) -> int:
     return 0
 
 
+def _cmd_status_corrupt_local(
+    args: argparse.Namespace, db_path: Path, error: str
+) -> int:
+    """Emits a clear status report and recovery hint when `db_path` is corrupted."""
+    auto_sync = _lazy("get_auto_sync_status")(db_path=db_path)
+    corrupt_state = _lazy("read_db_corrupt_state")(db_path)
+    hint = _lazy("db_corruption_recovery_hint")(db_path)
+    service_info: dict[str, Any] = {
+        "pid": corrupt_state.pid if corrupt_state else None,
+        "started_at": None,
+        "beat_at": None,
+        "beat_age_s": None,
+        "version": None,
+        "expected_version": None,
+        "code_stale": False,
+        "last_ok_at": None,
+        "consecutive_failed_ticks": 0,
+        "leases_by_consumer": {},
+        "db_corrupt": corrupt_state.error if corrupt_state else error,
+        "db_corrupt_detected_at": corrupt_state.detected_at if corrupt_state else None,
+        "recovery_hint": hint,
+    }
+    payload: dict[str, Any] = {
+        "db_path": str(db_path),
+        "init_sql_path": str(db_path.parent / INIT_SQL_FILENAME),
+        "database_corrupt": True,
+        "database_error": error,
+        "recovery_hint": hint,
+        "auto_sync": asdict(auto_sync),
+        "service": service_info,
+        "repos": [],
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 1
+    print(f"Database: {db_path} (CORRUPT: {error})")
+    print(_format_auto_sync_mode(auto_sync))
+    if corrupt_state is not None:
+        print(_lazy("format_service_status")(service_info))
+    else:
+        print(f"Hint: {hint}")
+    return 1
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     """Handles `packrat status`."""
     cfg = _client_config_for(args)
@@ -817,8 +879,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         return _cmd_status_remote(args, cfg)
     if not db_path.is_file():
         return _cmd_status_missing_local(args, db_path)
-    store = _open_store(args.db, read_only=True)
+    store: PackratStore | None = None
     try:
+        store = _open_store(args.db, read_only=True)
         repos = _select_repos(store, args.repo)
         embedder_id, _ = _resolve_active_embedder_id()
         init_sql_path = store.db_path.parent / INIT_SQL_FILENAME
@@ -868,8 +931,13 @@ def cmd_status(args: argparse.Namespace) -> int:
             return 0
         _print_status_text(payload, auto_sync)
         return 0
+    except sqlite3.DatabaseError as exc:
+        if _lazy("is_db_corruption_error")(exc):
+            return _cmd_status_corrupt_local(args, db_path, str(exc))
+        raise
     finally:
-        store.close()
+        if store is not None:
+            store.close()
 
 
 def _skipped_gh_stats_from_probe(repo_name: str, probe: GhAuthProbe) -> SyncStats:
@@ -1557,7 +1625,18 @@ def _sync_one_managed_repo_pre_lock(
     reporter: ProgressReporter,
 ) -> None:
     """Runs `ensure_git`, `check_remote`, and `fetch_git` for one repo outside `sync.lock`."""
-    disk = _lazy("git_status")(root, repo)
+    try:
+        disk = _lazy("git_status")(root, repo)
+    except subprocess.TimeoutExpired:
+        now = time.time()
+        err = "git status timed out"
+        _record_pre_sync_git_poll(
+            args.db, repo, now=now, checked_at=now, last_error=err
+        )
+        sys.stderr.write(
+            f"Warning: git status check failed for {repo.full_name}: {err}\n"
+        )
+        return
     if not disk.get("exists") or disk.get("cloning") or not disk.get("local_tip"):
         _ensure_managed_clone_pre_lock(args, repo, root, reporter)
         return
@@ -3670,6 +3749,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         OSError,
     ) as exc:
         sys.stderr.write(f"Error: {exc}\n")
+        if _lazy("is_db_corruption_error")(exc):
+            target_db = _resolve_db_path(getattr(args, "db", None))
+            if _lazy("probe_db_corruption")(target_db) is not None:
+                hint = _lazy("db_corruption_recovery_hint")(target_db)
+                sys.stderr.write(f"{hint}\n")
         return 1
     except KeyboardInterrupt:
         sys.stderr.write("Error: interrupted.\n")

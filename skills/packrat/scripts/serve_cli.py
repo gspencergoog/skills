@@ -13,6 +13,7 @@ import contextlib
 import importlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -24,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from db_store import PackratStore
+from db_store import PackratStore, probe_db_corruption
 from gh_transport import (
     BudgetDeferred,
     GhApiError,
@@ -47,13 +48,22 @@ from models import (
     parse_item_key,
 )
 from rate_budget import RATE_BUDGET_FILENAME, Priority, RateBudget
-from sync_runtime import acquire_serve_lock
+from sync_runtime import (
+    acquire_serve_lock,
+    clear_db_corrupt_state,
+    db_corruption_recovery_hint,
+    is_db_corruption_error,
+    read_db_corrupt_state,
+    stat_file_token,
+    write_db_corrupt_state,
+)
 
 if TYPE_CHECKING:
     from service import PackratService, TickReport
 
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "ChangeNotifier": ("personal_store", "ChangeNotifier"),
+    "DatabaseCorruptError": ("service", "DatabaseCorruptError"),
     "HotRefresher": ("hot_sync", "HotRefresher"),
     "PackratHttpServer": ("http_server", "PackratHttpServer"),
     "PackratService": ("service", "PackratService"),
@@ -62,8 +72,9 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "TickReport": ("service", "TickReport"),
     "ViewerSync": ("viewer_sync", "ViewerSync"),
     "_PopenChild": ("service", "_PopenChild"),
-    "_nice_child": ("service", "_nice_child"),
+    "_apply_child_nice": ("service", "_apply_child_nice"),
     "format_service_version": ("service", "format_service_version"),
+    "install_stop_handlers": ("service", "install_stop_handlers"),
     "load_server_config": ("personal_store", "load_server_config"),
     "reconcile_server_config": ("service", "reconcile_server_config"),
     "remote_changes": ("remote_client", "remote_changes"),
@@ -95,6 +106,9 @@ def _lazy(name: str) -> Any:
 
 EXIT_SERVE_LOCKED = 4
 """Exit status of `packrat serve` when another service holds `serve.lock`."""
+
+CORRUPT_DB_POLL_S = 60.0
+"""Seconds between `os.stat` recovery checks while paused on a corrupt database."""
 
 DEFAULT_WATCH_FRESHNESS_S = 120
 DEFAULT_WATCH_TTL_S = 900
@@ -582,13 +596,6 @@ class ManagedGitAdapter:
             timeout_s=min(20, max(1, int(remaining))),
             extra_git_config=self._extra_git_config,
         )
-        root = self._store.git_root
-        local_info = (
-            git_status(root, repo)
-            if root is not None
-            else {"exists": False, "local_tip": ""}
-        )
-        old_tip = str(local_info.get("local_tip") or "")
         state = read_git_poll(self._store, repo.repo_id)
         state["checked_at"] = now
         if res.error or res.timed_out:
@@ -596,17 +603,47 @@ class ManagedGitAdapter:
             state["last_error"] = err
             state["backoff_until"] = now + GIT_BACKOFF_S
             self._log_poll_error(repo, err, now)
-        else:
-            state["remote_sha"] = res.new_tip
-            if res.remote_default_branch:
-                state["remote_default_branch"] = res.remote_default_branch
-            state["last_error"] = ""
-            state["backoff_until"] = 0.0
+            write_git_poll(self._store, repo.repo_id, state, now=now)
+            return GitResult(
+                repo.repo_id,
+                "",
+                "",
+                res.remote_default_branch,
+                res.duration_s,
+                err,
+                res.timed_out,
+            )
+        root = self._store.git_root
+        try:
+            local_info = (
+                git_status(root, repo)
+                if root is not None
+                else {"exists": False, "local_tip": ""}
+            )
+        except subprocess.TimeoutExpired:
+            err = "git status timed out"
+            state["last_error"] = err
+            state["backoff_until"] = now + GIT_BACKOFF_S
+            self._log_poll_error(repo, err, now)
+            write_git_poll(self._store, repo.repo_id, state, now=now)
+            return GitResult(
+                repo.repo_id,
+                "",
+                "",
+                res.remote_default_branch,
+                res.duration_s,
+                err,
+                True,
+            )
+        old_tip = str(local_info.get("local_tip") or "")
+        state["remote_sha"] = res.new_tip
+        if res.remote_default_branch:
+            state["remote_default_branch"] = res.remote_default_branch
+        state["last_error"] = ""
+        state["backoff_until"] = 0.0
         write_git_poll(self._store, repo.repo_id, state, now=now)
         # Missing clone directory still requires fetch/clone when remote has refs.
-        needs_clone = (
-            not bool(local_info.get("exists")) and not res.error and not res.timed_out
-        )
+        needs_clone = not bool(local_info.get("exists"))
         eff_old = "" if needs_clone else old_tip
         eff_new = res.new_tip or ("__init__" if needs_clone else "")
         return GitResult(
@@ -780,9 +817,9 @@ def _make_child_spawner(server_config: Any) -> Callable[[Sequence[str]], Any]:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
-            preexec_fn=_lazy("_nice_child"),  # noqa: PLW1509
             env=child_sync_env(server_config),
         )
+        _lazy("_apply_child_nice")(proc.pid)
         return _lazy("_PopenChild")(proc)
 
     return _spawn
@@ -915,29 +952,82 @@ def _shutdown_http_server(http_server: Any | None) -> None:
         http_server.server_close()
 
 
-def _run_serve_locked(args: argparse.Namespace, db_path: Path) -> int:
-    server_config = _resolve_server_config_arg(args)
-    use_multi_user = bool(
-        getattr(args, "http_listen", None)
-        or getattr(args, "personal_db", None)
-        or server_config is not None
-    )
-    personal_db_path = _resolve_personal_db_path(args, db_path)
+def _wait_for_db_replacement(
+    corrupt_path: Path,
+    stop: threading.Event,
+    corrupt_tok: tuple[int, int, int, int, int],
+    poll_s: float,
+) -> bool:
+    """Waits quietly until `stop` is set (False) or `corrupt_path` changes on disk (True)."""
+    interval = max(0.01, float(poll_s))
+    while not stop.is_set():
+        if stop.wait(interval):
+            return False
+        if stat_file_token(corrupt_path) != corrupt_tok:
+            return True
+    return False
+
+
+def _probe_serve_db_corruption(
+    db_path: Path,
+    *,
+    personal_db_path: Path | None,
+) -> tuple[Path | None, str | None]:
+    """Probes `personal_db_path` (when configured) and `db_path` for SQLite corruption."""
+    candidates: list[Path] = []
+    if personal_db_path is not None:
+        candidates.append(personal_db_path)
+    candidates.append(db_path)
+    for candidate in candidates:
+        err = probe_db_corruption(candidate)
+        if err is not None:
+            return candidate, err
+    return None, None
+
+
+def _run_serve_attempt(
+    args: argparse.Namespace,
+    db_path: Path,
+    *,
+    stop: threading.Event,
+    server_config: Any | None,
+    use_multi_user: bool,
+    personal_db_path: Path,
+    was_paused: bool,
+) -> int:
+    """Opens stores, runs one tick or the service loop, and always cleans up handles."""
+    corrupt_err_cls = _lazy("DatabaseCorruptError")
     notifier = (
         _lazy("ChangeNotifier")() if use_multi_user and not args.dry_run else None
     )
-    personal_store = (
-        _lazy("PersonalStore")(personal_db_path, notifier=notifier)
-        if use_multi_user and not args.dry_run
-        else None
-    )
+    personal_store: Any | None = None
     store: PackratStore | None = None
     http_server: Any | None = None
-    stop = threading.Event()
+    once = bool(args.once or args.dry_run)
     try:
-        store = PackratStore(db_path, personal_store=personal_store)
-        if server_config is not None and not args.dry_run:
-            _lazy("reconcile_server_config")(store, server_config)
+        if use_multi_user and not args.dry_run:
+            try:
+                personal_store = _lazy("PersonalStore")(
+                    personal_db_path, notifier=notifier
+                )
+            except sqlite3.DatabaseError as exc:
+                if is_db_corruption_error(exc):
+                    raise corrupt_err_cls(
+                        str(exc), db_path=personal_db_path
+                    ) from exc
+                raise
+        try:
+            store = PackratStore(db_path, personal_store=personal_store)
+            if server_config is not None and not args.dry_run:
+                _lazy("reconcile_server_config")(store, server_config)
+        except sqlite3.DatabaseError as exc:
+            if is_db_corruption_error(exc):
+                raise corrupt_err_cls(str(exc), db_path=db_path) from exc
+            raise
+        if not args.dry_run:
+            clear_db_corrupt_state(db_path)
+            if was_paused:
+                sys.stderr.write("packrat serve: database recovered; resuming service\n")
         http_server = _start_optional_http_server(
             args,
             db_path,
@@ -948,7 +1038,6 @@ def _run_serve_locked(args: argparse.Namespace, db_path: Path) -> int:
         )
         runner = DryRunRunner() if args.dry_run else None
         target: Any = DryRunStore(store) if runner is not None else store
-        once = bool(args.once or args.dry_run)
         tx_lookup = (
             http_server.token_registry.transport_for_owner
             if http_server is not None
@@ -964,11 +1053,16 @@ def _run_serve_locked(args: argparse.Namespace, db_path: Path) -> int:
             transport_for_owner=tx_lookup,
         )
         if once:
-            _print_tick(service.run_once(), runner, bool(args.json))
+            report = service.run_once()
+            if report.db_corrupt is not None:
+                raise corrupt_err_cls(
+                    report.db_corrupt,
+                    db_path=report.db_corrupt_path or db_path,
+                )
+            _print_tick(report, runner, bool(args.json))
             return 0
         return service.run(stop)
     finally:
-        stop.set()
         _shutdown_http_server(http_server)
         if store is not None:
             store.close()
@@ -976,7 +1070,127 @@ def _run_serve_locked(args: argparse.Namespace, db_path: Path) -> int:
             personal_store.close()
 
 
-def cmd_serve(args: argparse.Namespace, db_path: Path) -> int:
+def _handle_serve_corruption(
+    *,
+    db_path: Path,
+    corrupt_path: Path,
+    is_personal: bool,
+    err_msg: str,
+    once: bool,
+    last_logged_error: tuple[Path, str] | None,
+) -> tuple[int | None, tuple[Path, str] | None]:
+    """Logs corruption once, updates sidecar state, and returns `(rc_if_once, log_key)`."""
+    hint = db_corruption_recovery_hint(corrupt_path, is_personal=is_personal)
+    if once:
+        sys.stderr.write(f"Error: {err_msg}\n{hint}\n")
+        return 1, last_logged_error
+    write_db_corrupt_state(db_path, err_msg, corrupt_db_path=corrupt_path)
+    log_key = (corrupt_path, err_msg)
+    if log_key != last_logged_error:
+        sys.stderr.write(
+            f"packrat serve: database corruption detected at {corrupt_path}: {err_msg}\n"
+            f"packrat serve: pausing to prevent restart crash-loop. {hint} "
+            "Service will resume automatically if the database is replaced.\n"
+        )
+        last_logged_error = log_key
+    return None, last_logged_error
+
+
+def _run_serve_locked(
+    args: argparse.Namespace,
+    db_path: Path,
+    *,
+    stop: threading.Event | None = None,
+    corrupt_poll_s: float = CORRUPT_DB_POLL_S,
+) -> int:
+    server_config = _resolve_server_config_arg(args)
+    use_multi_user = bool(
+        getattr(args, "http_listen", None)
+        or getattr(args, "personal_db", None)
+        or server_config is not None
+    )
+    personal_db_path = _resolve_personal_db_path(args, db_path)
+    active_personal_path = (
+        personal_db_path if use_multi_user and not args.dry_run else None
+    )
+    once = bool(args.once or args.dry_run)
+    stop_evt = stop if stop is not None else threading.Event()
+    restore = (
+        (lambda: None)
+        if once
+        else _lazy("install_stop_handlers")(stop_evt)
+    )
+    last_logged_error: tuple[Path, str] | None = None
+    was_paused = False
+    try:
+        while not stop_evt.is_set():
+            corrupt_path: Path
+            err_msg: str
+            try:
+                return _run_serve_attempt(
+                    args,
+                    db_path,
+                    stop=stop_evt,
+                    server_config=server_config,
+                    use_multi_user=use_multi_user,
+                    personal_db_path=personal_db_path,
+                    was_paused=was_paused,
+                )
+            except sqlite3.DatabaseError as exc:
+                if not is_db_corruption_error(exc):
+                    raise
+                err_msg = str(exc)
+                exc_path = getattr(exc, "db_path", None)
+                if isinstance(exc_path, Path):
+                    corrupt_path = exc_path
+                else:
+                    probed, _ = _probe_serve_db_corruption(
+                        db_path, personal_db_path=active_personal_path
+                    )
+                    corrupt_path = probed or db_path
+            except ValueError as exc:
+                probed, probe_err = _probe_serve_db_corruption(
+                    db_path, personal_db_path=active_personal_path
+                )
+                if probe_err is None or probed is None:
+                    raise
+                corrupt_path = probed
+                err_msg = f"{exc} ({probe_err})"
+
+            is_personal = (
+                active_personal_path is not None
+                and corrupt_path.expanduser().resolve()
+                == active_personal_path.expanduser().resolve()
+            )
+            rc_once, last_logged_error = _handle_serve_corruption(
+                db_path=db_path,
+                corrupt_path=corrupt_path,
+                is_personal=is_personal,
+                err_msg=err_msg,
+                once=once,
+                last_logged_error=last_logged_error,
+            )
+            if rc_once is not None:
+                return rc_once
+            was_paused = True
+            corrupt_tok = stat_file_token(corrupt_path)
+            if not _wait_for_db_replacement(
+                corrupt_path, stop_evt, corrupt_tok, corrupt_poll_s
+            ):
+                return 0
+        return 0
+    finally:
+        stop_evt.set()
+        restore()
+
+
+def cmd_serve(
+    args: argparse.Namespace,
+    db_path: Path,
+    *,
+    stop: threading.Event | None = None,
+    corrupt_poll_s: float = CORRUPT_DB_POLL_S,
+) -> int:
     """Handles `packrat serve [--once] [--dry-run] [--http-listen ...] [--json]`."""
     with acquire_serve_lock(db_path) as lock:
         if not lock.acquired:
@@ -985,7 +1199,9 @@ def cmd_serve(args: argparse.Namespace, db_path: Path) -> int:
                 f"started_at={lock.holder_started_at}).\n"
             )
             return EXIT_SERVE_LOCKED
-        return _run_serve_locked(args, db_path)
+        return _run_serve_locked(
+            args, db_path, stop=stop, corrupt_poll_s=corrupt_poll_s
+        )
 
 
 def _probe_watch_repo(store: PackratStore, owner: str, name: str) -> None:
@@ -1192,7 +1408,14 @@ def service_status(store: PackratStore, now: float | None = None) -> dict[str, A
     expected_version = _lazy("format_service_version")()
     version = beat.version if beat else None
     code_stale = bool(version and version != expected_version)
-    return {
+    raw_db_path = getattr(store, "db_path", None)
+    db_path = (
+        Path(raw_db_path)
+        if raw_db_path is not None and str(raw_db_path) != ":memory:"
+        else None
+    )
+    corrupt = read_db_corrupt_state(db_path) if db_path is not None else None
+    payload: dict[str, Any] = {
         "pid": beat.pid if beat else None,
         "started_at": beat.started_at if beat else None,
         "beat_at": beat.beat_at if beat else None,
@@ -1204,6 +1427,20 @@ def service_status(store: PackratStore, now: float | None = None) -> dict[str, A
         "consecutive_failed_ticks": (beat.consecutive_failed_ticks if beat else 0),
         "leases_by_consumer": dict(sorted(leases.items())),
     }
+    if corrupt is not None and db_path is not None:
+        corrupt_target = (
+            Path(corrupt.corrupt_db_path) if corrupt.corrupt_db_path else db_path
+        )
+        is_personal = (
+            corrupt_target.expanduser().resolve() != db_path.expanduser().resolve()
+        )
+        payload["db_corrupt"] = corrupt.error
+        payload["db_corrupt_path"] = str(corrupt_target)
+        payload["db_corrupt_detected_at"] = corrupt.detected_at
+        payload["recovery_hint"] = db_corruption_recovery_hint(
+            corrupt_target, is_personal=is_personal
+        )
+    return payload
 
 
 def _service_health_state(age: int, failed_ticks: int) -> str:
@@ -1219,6 +1456,13 @@ def format_service_status(service: dict[str, Any]) -> str:
     """Formats `service_status()` as one or two lines of `packrat status` text."""
     leases = service.get("leases_by_consumer") or {}
     lease_text = ", ".join(f"{k}={v}" for k, v in leases.items()) or "none"
+    corrupt_err = service.get("db_corrupt")
+    if corrupt_err:
+        line = f"Service: paused (database corruption: {corrupt_err}); leases: {lease_text}"
+        hint = service.get("recovery_hint")
+        if hint:
+            line += f"\n  Hint: {hint}"
+        return line
     age = service.get("beat_age_s")
     if age is None:
         return f"Service: never ran; leases: {lease_text}"

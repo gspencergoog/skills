@@ -8,10 +8,11 @@ import fcntl
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,7 +21,16 @@ from typing import Any, Literal
 SYNC_LOCK_FILENAME = "sync.lock"
 SERVE_LOCK_FILENAME = "serve.lock"
 AUTO_SYNC_STATE_FILENAME = "auto-sync-state.json"
+SERVE_CORRUPT_STATE_FILENAME = "serve-corrupt.json"
 _LOCK_POLL_INTERVAL_SEC = 0.2
+
+_DB_CORRUPTION_MARKERS: tuple[str, ...] = (
+    "database disk image is malformed",
+    "file is not a database",
+    "file is encrypted or is not a database",
+    "malformed database schema",
+    "database corruption",
+)
 
 LockMode = Literal["wait", "skip", "fail"]
 
@@ -355,6 +365,44 @@ def acquire_serve_lock(db_path: Path) -> Iterator[SyncLockInfo]:
         yield info
 
 
+def stat_file_token(path: Path) -> tuple[int, int, int, int, int]:
+    """Returns `(dev, ino, mtime_ns, ctime_ns, size)` via `os.stat` without opening a descriptor.
+
+    Never open and close an active SQLite database file or its sidecars in a
+    process holding a `sqlite3.Connection`: POSIX `close()` drops every `fcntl()`
+    record lock owned by the process on that inode, allowing exiting child
+    processes to unlink `-shm`/`-wal` out from under the open WAL connection.
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return 0, 0, 0, 0, 0
+    return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
+
+
+def _write_json_atomic(target_path: Path, payload: Mapping[str, Any]) -> Path:
+    """Atomically writes `payload` as UTF-8 JSON to `target_path` via a sibling temp file."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = json.dumps(payload, indent=2) + "\n"
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        dir=target_path.parent,
+        prefix=f".{target_path.stem}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+    return target_path
+
+
 def write_auto_sync_run_state(db_path: Path, record: AutoSyncRunRecord) -> Path:
     """Writes the latest auto-sync run summary atomically next to `db_path`.
 
@@ -365,27 +413,8 @@ def write_auto_sync_run_state(db_path: Path, record: AutoSyncRunRecord) -> Path:
     Returns:
         Path to the written `auto-sync-state.json` file.
     """
-    state_dir = db_path.parent
-    state_dir.mkdir(parents=True, exist_ok=True)
-    state_path = state_dir / AUTO_SYNC_STATE_FILENAME
-    payload = json.dumps(asdict(record), indent=2) + "\n"
-    tmp_fd, tmp_name = tempfile.mkstemp(
-        dir=state_dir,
-        prefix=".auto-sync-state.",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(tmp_fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, state_path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink()
-        raise
-    return state_path
+    state_path = db_path.parent / AUTO_SYNC_STATE_FILENAME
+    return _write_json_atomic(state_path, asdict(record))
 
 
 def _parse_int_field(data: dict[str, Any], key: str, default: int = 0) -> int | None:
@@ -447,3 +476,107 @@ def read_auto_sync_run_state(db_path: Path) -> AutoSyncRunRecord | None:
     if not isinstance(data, dict):
         return None
     return _build_run_record(data)
+
+
+@dataclass(frozen=True)
+class DbCorruptState:
+    """Persisted state written when `packrat serve` pauses on SQLite corruption."""
+
+    detected_at: str
+    error: str
+    pid: int | None = None
+    db_ino: int | None = None
+    corrupt_db_path: str | None = None
+
+
+def is_db_corruption_error(exc: BaseException) -> bool:
+    """Returns True when `exc` indicates a corrupted or unreadable SQLite database."""
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return False
+    text = str(exc).lower()
+    return any(marker in text for marker in _DB_CORRUPTION_MARKERS)
+
+
+def db_corruption_recovery_hint(
+    db_path: Path, *, is_personal: bool = False
+) -> str:
+    """Returns an actionable recovery hint for a corrupted packrat SQLite database."""
+    if is_personal:
+        return (
+            f"To recover: stop `packrat serve`, remove `{db_path}` "
+            "(and `-wal`/`-shm` sidecars), and restart `packrat serve`."
+        )
+    return (
+        f"To recover: run `packrat auto-sync off`, remove `{db_path}` "
+        "(and `-wal`/`-shm` sidecars), re-add tracked repos (`packrat repo add <owner/repo>`), "
+        "re-sync (`packrat sync`), and re-enable `packrat auto-sync on`."
+    )
+
+
+def write_db_corrupt_state(
+    db_path: Path,
+    error: str,
+    *,
+    corrupt_db_path: Path | None = None,
+) -> Path:
+    """Atomically writes `<db_path.parent>/serve-corrupt.json` recording corruption state."""
+    state_path = db_path.parent / SERVE_CORRUPT_STATE_FILENAME
+    target = corrupt_db_path if corrupt_db_path is not None else db_path
+    ino = stat_file_token(target)[1]
+    record = DbCorruptState(
+        detected_at=_utc_now_iso(),
+        error=str(error),
+        pid=os.getpid(),
+        db_ino=ino if ino != 0 else None,
+        corrupt_db_path=str(target),
+    )
+    return _write_json_atomic(state_path, asdict(record))
+
+
+def _parse_optional_int(data: dict[str, Any], key: str) -> int | None:
+    raw = data.get(key)
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw
+
+
+def read_db_corrupt_state(db_path: Path) -> DbCorruptState | None:
+    """Reads `<db_path.parent>/serve-corrupt.json` when it still matches the corrupt DB file."""
+    state_path = db_path.parent / SERVE_CORRUPT_STATE_FILENAME
+    try:
+        raw = state_path.read_text(encoding="utf-8", errors="replace")
+        data = json.loads(raw)
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    detected_at = data.get("detected_at")
+    error = data.get("error")
+    if not isinstance(detected_at, str) or not isinstance(error, str) or not error:
+        return None
+    raw_corrupt_path = data.get("corrupt_db_path")
+    corrupt_path_str = (
+        raw_corrupt_path
+        if isinstance(raw_corrupt_path, str) and raw_corrupt_path
+        else None
+    )
+    target = Path(corrupt_path_str) if corrupt_path_str is not None else db_path
+    db_ino = _parse_optional_int(data, "db_ino")
+    if db_ino is not None:
+        cur_ino = stat_file_token(target)[1]
+        if cur_ino == 0 or cur_ino != db_ino:
+            return None
+    return DbCorruptState(
+        detected_at=detected_at,
+        error=error,
+        pid=_parse_optional_int(data, "pid"),
+        db_ino=db_ino,
+        corrupt_db_path=corrupt_path_str,
+    )
+
+
+def clear_db_corrupt_state(db_path: Path) -> None:
+    """Removes `<db_path.parent>/serve-corrupt.json` if present."""
+    state_path = db_path.parent / SERVE_CORRUPT_STATE_FILENAME
+    with contextlib.suppress(OSError):
+        state_path.unlink()

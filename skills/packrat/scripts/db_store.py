@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -80,6 +81,7 @@ try:
         SqlitePhaseProgress,
         format_bytes,
     )
+    from .sync_runtime import is_db_corruption_error
 except ImportError:
     from as_of import (  # type: ignore[no-redef]
         chunk_visible_sql,
@@ -153,6 +155,7 @@ except ImportError:
         SqlitePhaseProgress,
         format_bytes,
     )
+    from sync_runtime import is_db_corruption_error  # type: ignore[no-redef]
 
 __all__ = [
     "BACKFILL_COLUMNS",
@@ -167,6 +170,7 @@ __all__ = [
     "is_sqlite_path_alias",
     "mirror_freshness_key",
     "preview_import_database",
+    "probe_db_corruption",
     "render_init_sql",
     "validate_import_preflight",
 ]
@@ -181,6 +185,33 @@ _EXPORT_VM_PROGRESS_OPS = 250_000
 
 class ExportIntegrityError(sqlite3.DatabaseError):
     """Raised when an exported database fails FTS5 or foreign-key verification."""
+
+
+def probe_db_corruption(db_path: Path) -> str | None:
+    """Runs read-only `PRAGMA quick_check(1)` on `db_path`; returns error text if corrupt."""
+    if str(db_path) == ":memory:" or not db_path.is_file():
+        return None
+    uri = f"{db_path.expanduser().resolve().as_uri()}?mode=ro"
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        row = conn.execute("PRAGMA quick_check(1)").fetchone()
+        if row is None:
+            return None
+        verdict = str(row[0] or "")
+        if verdict.lower() != "ok":
+            return f"database disk image is malformed ({verdict})"
+        return None
+    except sqlite3.DatabaseError as exc:
+        if is_db_corruption_error(exc):
+            return str(exc)
+        return None
+    except OSError:
+        return None
+    finally:
+        if conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
 
 
 _ExportProgress = SqlitePhaseProgress

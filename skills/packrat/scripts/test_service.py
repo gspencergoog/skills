@@ -1190,6 +1190,45 @@ class TestManagedGitAndScopedChild(ServiceHarness):
         self.assertEqual(len(self.children), 2)
         self.assertEqual(svc._pending_index, set())
 
+    def test_git_poll_and_fetch_subprocess_timeout_is_caught_not_raised(self) -> None:
+        import subprocess
+
+        svc, git = self.make_with_git(child_argv=None)
+
+        def boom_poll(now: float, *, budget_s: float) -> list[GitResult]:
+            del now, budget_s
+            raise subprocess.TimeoutExpired(["git", "rev-parse"], 10)
+
+        git.poll_remotes = boom_poll  # type: ignore[method-assign]
+        report = svc.run_once(T0)
+        self.assertTrue(
+            any(err.startswith("git: ") and "timed out" in err for err in report.errors),
+            report.errors,
+        )
+        self.assertTrue(
+            any("git failed:" in line for line in self.logs),
+            self.logs,
+        )
+
+        # Also check fetch() raising TimeoutExpired.
+        svc2, git2 = self.make_with_git(child_argv=None)
+        self.signals.events.append(Dirty(git_repos={5}))
+
+        def boom_fetch(
+            repo_ids: Sequence[int], *, budget_s: float
+        ) -> list[GitResult]:
+            del repo_ids, budget_s
+            raise subprocess.TimeoutExpired(["git", "fetch"], 20)
+
+        git2.fetch = boom_fetch  # type: ignore[method-assign]
+        report2 = svc2.run_once(T0)
+        self.assertTrue(
+            any(
+                err.startswith("git: ") and "timed out" in err for err in report2.errors
+            ),
+            report2.errors,
+        )
+
 
 class TestWorkflowApprovalRefresh(ServiceHarness):
     def test_explicit_refresh_request_forces_workflow_approval_recheck(self) -> None:
@@ -1208,6 +1247,380 @@ class TestWorkflowApprovalRefresh(ServiceHarness):
         svc.run_once(T0)
         self.assertIn((["octo-org/widgets#12"], True), calls)
         self.assertIn((["octo-org/widgets#13"], False), calls)
+
+
+class TestWalLockIntegrity(ServiceHarness):
+    """Regression tests proving `PackratService` preserves SQLite WAL POSIX locks."""
+
+    def test_service_tick_preserves_wal_shm_and_btree_integrity_across_child_writes(
+        self,
+    ) -> None:
+        import subprocess
+
+        from db_store import PackratStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "repos.sqlite"
+            shm_path = Path(f"{db_path}-shm")
+            real_store = PackratStore(db_path)
+            try:
+                with real_store.conn:
+                    real_store.conn.execute(
+                        "CREATE TABLE wal_probe_a (id INTEGER PRIMARY KEY, k TEXT, body TEXT)"
+                    )
+                    real_store.conn.execute(
+                        "CREATE INDEX idx_wal_probe_a_k ON wal_probe_a(k)"
+                    )
+                    real_store.conn.execute(
+                        "CREATE TABLE wal_probe_b (id INTEGER PRIMARY KEY, email TEXT, body TEXT)"
+                    )
+                    real_store.conn.execute(
+                        "CREATE INDEX idx_wal_probe_b_email ON wal_probe_b(email)"
+                    )
+                    for idx in range(100):
+                        real_store.conn.execute(
+                            "INSERT INTO wal_probe_a VALUES (?, ?, ?)",
+                            (idx, f"k{idx}", "x" * 200),
+                        )
+
+                svc = PackratService(
+                    real_store,
+                    self.signals,
+                    self.hot,
+                    self.viewer,
+                    self.mirror,
+                    None,
+                    clock=lambda: T0,
+                    budget=self.budget,
+                    sync_lock=self._lock,
+                    spawn=self._spawn,
+                    log=self.logs.append,
+                )
+                svc.run_once(T0)
+                self.assertTrue(shm_path.exists())
+                shm_ino_before = shm_path.stat().st_ino
+
+                # Child 1 opens, writes, and closes repos.sqlite. If PackratService
+                # dropped its POSIX SHARED lock on repos.sqlite, sqlite3WalClose()
+                # in child 1 acquires EXCLUSIVE and unlinks -shm/-wal.
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        (
+                            "import sqlite3\n"
+                            f"c = sqlite3.connect({str(db_path)!r}, timeout=5.0)\n"
+                            "for i in range(100, 200):\n"
+                            "    c.execute('INSERT INTO wal_probe_a VALUES (?, ?, ?)', (i, f'c1_{i}', 'y' * 200))\n"
+                            "c.commit()\n"
+                            "c.close()\n"
+                        ),
+                    ],
+                    check=True,
+                )
+                self.assertTrue(
+                    shm_path.exists(),
+                    "-shm was unlinked by exiting child because parent lost POSIX SHARED lock",
+                )
+                self.assertEqual(shm_path.stat().st_ino, shm_ino_before)
+
+                # Parent writes more pages, child 2 writes to table B and closes,
+                # then parent checkpoints and closes.
+                with real_store.conn:
+                    for idx in range(200, 250):
+                        real_store.conn.execute(
+                            "INSERT INTO wal_probe_a VALUES (?, ?, ?)",
+                            (idx, f"p1_{idx}", "z" * 200),
+                        )
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        (
+                            "import sqlite3\n"
+                            f"c = sqlite3.connect({str(db_path)!r}, timeout=5.0)\n"
+                            "for i in range(200, 350):\n"
+                            "    c.execute('INSERT INTO wal_probe_b VALUES (?, ?, ?)', (i, f'u{i}@example.com', 'w' * 500))\n"
+                            "c.commit()\n"
+                            "c.close()\n"
+                        ),
+                    ],
+                    check=True,
+                )
+                real_store.wal_checkpoint_truncate()
+            finally:
+                real_store.close()
+
+            verify = sqlite3.connect(str(db_path))
+            try:
+                integrity = verify.execute("PRAGMA integrity_check").fetchall()
+                self.assertEqual(integrity, [("ok",)])
+                self.assertEqual(
+                    verify.execute("SELECT COUNT(*) FROM wal_probe_a").fetchone()[0],
+                    250,
+                )
+                self.assertEqual(
+                    verify.execute("SELECT COUNT(*) FROM wal_probe_b").fetchone()[0],
+                    150,
+                )
+            finally:
+                verify.close()
+
+    def test_store_db_token_detects_external_write_without_opening_db_file(self) -> None:
+        from unittest import mock
+
+        from db_store import PackratStore
+        from service import _store_db_token
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "repos.sqlite"
+            real_store = PackratStore(db_path)
+            try:
+                with mock.patch.object(
+                    Path, "open", side_effect=AssertionError("must not open SQLite files")
+                ):
+                    tok1 = _store_db_token(real_store)
+                ext = sqlite3.connect(str(db_path), timeout=5.0)
+                try:
+                    ext.execute(
+                        "INSERT OR REPLACE INTO service_state (key, value, updated_at) VALUES (?, ?, ?)",
+                        ("pending_delete:99", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+                    )
+                    ext.commit()
+                finally:
+                    ext.close()
+                with mock.patch.object(
+                    Path, "open", side_effect=AssertionError("must not open SQLite files")
+                ):
+                    tok2 = _store_db_token(real_store)
+                self.assertNotEqual(tok1, tok2)
+            finally:
+                real_store.close()
+
+    def test_spawn_niced_child_avoids_preexec_fn_and_raises_niceness(self) -> None:
+        import os
+        import subprocess
+        from unittest import mock
+
+        real_popen = subprocess.Popen
+        seen_kwargs: list[dict[str, Any]] = []
+
+        def spy_popen(*args: Any, **kwargs: Any) -> Any:
+            seen_kwargs.append(dict(kwargs))
+            return real_popen(*args, **kwargs)
+
+        parent_prio = os.getpriority(os.PRIO_PROCESS, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "prio.txt"
+            script = (
+                "import os, pathlib, time\n"
+                "time.sleep(0.2)\n"
+                f"pathlib.Path({str(out_file)!r}).write_text(str(os.getpriority(os.PRIO_PROCESS, 0)))\n"
+            )
+            with mock.patch("service.subprocess.Popen", side_effect=spy_popen):
+                child = spawn_niced_child([sys.executable, "-c", script])
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while child.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertEqual(child.poll(), 0)
+                finally:
+                    if child.poll() is None:
+                        child.terminate_group()
+            self.assertEqual(len(seen_kwargs), 1)
+            self.assertNotIn("preexec_fn", seen_kwargs[0])
+            child_prio = int(out_file.read_text(encoding="utf-8").strip())
+            self.assertGreaterEqual(child_prio, min(19, parent_prio + 10))
+
+    def test_wal_checkpoint_defers_while_child_is_running_and_runs_after_reap(
+        self,
+    ) -> None:
+        svc = self.make(child_argv=["packrat.py", "sync", "--backfill-only"])
+        r0 = svc.run_once(T0)
+        self.assertTrue(r0.child_spawned)
+        self.assertTrue(r0.pruned)
+        self.assertIsNone(r0.wal_checkpoint)
+        self.assertEqual(self.store.wal_checkpoints, [])
+
+        # Child finishes before next tick; checkpoint runs once child is reaped.
+        self.children[0].code = 0
+        r1 = svc.run_once(T0 + 5)
+        self.assertEqual(r1.child_exit, 0)
+        self.assertEqual(r1.wal_checkpoint, (0, 4, 4))
+        self.assertEqual(len(self.store.wal_checkpoints), 1)
+
+    def test_wal_checkpoint_does_not_starve_when_children_spawn_back_to_back(
+        self,
+    ) -> None:
+        order: list[str] = []
+        orig_ckpt = self.store.wal_checkpoint_truncate
+
+        def tracked_ckpt() -> tuple[int, int, int]:
+            order.append("wal_checkpoint")
+            return orig_ckpt()
+
+        def tracked_spawn(argv: Sequence[str]) -> FakeChild:
+            order.append(f"spawn:{argv[0]}")
+            return self._spawn(argv)
+
+        self.store.wal_checkpoint_truncate = tracked_ckpt  # type: ignore[method-assign]
+        svc = PackratService(
+            self.store,
+            self.signals,
+            self.hot,
+            self.viewer,
+            self.mirror,
+            ["backfill"],
+            clock=lambda: T0,
+            budget=self.budget,
+            sync_lock=self._lock,
+            spawn=tracked_spawn,
+            log=self.logs.append,
+            scoped_child_argv=lambda ids: ["scoped", *(str(i) for i in ids)],
+        )
+        r0 = svc.run_once(T0)
+        self.assertTrue(r0.child_spawned)
+        self.assertTrue(r0.pruned)
+        self.assertIsNone(r0.wal_checkpoint)
+
+        # Backfill exits right when a scoped child is ready to spawn on the same tick.
+        self.children[0].code = 0
+        svc._pending_index.add(42)
+        r1 = svc.run_once(T0 + 5)
+        self.assertEqual(r1.child_exit, 0)
+        self.assertEqual(r1.wal_checkpoint, (0, 4, 4))
+        self.assertTrue(r1.scoped_child_spawned)
+        self.assertEqual(order, ["spawn:backfill", "wal_checkpoint", "spawn:scoped"])
+
+
+class TestDatabaseCorruptionHandling(ServiceHarness):
+    """Tests `PackratService` handling of SQLite corruption without crashing ticks."""
+
+    def test_corrupt_database_error_sets_report_flag_skips_child_and_heartbeat(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        from service import DatabaseCorruptError
+
+        malformed = sqlite3.DatabaseError("database disk image is malformed")
+        for target_method, child_argv in (
+            ("active_watches", ["backfill"]),
+            ("prune", ["backfill"]),
+            ("wal_checkpoint_truncate", None),
+        ):
+            with self.subTest(method=target_method):
+                self.setUp()
+                svc = self.make(child_argv=child_argv)
+                with mock.patch.object(
+                    self.store, target_method, side_effect=malformed
+                ):
+                    report = svc.run_once(T0)
+                self.assertEqual(report.db_corrupt, "database disk image is malformed")
+                self.assertEqual(self.store.heartbeats, [])
+                if target_method == "active_watches":
+                    self.assertFalse(report.child_spawned)
+                self.assertTrue(
+                    any("database corruption" in line for line in self.logs), self.logs
+                )
+
+        # Inside run(), corruption stops any running child and raises DatabaseCorruptError.
+        self.setUp()
+        svc = self.make(child_argv=["backfill"])
+        running_child = FakeChild(pid=7777)
+        svc.child = running_child
+        self.viewer.refresh_viewer = mock.Mock(side_effect=malformed)  # type: ignore[method-assign]
+        stop = threading.Event()
+        with self.assertRaises(DatabaseCorruptError):
+            svc.run(stop)
+        self.assertTrue(running_child.terminated)
+
+    def test_personal_store_corruption_carries_personal_db_path(self) -> None:
+        from unittest import mock
+
+        from service import DatabaseCorruptError
+
+        personal_path = Path("/tmp/test-personal.sqlite")
+        personal_store = mock.Mock()
+        personal_store.db_path = personal_path
+        personal_store.take_user_refresh_requests.return_value = []
+        personal_store.active_watches.side_effect = sqlite3.DatabaseError(
+            "database disk image is malformed"
+        )
+        svc = PackratService(
+            self.store,
+            self.signals,
+            self.hot,
+            self.viewer,
+            self.mirror,
+            None,
+            clock=lambda: T0,
+            budget=self.budget,
+            sync_lock=self._lock,
+            spawn=self._spawn,
+            log=self.logs.append,
+            personal_store=personal_store,
+        )
+        report = svc.run_once(T0)
+        self.assertEqual(report.db_corrupt, "database disk image is malformed")
+        self.assertEqual(report.db_corrupt_path, personal_path)
+
+        with self.assertRaises(DatabaseCorruptError) as ctx:
+            svc.run(threading.Event())
+        self.assertEqual(ctx.exception.db_path, personal_path)
+
+    def test_value_error_on_corrupt_db_sets_db_corrupt_while_healthy_db_reraises(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        from db_store import PackratStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "repos.sqlite"
+            real_store = PackratStore(db_path)
+            try:
+                svc = PackratService(
+                    real_store,
+                    self.signals,
+                    self.hot,
+                    self.viewer,
+                    self.mirror,
+                    None,
+                    clock=lambda: T0,
+                    budget=self.budget,
+                    sync_lock=self._lock,
+                    spawn=self._spawn,
+                    log=self.logs.append,
+                )
+                # Healthy DB + ValueError must re-raise.
+                with (
+                    mock.patch.object(
+                        real_store,
+                        "active_watches",
+                        side_effect=ValueError("genuine value error"),
+                    ),
+                    self.assertRaisesRegex(ValueError, "genuine value error"),
+                ):
+                    svc.run_once(T0)
+
+                # Corrupt DB + ValueError routes into report.db_corrupt.
+                with (
+                    mock.patch.object(
+                        real_store,
+                        "active_watches",
+                        side_effect=ValueError("Invalid isoformat string: '\\x10'"),
+                    ),
+                    mock.patch(
+                        "service.probe_db_corruption",
+                        return_value="database disk image is malformed",
+                    ),
+                ):
+                    report = svc.run_once(T0)
+                self.assertIsNotNone(report.db_corrupt)
+                self.assertEqual(report.db_corrupt_path, db_path)
+            finally:
+                real_store.close()
 
 
 if __name__ == "__main__":

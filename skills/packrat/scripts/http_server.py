@@ -1148,11 +1148,13 @@ def _serialize_repo_entry(
 ) -> dict[str, Any]:
     """Serializes one `RepoConfig` for `/api/v1/repos` without `git_url` or `local_path`."""
     root = store.git_root
-    disk = (
-        git_status(root, repo)
-        if (repo.git_source == "managed" and root is not None)
-        else {"exists": False, "cloning": False, "local_tip": "", "size_bytes": 0}
-    )
+    if repo.git_source == "managed" and root is not None:
+        try:
+            disk = git_status(root, repo)
+        except subprocess.TimeoutExpired:
+            disk = {"exists": False, "cloning": False, "local_tip": "", "size_bytes": 0}
+    else:
+        disk = {"exists": False, "cloning": False, "local_tip": "", "size_bytes": 0}
     poll = (
         _read_git_poll_dict(store, repo.repo_id) if repo.git_source == "managed" else {}
     )
