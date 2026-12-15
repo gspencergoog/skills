@@ -8,12 +8,30 @@ and broader context comments (appended to top-level review body to prevent GitHu
 """
 
 import argparse
+from collections.abc import Callable
 import json
+import math
 import os
+import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_RETRY_DELAY = 15.0
+DEFAULT_MAX_RETRY_DELAY = 120.0
+_RATE_LIMIT_STATUS_RE = re.compile(
+    r'\bHTTP\s+(?:403|429)\b|"status"\s*:\s*(?:"(?:403|429)"|(?:403|429)\b)',
+    re.IGNORECASE,
+)
+_SECONDARY_RATE_LIMIT_RE = re.compile(
+    r"secondary rate limit|temporarily blocked from content creation",
+    re.IGNORECASE,
+)
+_RETRY_AFTER_HEADER_RE = re.compile(r"(?im)^\s*retry-after\s*:\s*(\d+)\s*$")
 
 
 AGENT_ATTRIBUTION_BADGE = (
@@ -157,15 +175,69 @@ def build_review_payload(decisions: Dict[str, Any]) -> Dict[str, Any]:
     return payload
 
 
+def _is_secondary_rate_limit(stderr: str | None, stdout: str | None) -> bool:
+    """Reports whether `gh api` failed due to an explicit GitHub secondary rate limit."""
+    combined = f"{stderr or ''}\n{stdout or ''}"
+    return bool(
+        _RATE_LIMIT_STATUS_RE.search(combined)
+        and _SECONDARY_RATE_LIMIT_RE.search(combined)
+    )
+
+
+def _compute_retry_delay(
+    attempt: int,
+    base_delay: float,
+    max_delay: float,
+    stderr: str | None,
+) -> float:
+    """Computes bounded backoff delay, honoring an integer `Retry-After` header line."""
+    cap = max(0.0, max_delay) if math.isfinite(max_delay) else DEFAULT_MAX_RETRY_DELAY
+    base = max(0.0, base_delay) if math.isfinite(base_delay) else DEFAULT_RETRY_DELAY
+    match = _RETRY_AFTER_HEADER_RE.search(stderr or "")
+    if match:
+        return min(cap, float(match.group(1)))
+    exponent = min(max(0, attempt), 30)
+    return min(cap, base * (2**exponent))
+
+
+def _non_negative_int(raw: str) -> int:
+    """Argparse type validator requiring an integer >= 0."""
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {raw!r}") from exc
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0 (got {value})")
+    return value
+
+
+def _non_negative_finite_float(raw: str) -> float:
+    """Argparse type validator requiring a finite float >= 0."""
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(value) or value < 0.0:
+        raise argparse.ArgumentTypeError(f"must be a finite number >= 0 (got {raw!r})")
+    return value
+
+
 def submit_review(
     owner: str,
     repo: str,
     pull_number: int,
     payload: Dict[str, Any],
     dry_run: bool = False,
+    *,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    base_delay: float = DEFAULT_RETRY_DELAY,
+    max_delay: float = DEFAULT_MAX_RETRY_DELAY,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Tuple[int, Dict[str, Any], str]:
     """
     Submits the batched review payload to GitHub using `gh api`.
+    Retries with bounded exponential backoff only on explicit GitHub secondary
+    rate-limit rejections (HTTP 403/429 before review creation).
     Returns (exit_code, response_json, error_message).
     """
     endpoint = f"repos/{owner}/{repo}/pulls/{pull_number}/reviews"
@@ -180,22 +252,35 @@ def submit_review(
     env.pop("GITHUB_TOKEN", None)
 
     cmd = ["gh", "api", "--method", "POST", endpoint, "--input", "-"]
-    try:
-        proc = subprocess.run(
-            cmd,
-            input=payload_str,
-            capture_output=True,
-            text=True,
-            env=env,
-            check=False,
-        )
-        if proc.returncode != 0:
-            return proc.returncode, {}, proc.stderr.strip()
-
-        resp_json = json.loads(proc.stdout) if proc.stdout.strip() else {}
-        return 0, resp_json, ""
-    except Exception as e:
-        return 1, {}, str(e)
+    total_attempts = max(0, max_retries) + 1
+    for attempt in range(total_attempts):
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=payload_str,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            stdout = proc.stdout or ""
+            stderr = proc.stderr or ""
+            if proc.returncode == 0:
+                resp_json = json.loads(stdout) if stdout.strip() else {}
+                return 0, resp_json, ""
+            if attempt + 1 < total_attempts and _is_secondary_rate_limit(stderr, stdout):
+                delay = _compute_retry_delay(attempt, base_delay, max_delay, stderr)
+                print(
+                    f"GitHub secondary rate limit hit (attempt {attempt + 1}/{total_attempts}); "
+                    f"retrying in {delay:.0f}s...",
+                    file=sys.stderr,
+                )
+                sleep_fn(delay)
+                continue
+            return proc.returncode, {}, stderr.strip() or stdout.strip()
+        except Exception as e:
+            return 1, {}, str(e)
+    return 1, {}, "Review submission exhausted retry attempts."
 
 
 def main() -> int:
@@ -205,6 +290,18 @@ def main() -> int:
     parser.add_argument("--repo", help="GitHub repository name (if not in decisions file).")
     parser.add_argument("--pull-number", type=int, help="PR number (if not in decisions file).")
     parser.add_argument("--dry-run", action="store_true", help="Print payload without posting to GitHub.")
+    parser.add_argument(
+        "--max-retries",
+        type=_non_negative_int,
+        default=DEFAULT_MAX_RETRIES,
+        help="Max retries on GitHub secondary rate limits (default: 3; 0 disables retries).",
+    )
+    parser.add_argument(
+        "--retry-delay",
+        type=_non_negative_finite_float,
+        default=DEFAULT_RETRY_DELAY,
+        help="Initial backoff delay in seconds before retrying a secondary rate limit (default: 15).",
+    )
     args = parser.parse_args()
 
     decisions_path = Path(args.decisions_file)
@@ -232,7 +329,15 @@ def main() -> int:
     print(f"Submitting batched PR review for {owner}/{repo}#{pull_number}...")
     print(f"Verdict: {payload['event']} | Inline comments: {inline_count}")
 
-    code, resp, err = submit_review(owner, repo, pull_number, payload, dry_run=args.dry_run)
+    code, resp, err = submit_review(
+        owner,
+        repo,
+        pull_number,
+        payload,
+        dry_run=args.dry_run,
+        max_retries=args.max_retries,
+        base_delay=args.retry_delay,
+    )
     if code != 0:
         print(f"Error submitting review to GitHub: {err}", file=sys.stderr)
         return code

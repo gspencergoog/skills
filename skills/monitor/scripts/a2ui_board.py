@@ -765,6 +765,8 @@ def _state_badge(snap: PrSnapshot) -> tuple[str, str]:
         return "Watching", "neutral"
     if snap.stack_parent and snap.stack_parent_state not in (None, "MERGED", "CLOSED"):
         return "Stack blocked", "warning"
+    if is_pr_merge_ready(snap):
+        return "Ready", "success"
     return "Open", "active"
 
 

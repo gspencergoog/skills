@@ -508,10 +508,14 @@ def _op_items(
     bundle["comments"] = _query_pair_rows(
         conn,
         """
-        SELECT item_key, kind, comment_id, author, author_type, created_at
+        SELECT item_key, kind, comment_id, author, author_type, created_at, is_command
         FROM (
           SELECT r.full_name || '#' || c.parent_number AS item_key,
                  c.parent_kind AS kind, c.comment_id, c.author, c.author_type, c.created_at,
+                 CASE
+                   WHEN ltrim(COALESCE(c.body, ''), char(9, 10, 13, 32)) LIKE '/%' THEN 1
+                   ELSE 0
+                 END AS is_command,
                  ROW_NUMBER() OVER (
                    PARTITION BY c.repo_id, c.parent_kind, c.parent_number
                    ORDER BY c.created_at DESC, c.comment_id DESC
@@ -1645,6 +1649,11 @@ _SIMPLE_STORE_OPS: tuple[tuple[str, Any], ...] = (
     ("review_signals", _op_review_signals),
 )
 
+_KNOWN_OPS: frozenset[str] = frozenset(
+    {"health", "viewer_items", "items", *(name for name, _ in _SIMPLE_STORE_OPS)}
+)
+"""Every operation name `execute_reader_batch` accepts."""
+
 
 def execute_reader_batch(
     store: PackratStore,
@@ -1655,7 +1664,18 @@ def execute_reader_batch(
     viewer_login: str = "",
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Executes typed reader batch operations inside a consistent read snapshot."""
+    """Executes typed reader batch operations inside a consistent read snapshot.
+
+    Row projections in the `items` bundle match the columns of the matching
+    `views.sql` reader views (`v_pr_live`, `v_item_comments`, ...), plus the
+    computed `age_s` on `pr_live` rows.
+
+    Raises:
+        ValueError: If `ops` names an operation outside `_KNOWN_OPS`.
+    """
+    unknown = sorted(set(ops) - _KNOWN_OPS)
+    if unknown:
+        raise ValueError(f"unknown reader ops: {unknown}")
     moment = time.time() if now is None else now
     result: dict[str, Any] = {}
     with store.read_snapshot():

@@ -6,6 +6,7 @@ import argparse
 import io
 import shutil
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any
@@ -181,6 +182,45 @@ class TestTimelineAdapters(unittest.TestCase):
                 SyncStats(repo_full_name="x/y", deferred=True, deferred_streams=["prs"])
             )
         )
+
+    def test_mirror_skips_timeline_and_does_not_retry_private_repo(self) -> None:
+        import github_sync
+
+        self.assertEqual(
+            serve_cli._PRIVATE_REPO_MARKER, github_sync.PRIVATE_REPO_SKIP_REASON
+        )
+        gh = SyncStats(
+            repo_full_name="octo-org/widgets",
+            skipped_reason="github_private_repo: octo-org/widgets is private on GitHub",
+        )
+        adapter = MirrorAdapter(
+            self.store, self.transport, self.budget, forbid_private=True
+        )
+        err = io.StringIO()
+        with (
+            mock.patch("serve_cli.sync_github_metadata", return_value=gh) as gh_mock,
+            mock.patch("serve_cli.sync_repo_timelines") as tl,
+            mock.patch("sys.stderr", err),
+        ):
+            # No error and no deferral: the service clears the repo from its
+            # pending set instead of retrying the visibility check every run.
+            first = adapter.sync_mirror([self.mirror.repo_id])
+            adapter.sync_mirror([self.mirror.repo_id])
+        self.assertEqual(first, [gh])
+        self.assertTrue(gh_mock.call_args.kwargs["forbid_private"])
+        tl.assert_not_called()
+        self.assertTrue(github_sync_stopped(gh))
+        self.assertEqual(err.getvalue().count("mirror skipped"), 1, err.getvalue())
+
+    def test_mirror_omits_forbid_private_keyword_by_default(self) -> None:
+        gh = SyncStats(repo_full_name="octo-org/widgets")
+        adapter = MirrorAdapter(self.store, self.transport, self.budget)
+        with (
+            mock.patch("serve_cli.sync_github_metadata", return_value=gh) as gh_mock,
+            mock.patch("serve_cli.sync_repo_timelines", return_value=TimelineStats()),
+        ):
+            adapter.sync_mirror([self.mirror.repo_id])
+        self.assertNotIn("forbid_private", gh_mock.call_args.kwargs)
 
     def test_items_adapter_skips_mirror_repos_and_uses_viewer_runner(self) -> None:
         adapter = TimelineAdapter(self.store, self.transport, self.budget)
@@ -716,6 +756,7 @@ class TestMultiUserServeWiring(unittest.TestCase):
         )
         env = child_sync_env(cfg, base_env={"PATH": "/usr/bin"})
         self.assertEqual(env["PACKRAT_GIT_ALLOWED_PROTOCOLS"], "https")
+        self.assertNotIn(serve_cli.FORBID_PRIVATE_ENV, env)
 
         store = PackratStore(self.db_path)
         try:
@@ -727,6 +768,7 @@ class TestMultiUserServeWiring(unittest.TestCase):
             self.assertTrue(svc.hot.forbid_private)  # type: ignore[attr-defined]
             self.assertTrue(svc.viewer._forbid_private)  # type: ignore[attr-defined]
             self.assertTrue(svc.signals._forbid_private)  # type: ignore[attr-defined]
+            self.assertTrue(svc.mirror.forbid_private)  # type: ignore[attr-defined]
 
             with mock.patch("serve_cli.subprocess.Popen") as mock_popen:
                 fake_proc = mock.Mock(pid=9999)
@@ -734,13 +776,80 @@ class TestMultiUserServeWiring(unittest.TestCase):
                 svc.spawn(["python3", "packrat.py", "sync"])
                 passed_env = mock_popen.call_args.kwargs["env"]
                 self.assertEqual(passed_env["PACKRAT_GIT_ALLOWED_PROTOCOLS"], "https")
+                self.assertEqual(passed_env[serve_cli.FORBID_PRIVATE_ENV], "1")
                 self.assertNotIn("preexec_fn", mock_popen.call_args.kwargs)
         finally:
             store.close()
 
+    def test_child_sync_env_strips_edge_hmac_secrets(self) -> None:
+        import github_sync
+        from models import ServerConfig
+        from serve_cli import child_sync_env
+
+        self.assertEqual(serve_cli.FORBID_PRIVATE_ENV, github_sync.FORBID_PRIVATE_ENV)
+        base = {
+            "PATH": "/usr/bin",
+            "PACKRAT_EDGE_HMAC_KEYS_JSON": '{"k1": "secret"}',
+            "PACKRAT_EDGE_HMAC_KEYS_FILE": "/etc/packrat/keys.json",
+            "CUSTOM_EDGE_KEYS": '{"k2": "secret"}',
+        }
+        # Without a server config only the PACKRAT_EDGE_HMAC_* names are known.
+        env = child_sync_env(None, base_env=base)
+        self.assertEqual(
+            env, {"PATH": "/usr/bin", "CUSTOM_EDGE_KEYS": base["CUSTOM_EDGE_KEYS"]}
+        )
+
+        cfg = ServerConfig(hmac_secret_env="CUSTOM_EDGE_KEYS")
+        env = child_sync_env(cfg, base_env=base, forbid_private=True)
+        self.assertEqual(
+            env,
+            {
+                "PATH": "/usr/bin",
+                "PACKRAT_GIT_ALLOWED_PROTOCOLS": "https",
+                serve_cli.FORBID_PRIVATE_ENV: "1",
+            },
+        )
+        self.assertIn("PACKRAT_EDGE_HMAC_KEYS_JSON", base)  # the input is not mutated
+
+    def test_multi_user_spawner_without_server_config_forbids_private(self) -> None:
+        from personal_store import PersonalStore
+
+        store = PackratStore(self.db_path)
+        personal = PersonalStore(self.tmp / "personal.sqlite")
+        lock = threading.Lock()
+        try:
+            svc = build_service(
+                store,
+                self.db_path,
+                once=False,
+                personal_store=personal,
+                repo_write_lock=lock,
+            )
+            self.assertIs(svc._repo_write_lock, lock)
+            with (
+                mock.patch("serve_cli.subprocess.Popen") as mock_popen,
+                mock.patch.dict(
+                    "os.environ", {"PACKRAT_EDGE_HMAC_KEYS_JSON": "{}"}, clear=False
+                ),
+            ):
+                mock_popen.return_value = mock.Mock(pid=9999)
+                svc.spawn(["python3", "packrat.py", "sync"])
+                passed_env = mock_popen.call_args.kwargs["env"]
+            self.assertEqual(passed_env[serve_cli.FORBID_PRIVATE_ENV], "1")
+            self.assertNotIn("PACKRAT_EDGE_HMAC_KEYS_JSON", passed_env)
+        finally:
+            personal.close()
+            store.close()
+
+    def test_http_server_kwargs_keeps_only_supported_arguments(self) -> None:
+        sentinel = object()
+        kept = serve_cli._http_server_kwargs(
+            {"embedder": sentinel, "not_a_server_argument": 1}
+        )
+        self.assertEqual(kept, {"embedder": sentinel})
+
     def test_cmd_serve_http_listen_lifecycle_and_server_config_reconcile(self) -> None:
         import json
-        import threading
         import time
         import urllib.request
 
@@ -755,7 +864,12 @@ class TestMultiUserServeWiring(unittest.TestCase):
                             "full_name": "flutter/genui",
                             "default_branch": "main",
                             "git_source": "none",
-                        }
+                        },
+                        {
+                            "full_name": "flutter/secret-plans",
+                            "default_branch": "main",
+                            "git_source": "none",
+                        },
                     ],
                 }
             ),
@@ -765,12 +879,20 @@ class TestMultiUserServeWiring(unittest.TestCase):
         captured_srvs: list[Any] = []
         ready = threading.Event()
         real_http_cls = serve_cli._lazy("PackratHttpServer")
+        shared_embedder = object()
+        visibility_calls: list[str] = []
 
         def make_http(*a: Any, **kw: Any) -> Any:
             srv = real_http_cls(*a, **kw)
             captured_srvs.append(srv)
             ready.set()
             return srv
+
+        def fake_gh(gh_args: Any, timeout: int = 20) -> GhCommandResult:
+            # Seed visibility lookup: `gh api repos/<owner>/<name>`.
+            visibility_calls.append(gh_args[1])
+            private = gh_args[1].endswith("/secret-plans")
+            return GhCommandResult(0, json.dumps({"private": private}), "")
 
         args = argparse.Namespace(
             once=False,
@@ -781,6 +903,8 @@ class TestMultiUserServeWiring(unittest.TestCase):
             server_config=str(cfg_path),
             trust_edge_proxy=False,
         )
+        stop = threading.Event()
+        err = io.StringIO()
 
         def fake_service_run(
             self_svc: Any, stop_evt: threading.Event, **_kwargs: Any
@@ -794,16 +918,30 @@ class TestMultiUserServeWiring(unittest.TestCase):
                 serve_cli, "PackratHttpServer", side_effect=make_http, create=True
             ),
             mock.patch.object(
+                serve_cli,
+                "get_default_embedder",
+                return_value=shared_embedder,
+                create=True,
+            ),
+            mock.patch("service.run_gh_command", side_effect=fake_gh),
+            mock.patch("sys.stderr", err),
+            mock.patch.object(
                 serve_cli._lazy("PackratService"), "run", fake_service_run
             ),
         ):
             rc_box: list[int] = []
             t = threading.Thread(
-                target=lambda: rc_box.append(serve_cli.cmd_serve(args, self.db_path))
+                target=lambda: rc_box.append(
+                    serve_cli.cmd_serve(args, self.db_path, stop=stop)
+                )
             )
             t.start()
             self.assertTrue(ready.wait(timeout=5.0))
-            base_url = captured_srvs[0].base_url
+            srv = captured_srvs[0]
+            # The server has its own stop event and the one shared embedder.
+            self.assertIsNot(srv.stop_event, stop)
+            self.assertIs(srv.embedder, shared_embedder)
+            base_url = srv.base_url
             deadline = time.monotonic() + 5.0
             health_data: dict[str, Any] = {}
             while time.monotonic() < deadline:
@@ -818,15 +956,77 @@ class TestMultiUserServeWiring(unittest.TestCase):
 
             with urllib.request.urlopen(f"{base_url}/api/v1/repos", timeout=2) as resp:
                 repos_data = json.loads(resp.read().decode("utf-8"))
+            # The private seed is rejected; the public one is registered.
             self.assertEqual(
                 [r["full_name"] for r in repos_data["repos"]], ["flutter/genui"]
             )
 
-            captured_srvs[0].stop_event.set()
+            stop.set()
             t.join(timeout=5.0)
             self.assertFalse(t.is_alive())
             self.assertEqual(rc_box, [0])
+            self.assertTrue(srv.stop_event.is_set())
         self.assertTrue(personal_db.is_file())
+        self.assertEqual(
+            visibility_calls, ["repos/flutter/genui", "repos/flutter/secret-plans"]
+        )
+        self.assertIn("flutter/secret-plans skipped", err.getvalue())
+
+    def test_http_serve_stays_paused_after_database_corruption(self) -> None:
+        """Closing the HTTP server after corruption must not stop the paused daemon."""
+        import time
+
+        from sync_runtime import read_db_corrupt_state
+
+        PackratStore(self.db_path).close()
+        args = argparse.Namespace(
+            once=False,
+            dry_run=False,
+            json=False,
+            http_listen="127.0.0.1:0",
+            personal_db=str(self.tmp / "personal.sqlite"),
+            server_config=None,
+            trust_edge_proxy=False,
+        )
+        stop = threading.Event()
+        corrupt_err = serve_cli._lazy("DatabaseCorruptError")
+        runs: list[int] = []
+
+        def corrupt_run(self_svc: Any, stop_evt: threading.Event, **_kw: Any) -> int:
+            runs.append(1)
+            raise corrupt_err("database disk image is malformed", db_path=self.db_path)
+
+        with (
+            mock.patch.object(
+                serve_cli, "get_default_embedder", return_value=object(), create=True
+            ),
+            mock.patch("sys.stderr", io.StringIO()),
+            mock.patch.object(serve_cli._lazy("PackratService"), "run", corrupt_run),
+        ):
+            rc_box: list[int] = []
+            t = threading.Thread(
+                target=lambda: rc_box.append(
+                    serve_cli.cmd_serve(
+                        args, self.db_path, stop=stop, corrupt_poll_s=0.05
+                    )
+                )
+            )
+            t.start()
+            deadline = time.monotonic() + 5.0
+            while (
+                read_db_corrupt_state(self.db_path) is None
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.02)
+            self.assertIsNotNone(read_db_corrupt_state(self.db_path))
+            time.sleep(0.2)  # several corrupt_poll_s intervals
+            self.assertTrue(t.is_alive(), "serve must wait for a replacement database")
+            self.assertFalse(stop.is_set())
+            self.assertTrue(runs)
+            stop.set()
+            t.join(timeout=5.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(rc_box, [0])
 
 
 class TestServeCorruptionCircuitBreaker(unittest.TestCase):

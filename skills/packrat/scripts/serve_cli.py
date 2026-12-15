@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import importlib
+import inspect
 import json
 import os
 import sqlite3
@@ -19,7 +20,14 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -32,6 +40,7 @@ from gh_transport import (
     GhCommandResult,
     GhTransport,
     run_gh_command,
+    strip_edge_hmac_env,
 )
 from managed_git import (
     GitResult,
@@ -74,6 +83,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "_PopenChild": ("service", "_PopenChild"),
     "_apply_child_nice": ("service", "_apply_child_nice"),
     "format_service_version": ("service", "format_service_version"),
+    "get_default_embedder": ("embedder", "get_default_embedder"),
     "install_stop_handlers": ("service", "install_stop_handlers"),
     "load_server_config": ("personal_store", "load_server_config"),
     "reconcile_server_config": ("service", "reconcile_server_config"),
@@ -120,7 +130,13 @@ MIRROR_TIMELINE_MAX_BATCHES = 25
 ITEMS_TIMELINE_MAX_BATCHES = 10
 """Timeline batches per pass for each `items` repository per timeline tick."""
 
-_GITHUB_STOP_MARKERS = ("keyring_locked", "rate_limit")
+_PRIVATE_REPO_MARKER = "github_private_repo"
+"""`SyncStats.skipped_reason` prefix of a private-repository skip.
+
+Equals `github_sync.PRIVATE_REPO_SKIP_REASON`, which is imported lazily here.
+"""
+
+_GITHUB_STOP_MARKERS = ("keyring_locked", "rate_limit", _PRIVATE_REPO_MARKER)
 """Substrings of a GitHub sync error or skip reason that make the timeline pass skip."""
 
 DRY_RUN_GRAPHQL_STDOUT = 'HTTP/2.0 200 OK\r\n\r\n{"data": {}}'
@@ -351,11 +367,12 @@ class DryRunStore:
 
 
 def github_sync_stopped(stats: SyncStats) -> bool:
-    """Returns whether a GitHub sync stopped for a locked keyring or a rate limit.
+    """Returns whether a GitHub sync stopped for a locked keyring, a rate limit, or a private repo.
 
-    A timeline pass after such a run would fail the same way, so callers skip
-    it. Budget deferrals of single streams don't count: each timeline call
-    checks the budget at its own priority.
+    A timeline pass after such a run would fail the same way (or, for a
+    repository that `forbid_private` refused to sync, fetch what the sync just
+    declined to), so callers skip it. Budget deferrals of single streams don't
+    count: each timeline call checks the budget at its own priority.
     """
     texts = [*stats.errors, stats.skipped_reason or ""]
     return any(marker in text for text in texts for marker in _GITHUB_STOP_MARKERS)
@@ -388,12 +405,27 @@ class MirrorAdapter:
     """
 
     def __init__(
-        self, store: PackratStore, transport: GhTransport, budget: RateBudget
+        self,
+        store: PackratStore,
+        transport: GhTransport,
+        budget: RateBudget,
+        *,
+        forbid_private: bool = False,
     ) -> None:
-        """Initializes the adapter."""
+        """Initializes the adapter.
+
+        Args:
+            store: The packrat store.
+            transport: Budgeted GitHub transport.
+            budget: Shared rate budget.
+            forbid_private: Check each repository's visibility before its walk
+                and skip it unless GitHub reports it public (multi-user mode).
+        """
         self.store = store
         self.runner = transport.as_runner("mirror", Priority.MIRROR)
         self.budget = budget
+        self.forbid_private = forbid_private
+        self._private_logged: set[int] = set()
 
     def _effective_budget(self) -> RateBudget | None:
         """Returns None when `self.runner` already gates and records the rate budget."""
@@ -407,7 +439,8 @@ class MirrorAdapter:
         The signals worker already polled each repository's `/events`, so the
         walk skips that poll. Every repository is attempted. An incomplete run
         then raises, so the service keeps the repositories pending and retries
-        them.
+        them. A repository skipped because it is private (`forbid_private`)
+        counts as complete: retrying would only repeat the visibility check.
 
         Raises:
             BudgetDeferred: At least one run was deferred by the rate budget.
@@ -416,6 +449,8 @@ class MirrorAdapter:
         results: list[SyncStats] = []
         sync_gh = _lazy("sync_github_metadata")
         effective_budget = self._effective_budget()
+        # Passed only when set, so sync doubles without the keyword keep working.
+        gate: dict[str, Any] = {"forbid_private": True} if self.forbid_private else {}
         for repo_id in sorted(repo_ids):
             repo = self.store.get_repo_by_id(repo_id)
             if repo is None or not repo.is_mirror:
@@ -428,12 +463,24 @@ class MirrorAdapter:
                 runner=self.runner,
                 budget=effective_budget,
                 skip_events_poll=True,
+                **gate,
             )
+            self._log_private_skip(repo, stats)
             if not github_sync_stopped(stats):
                 fold_timeline_stats(stats, self._sync_timeline(repo))
             results.append(stats)
         _raise_if_incomplete(results)
         return results
+
+    def _log_private_skip(self, repo: RepoConfig, stats: SyncStats) -> None:
+        """Logs once per repository that its sync was skipped because it is private."""
+        reason = stats.skipped_reason or ""
+        if _PRIVATE_REPO_MARKER not in reason:
+            self._private_logged.discard(repo.repo_id)
+            return
+        if repo.repo_id not in self._private_logged:
+            self._private_logged.add(repo.repo_id)
+            sys.stderr.write(f"packrat serve: mirror skipped: {reason}\n")
 
     def _sync_timeline(self, repo: RepoConfig) -> TimelineStats:
         """Runs the incremental timeline pass and xref drain for one mirror repository."""
@@ -793,21 +840,45 @@ def extra_git_config_for_server(server_config: Any) -> tuple[str, ...]:
     return ()
 
 
+FORBID_PRIVATE_ENV = "PACKRAT_FORBID_PRIVATE"
+"""Environment variable that turns on `forbid_private` in child `packrat sync` runs.
+
+Equals `github_sync.FORBID_PRIVATE_ENV`, which is imported lazily here.
+"""
+
+
 def child_sync_env(
-    server_config: Any, base_env: Mapping[str, str] | None = None
+    server_config: Any,
+    base_env: Mapping[str, str] | None = None,
+    *,
+    forbid_private: bool = False,
 ) -> dict[str, str]:
-    """Builds the environment dictionary passed to child `packrat sync` processes."""
-    env = dict(os.environ if base_env is None else base_env)
+    """Builds the environment dictionary passed to child `packrat sync` processes.
+
+    The edge-proxy HMAC secrets (`PACKRAT_EDGE_HMAC_*` and
+    `server_config.hmac_secret_env`) are removed: only the HTTP server
+    verifies edge signatures. `forbid_private` sets `FORBID_PRIVATE_ENV`, so
+    the child's sync refuses repositories that became private.
+    """
+    secret_env = getattr(server_config, "hmac_secret_env", None)
+    env = strip_edge_hmac_env(
+        os.environ if base_env is None else base_env,
+        extra_keys=(secret_env,) if secret_env else (),
+    )
     if server_config is not None and server_config.allowed_git_protocols:
         env["PACKRAT_GIT_ALLOWED_PROTOCOLS"] = ",".join(
             str(p).strip().lower() for p in server_config.allowed_git_protocols
         )
+    if forbid_private:
+        env[FORBID_PRIVATE_ENV] = "1"
     return env
 
 
-def _make_child_spawner(server_config: Any) -> Callable[[Sequence[str]], Any]:
-    """Builds the child-process spawner propagating `PACKRAT_GIT_ALLOWED_PROTOCOLS`."""
-    if server_config is None:
+def _make_child_spawner(
+    server_config: Any, *, forbid_private: bool = False
+) -> Callable[[Sequence[str]], Any]:
+    """Builds the child-process spawner that passes `child_sync_env` to the child."""
+    if server_config is None and not forbid_private:
         return _lazy("spawn_niced_child")
 
     def _spawn(argv: Sequence[str]) -> Any:
@@ -817,7 +888,7 @@ def _make_child_spawner(server_config: Any) -> Callable[[Sequence[str]], Any]:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
-            env=child_sync_env(server_config),
+            env=child_sync_env(server_config, forbid_private=forbid_private),
         )
         _lazy("_apply_child_nice")(proc.pid)
         return _lazy("_PopenChild")(proc)
@@ -834,6 +905,7 @@ def build_service(
     personal_store: Any | None = None,
     server_config: Any | None = None,
     transport_for_owner: Callable[[str], Any] | None = None,
+    repo_write_lock: threading.Lock | None = None,
 ) -> PackratService:
     """Wires the real workers into a `PackratService`.
 
@@ -845,6 +917,8 @@ def build_service(
         personal_store: Optional `PersonalStore` for multi-user serve mode.
         server_config: Optional `ServerConfig` for org/protocol/disk guardrails.
         transport_for_owner: Optional per-owner `GhTransport` lookup callback.
+        repo_write_lock: Optional lock shared with the in-process HTTP
+            server's `repos.sqlite` writers.
     """
     multi_user = bool(personal_store is not None or server_config is not None)
     budget = RateBudget(db_path.parent / RATE_BUDGET_FILENAME)
@@ -866,16 +940,17 @@ def build_service(
         signals,
         hot,
         viewer,
-        MirrorAdapter(store, transport, budget),
+        MirrorAdapter(store, transport, budget, forbid_private=multi_user),
         None if once or runner is not None else backfill_child_argv(db_path),
         budget=budget,
-        spawn=_make_child_spawner(server_config),
+        spawn=_make_child_spawner(server_config, forbid_private=multi_user),
         timeline=TimelineAdapter(store, transport, budget),
         managed_git=managed,
         scoped_child_argv=scoped_builder,
         personal_store=personal_store,
         server_config=server_config,
         transport_for_owner=transport_for_owner,
+        repo_write_lock=repo_write_lock,
     )
 
 
@@ -915,6 +990,34 @@ def _resolve_personal_db_path(args: argparse.Namespace, db_path: Path) -> Path:
     return db_path.parent / "personal.sqlite"
 
 
+def _shared_query_embedder() -> Any | None:
+    """Builds the one query embedder every HTTP search request shares.
+
+    Without it each `/api/v1/search` request would load its own embedder
+    (an ONNX session when the model is installed). Returns None when the
+    embedder module cannot be loaded, which leaves the server on its
+    per-request fallback.
+    """
+    try:
+        return _lazy("get_default_embedder")()
+    except (ImportError, OSError, RuntimeError) as exc:
+        sys.stderr.write(f"packrat serve: shared query embedder unavailable: {exc}\n")
+        return None
+
+
+def _http_server_kwargs(candidates: Mapping[str, Any]) -> dict[str, Any]:
+    """Returns the entries of `candidates` that `PackratHttpServer.__init__` accepts.
+
+    Lets `serve` pass newer optional server arguments (such as
+    `repo_write_lock`) without breaking against a server class that predates
+    them. The real class is inspected, not `_lazy("PackratHttpServer")`, so a
+    test double that forwards to the real class gets the same arguments.
+    """
+    real_cls = importlib.import_module("http_server").PackratHttpServer
+    params = inspect.signature(real_cls).parameters
+    return {name: value for name, value in candidates.items() if name in params}
+
+
 def _start_optional_http_server(
     args: argparse.Namespace,
     db_path: Path,
@@ -922,11 +1025,30 @@ def _start_optional_http_server(
     *,
     server_config: Any | None,
     notifier: Any | None,
-    stop: threading.Event,
+    repo_write_lock: threading.Lock | None = None,
 ) -> Any | None:
+    """Starts the in-process HTTP v1 server for `--http-listen`, or returns None.
+
+    The server gets its own stop event, never the daemon's. Its
+    `server_close()` sets that event, and after a `DatabaseCorruptError` the
+    daemon must go on to `_wait_for_db_replacement` on its own stop event
+    instead of exiting.
+
+    Args:
+        args: Parsed `serve` arguments.
+        db_path: Path of `repos.sqlite`.
+        personal_db_path: Path of `personal.sqlite`.
+        server_config: Optional `ServerConfig`.
+        notifier: `ChangeNotifier` shared with the scheduler's `PersonalStore`.
+        repo_write_lock: Lock shared with `PackratService`, passed to the
+            server when its constructor accepts `repo_write_lock`.
+    """
     listen = getattr(args, "http_listen", None)
     if not listen or args.dry_run:
         return None
+    optional: dict[str, Any] = {"embedder": _shared_query_embedder()}
+    if repo_write_lock is not None:
+        optional["repo_write_lock"] = repo_write_lock
     http_server = _lazy("PackratHttpServer")(
         listen,
         db_path,
@@ -934,7 +1056,8 @@ def _start_optional_http_server(
         server_config=server_config,
         trust_edge_proxy=bool(getattr(args, "trust_edge_proxy", False)),
         notifier=notifier,
-        stop_event=stop,
+        stop_event=threading.Event(),
+        **_http_server_kwargs(optional),
     )
     thread = threading.Thread(
         target=http_server.serve_forever, name="packrat-http", daemon=True
@@ -991,6 +1114,44 @@ def _probe_serve_db_corruption(
     return None, None
 
 
+@contextlib.contextmanager
+def _tag_corruption(db_path: Path) -> Iterator[None]:
+    """Re-raises SQLite corruption raised inside the block as `DatabaseCorruptError` for `db_path`."""
+    try:
+        yield
+    except sqlite3.DatabaseError as exc:
+        if is_db_corruption_error(exc):
+            raise _lazy("DatabaseCorruptError")(str(exc), db_path=db_path) from exc
+        raise
+
+
+def _note_serve_database_ok(
+    args: argparse.Namespace, db_path: Path, was_paused: bool
+) -> None:
+    """Clears the corrupt-database marker once both stores opened, and logs a resume."""
+    if args.dry_run:
+        return
+    clear_db_corrupt_state(db_path)
+    if was_paused:
+        sys.stderr.write("packrat serve: database recovered; resuming service\n")
+
+
+def _serve_one_tick(
+    service: PackratService,
+    runner: DryRunRunner | None,
+    args: argparse.Namespace,
+    db_path: Path,
+) -> int:
+    """Runs and prints one tick for `--once` and `--dry-run`; raises on corruption."""
+    report = service.run_once()
+    if report.db_corrupt is not None:
+        raise _lazy("DatabaseCorruptError")(
+            report.db_corrupt, db_path=report.db_corrupt_path or db_path
+        )
+    _print_tick(report, runner, bool(args.json))
+    return 0
+
+
 def _run_serve_attempt(
     args: argparse.Namespace,
     db_path: Path,
@@ -1001,79 +1162,58 @@ def _run_serve_attempt(
     personal_db_path: Path,
     was_paused: bool,
 ) -> int:
-    """Opens stores, runs one tick or the service loop, and always cleans up handles."""
-    corrupt_err_cls = _lazy("DatabaseCorruptError")
-    notifier = (
-        _lazy("ChangeNotifier")() if use_multi_user and not args.dry_run else None
-    )
-    personal_store: Any | None = None
-    store: PackratStore | None = None
-    http_server: Any | None = None
-    once = bool(args.once or args.dry_run)
-    try:
-        if use_multi_user and not args.dry_run:
-            try:
+    """Opens stores, runs one tick or the service loop, and always cleans up handles.
+
+    Handles close in reverse order of opening: the HTTP server, then
+    `repos.sqlite`, then `personal.sqlite`.
+    """
+    live_multi_user = use_multi_user and not args.dry_run
+    notifier = _lazy("ChangeNotifier")() if live_multi_user else None
+    # One lock serializes the scheduler's and the HTTP handlers' repos.sqlite writes.
+    repo_write_lock = threading.Lock()
+    with contextlib.ExitStack() as stack:
+        personal_store: Any | None = None
+        if live_multi_user:
+            with _tag_corruption(personal_db_path):
                 personal_store = _lazy("PersonalStore")(
                     personal_db_path, notifier=notifier
                 )
-            except sqlite3.DatabaseError as exc:
-                if is_db_corruption_error(exc):
-                    raise corrupt_err_cls(str(exc), db_path=personal_db_path) from exc
-                raise
-        try:
+            stack.callback(personal_store.close)
+        with _tag_corruption(db_path):
             store = PackratStore(db_path, personal_store=personal_store)
+            stack.callback(store.close)
             if server_config is not None and not args.dry_run:
-                _lazy("reconcile_server_config")(store, server_config)
-        except sqlite3.DatabaseError as exc:
-            if is_db_corruption_error(exc):
-                raise corrupt_err_cls(str(exc), db_path=db_path) from exc
-            raise
-        if not args.dry_run:
-            clear_db_corrupt_state(db_path)
-            if was_paused:
-                sys.stderr.write(
-                    "packrat serve: database recovered; resuming service\n"
+                _lazy("reconcile_server_config")(
+                    store, server_config, forbid_private=True
                 )
+        _note_serve_database_ok(args, db_path, was_paused)
         http_server = _start_optional_http_server(
             args,
             db_path,
             personal_db_path,
             server_config=server_config,
             notifier=notifier,
-            stop=stop,
+            repo_write_lock=repo_write_lock,
         )
+        stack.callback(_shutdown_http_server, http_server)
+        serves_http = http_server is not None
         runner = DryRunRunner() if args.dry_run else None
-        target: Any = DryRunStore(store) if runner is not None else store
-        tx_lookup = (
-            http_server.token_registry.transport_for_owner
-            if http_server is not None
-            else None
-        )
+        once = bool(args.once or args.dry_run)
         service = build_service(
-            target,
+            DryRunStore(store) if runner is not None else store,
             db_path,
             once=once,
             runner=runner,
             personal_store=personal_store,
             server_config=server_config,
-            transport_for_owner=tx_lookup,
+            transport_for_owner=(
+                http_server.token_registry.transport_for_owner if serves_http else None
+            ),
+            repo_write_lock=repo_write_lock if serves_http else None,
         )
         if once:
-            report = service.run_once()
-            if report.db_corrupt is not None:
-                raise corrupt_err_cls(
-                    report.db_corrupt,
-                    db_path=report.db_corrupt_path or db_path,
-                )
-            _print_tick(report, runner, bool(args.json))
-            return 0
+            return _serve_one_tick(service, runner, args, db_path)
         return service.run(stop, install_signals=False)
-    finally:
-        _shutdown_http_server(http_server)
-        if store is not None:
-            store.close()
-        if personal_store is not None:
-            personal_store.close()
 
 
 def _handle_serve_corruption(

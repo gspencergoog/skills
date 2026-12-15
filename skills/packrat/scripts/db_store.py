@@ -63,6 +63,7 @@ try:
         ImportSummary,
         IssueRecord,
         PendingDeleteError,
+        PersonalState,
         PrRecord,
         RepoConfig,
         SearchFilters,
@@ -137,6 +138,7 @@ except ImportError:
         ImportSummary,
         IssueRecord,
         PendingDeleteError,
+        PersonalState,
         PrRecord,
         RepoConfig,
         SearchFilters,
@@ -513,6 +515,9 @@ class PackratStore(LiveStoreMixin):
         self.db_path = Path(db_path)
         self.read_only = bool(read_only)
         self.personal_store = personal_store
+        self._personal_adapter: PersonalState = (
+            self.personal_store if self.personal_store is not None else self
+        )
         self.applied_migrations: list[int] = []
         if self.read_only:
             uri = f"{self.db_path.expanduser().resolve().as_uri()}?mode=ro"
@@ -548,6 +553,15 @@ class PackratStore(LiveStoreMixin):
         except BaseException:
             self.conn.close()
             raise
+
+    def clear_legacy_personal_tables(self) -> int:
+        """Deletes all rows from legacy personal tables in `repos.sqlite` and returns total deleted rows."""
+        deleted = 0
+        with self.conn:
+            for table in PERSONAL_TABLES:
+                cur = self.conn.execute(f"DELETE FROM {table}")
+                deleted += max(0, int(cur.rowcount or 0))
+        return deleted
 
     def pending_delete_repo_ids(self) -> set[int]:
         """Returns integer `repo_id` values marked `pending_delete:<repo_id>`."""
@@ -1355,13 +1369,26 @@ class PackratStore(LiveStoreMixin):
         """Upserts pull requests along with files, reviews, threads, comments, and links."""
         if not prs:
             return
+        pending_changes: list[tuple[str, list[str]]] = []
         with self.conn:
             for pr in prs:
-                self._upsert_single_pr(pr)
+                change = self._upsert_single_pr(pr)
+                if change is not None:
+                    pending_changes.append(change)
+        if self.personal_store is not None:
+            for item_key, changed_fields in pending_changes:
+                self.personal_store.append_change(
+                    item_key,
+                    "pr",
+                    changed_fields,
+                    viewer_login=None,
+                    owner_id=None,
+                    now=None,
+                )
 
-    def _upsert_single_pr(self, pr: PrRecord) -> None:
+    def _upsert_single_pr(self, pr: PrRecord) -> tuple[str, list[str]] | None:
         """Upserts one pull request and its child records inside an active transaction."""
-        old = self._note_mirror_pr_change_in_tx(pr)
+        old, pending_change = self._note_mirror_pr_change_in_tx(pr)
         self.conn.execute(
             """
             INSERT INTO pull_requests (
@@ -1441,9 +1468,10 @@ class PackratStore(LiveStoreMixin):
                 and old["head_sha"] == pr.head_sha
             )
         ):
-            return
+            return pending_change
         self._upsert_pr_files_and_reviews_in_tx(pr)
         self._upsert_pr_threads_and_links(pr)
+        return pending_change
 
     def _upsert_pr_files_and_reviews_in_tx(self, pr: PrRecord) -> None:
         """Replaces `pr_files` and upserts `reviews` for a pull request inside a transaction."""
@@ -2751,6 +2779,23 @@ class PackratStore(LiveStoreMixin):
         filter_sql, filter_params = self.build_search_filter_sql(
             filters, excluded_repo_ids=self.pending_delete_repo_ids()
         )
+        if not filter_sql:
+            sql = """
+            SELECT c.chunk_id, f.raw_bm25
+            FROM (
+              SELECT
+                rowid AS chunk_rowid,
+                bm25(chunks_fts, 1.0, 1.0, 1.5, 5.0, 1.0) AS raw_bm25
+              FROM chunks_fts
+              WHERE chunks_fts MATCH ?
+              ORDER BY raw_bm25 ASC
+              LIMIT ?
+            ) AS f
+            JOIN chunks c ON c.rowid = f.chunk_rowid
+            ORDER BY f.raw_bm25 ASC
+            """
+            rows = self.conn.execute(sql, [fts_expr, int(limit)]).fetchall()
+            return [(str(r["chunk_id"]), float(r["raw_bm25"])) for r in rows]
         sql = f"""
         SELECT
           c.chunk_id,
@@ -2766,9 +2811,9 @@ class PackratStore(LiveStoreMixin):
         rows = self.conn.execute(sql, [fts_expr, *filter_params, int(limit)]).fetchall()
         return [(str(r["chunk_id"]), float(r["raw_bm25"])) for r in rows]
 
-    def read_all_embeddings_for_mmap(self) -> list[tuple[int, float, bytes, str]]:
-        """Reads all valid `(rowid, scale, vector_u8, model_id)` rows ordered by `ce.rowid`."""
-        rows = self.conn.execute(
+    def iter_embeddings_for_mmap(self) -> Iterable[tuple[int, float, bytes, str]]:
+        """Streams valid `(rowid, scale, vector_u8, model_id)` rows ordered by `ce.rowid`."""
+        cursor = self.conn.execute(
             """
             SELECT ce.rowid, ce.scale, ce.vector_u8, ce.model_id
             FROM chunk_embeddings ce
@@ -2776,8 +2821,13 @@ class PackratStore(LiveStoreMixin):
             WHERE ce.content_sha256 = c.content_sha256
             ORDER BY ce.rowid ASC
             """
-        ).fetchall()
-        return [(int(r[0]), float(r[1]), bytes(r[2]), str(r[3] or "")) for r in rows]
+        )
+        for row in cursor:
+            yield int(row[0]), float(row[1]), bytes(row[2]), str(row[3] or "")
+
+    def read_all_embeddings_for_mmap(self) -> list[tuple[int, float, bytes, str]]:
+        """Reads all valid `(rowid, scale, vector_u8, model_id)` rows ordered by `ce.rowid`."""
+        return list(self.iter_embeddings_for_mmap())
 
     @classmethod
     def _filtered_embeddings_sql(
@@ -2831,18 +2881,40 @@ class PackratStore(LiveStoreMixin):
         rows = self.conn.execute(sql, params).fetchall()
         return [int(r[0]) for r in rows]
 
+    def _query_embedding_rowid_batch(
+        self, batch: list[int], excl: list[int]
+    ) -> list[sqlite3.Row]:
+        """Queries `(rowid, chunk_id)` for one batch of `chunk_embeddings.rowid` values."""
+        placeholders = ",".join("?" for _ in batch)
+        if not excl:
+            return self.conn.execute(
+                f"SELECT rowid, chunk_id FROM chunk_embeddings WHERE rowid IN ({placeholders})",
+                batch,
+            ).fetchall()
+        excl_marks = ",".join("?" for _ in excl)
+        return self.conn.execute(
+            f"SELECT ce.rowid, ce.chunk_id FROM chunk_embeddings ce "
+            f"JOIN chunks c ON c.chunk_id = ce.chunk_id "
+            f"WHERE ce.rowid IN ({placeholders}) AND c.repo_id NOT IN ({excl_marks})",
+            [*batch, *excl],
+        ).fetchall()
+
     def get_embedding_chunk_ids_by_rowids(
-        self, rowids: Sequence[int]
+        self,
+        rowids: Sequence[int],
+        excluded_repo_ids: Collection[int] = (),
     ) -> dict[int, str]:
         """Maps `chunk_embeddings.rowid` values to `chunk_id` strings."""
         if not rowids:
             return {}
-        placeholders = ",".join("?" for _ in rowids)
-        rows = self.conn.execute(
-            f"SELECT rowid, chunk_id FROM chunk_embeddings WHERE rowid IN ({placeholders})",
-            [int(r) for r in rowids],
-        ).fetchall()
-        return {int(r[0]): str(r[1]) for r in rows}
+        excl = sorted({int(r) for r in excluded_repo_ids})
+        result: dict[int, str] = {}
+        batch_size = 400
+        for start in range(0, len(rowids), batch_size):
+            batch = [int(r) for r in rowids[start : start + batch_size]]
+            for row in self._query_embedding_rowid_batch(batch, excl):
+                result[int(row[0])] = str(row[1])
+        return result
 
     def stream_filtered_embeddings(
         self,
@@ -2966,6 +3038,7 @@ class PackratStore(LiveStoreMixin):
                     f"DELETE FROM repos WHERE repo_id IN ({excl_placeholders})",
                     excl_params,
                 )
+                dest_conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
             tracker.step("step 3/5, clearing personal and session tables")
             for table in PERSONAL_TABLES:
                 dest_conn.execute(f"DELETE FROM {table}")

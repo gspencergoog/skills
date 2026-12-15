@@ -20,10 +20,13 @@ Theme id: `trust-boundary-change`. Lane for merges: B.
    Look at: log statements and error formatters touching request headers, config structs, or auth payloads. Settles it: read the logged or returned fields and trace what values they hold; `Read`.
 5. A fallback or default branch fails open when an auth service, signature check, or policy lookup errors or returns empty.
    Look at: `catch` blocks, default switch arms, and nil/empty checks around permission evaluators. Settles it: trace the return value when the check throws or receives missing config; `Deduction`.
+6. A parser, encoder, or path-resolution differential between a sanitizer and its downstream sink lets allowed input break out of an attribute or change resource type (for example, WHATWG `new URL()` preserving `"` in non-special `data:` schemes before HTML attribute interpolation, or a loader interpreting a relative URL as a local filesystem path).
+   Look at: every downstream parser, HTML formatter, URL resolver, or file/HTTP dispatcher receiving a sanitized string. Settles it: trace or execute the exact downstream sink with boundary characters (`"`, `\`, `#`, relative paths, non-special schemes); `Executed` or `Read`.
 
 ## Hypothesis templates
 
 - "Removing `<check>` from `<inner_fn>` allows caller `<unauthenticated_caller>` to invoke it without authorization."
 - "User-controlled `<param>` reaches `<sink>` at `<file:line>` without escaping or path containment."
-- "Handler `<handler>` checks authentication but does not verify that `<resource_id>` belongs to the requesting principal."
+- "(Server-side handlers) Handler `<handler>` checks authentication but does not verify that `<resource_id>` belongs to the requesting principal."
 - "When `<auth_or_policy_call>` fails at `<file:line>`, the fallback branch grants access instead of denying it."
+- "Input allowed by `<sanitizer>` is parsed differently by `<downstream_sink>` at `<file:line>`, causing attribute breakout, scheme reinterpretation, or local file access."

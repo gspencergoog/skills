@@ -19,6 +19,8 @@ manual `packrat sync`) holds it.
 from __future__ import annotations
 
 import contextlib
+import inspect
+import json
 import os
 import shutil
 import signal
@@ -34,7 +36,12 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from db_store import probe_db_corruption
-from gh_transport import BudgetDeferred, GhApiError
+from gh_transport import (
+    BudgetDeferred,
+    GhApiError,
+    run_gh_command,
+    strip_edge_hmac_env,
+)
 from models import (
     RepoConfig,
     ServerConfig,
@@ -89,6 +96,14 @@ SCOPED_CHILD_BACKOFF_S = 600
 """Backoff seconds applied when a scoped indexing child exits non-zero or fails to spawn."""
 PRUNE_INTERVAL_S = 3600
 """Interval between `store.prune()` calls."""
+MMAP_REBUILD_MIN_INTERVAL_S = 600
+"""Minimum spacing between vector cache rebuilds that follow mirror runs.
+
+A rebuild reads every embedding and blocks the scheduler while it runs, so
+mirror runs that land inside this window share one later rebuild.
+"""
+PERSONAL_SLUG_LOOKBACK_S = 30 * 86400
+"""How far back `_reconcile_personal_slugs` looks for repository names in `personal.sqlite`."""
 MAX_CHECK_LEASES_PER_TICK = 20
 """Most leases whose check runs are polled in one tick (2 REST calls each).
 
@@ -128,7 +143,9 @@ class SignalSource(Protocol):
 
     def poll_notifications(self, now: float) -> DirtySignals: ...
 
-    def poll_repo_events(self, now: float) -> DirtySignals: ...
+    def poll_repo_events(
+        self, now: float, personal_store: Any | None = None
+    ) -> DirtySignals: ...
 
     def poll_check_runs(
         self, leases: Sequence[WatchLease], now: float
@@ -309,13 +326,18 @@ def _apply_child_nice(pid: int) -> None:
 
 
 def spawn_niced_child(argv: Sequence[str]) -> ChildProcess:
-    """Starts `argv` in a new session with raised niceness, detached from stdio."""
+    """Starts `argv` in a new session with raised niceness, detached from stdio.
+
+    The child's environment omits the edge-proxy HMAC secrets
+    (`gh_transport.strip_edge_hmac_env`).
+    """
     proc = subprocess.Popen(
         list(argv),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
+        env=strip_edge_hmac_env(os.environ),
     )
     _apply_child_nice(proc.pid)
     return _PopenChild(proc)
@@ -400,24 +422,93 @@ def disk_usage_stats(path: Path) -> tuple[int, float]:
     return int(usage.free), used_pct
 
 
+def _accepts_keyword(fn: Callable[..., Any], name: str) -> bool:
+    """Returns True when `fn` can be called with the keyword argument `name`."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _seed_default_branch(store: Any, spec: Any) -> tuple[str | None, bool]:
+    """Returns `(default_branch, is_new)` for a seed repository.
+
+    The branch is None for a repository that is queued for deletion, which
+    must not be seeded again.
+    """
+    existing = store.get_repo(spec.full_name, include_pending_delete=True)
+    if existing is None:
+        return spec.default_branch or "main", True
+    visible = {r.full_name.lower() for r in store.list_repos()}
+    if spec.full_name.lower() not in visible:
+        return None, False
+    return spec.default_branch or existing.default_branch or "main", False
+
+
+_SEED_VISIBILITY_TIMEOUT_S = 15
+
+
+def _gh_reports_public(owner: str, name: str) -> bool:
+    """Returns True only when `GET /repos/{owner}/{name}` reports `private: false`.
+
+    Any failure (no network, a locked keyring, a 404) returns False, so the
+    caller fails closed.
+    """
+    res = run_gh_command(["api", f"repos/{owner}/{name}"], _SEED_VISIBILITY_TIMEOUT_S)
+    if res.returncode != 0 or res.timed_out:
+        return False
+    try:
+        payload = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(payload, dict) and payload.get("private") is False
+
+
 def reconcile_server_config(
-    store: Any, config: ServerConfig, *, now: float | None = None
+    store: Any,
+    config: ServerConfig,
+    *,
+    now: float | None = None,
+    public_repo_checker: Callable[[str, str], bool] | None = None,
+    forbid_private: bool = False,
+    log: Callable[[str], None] = _stderr_log,
 ) -> list[RepoConfig]:
-    """Registers seed `config.repos` in `store` without blocking on cold clones."""
+    """Registers seed `config.repos` in `store` without blocking on cold clones.
+
+    Args:
+        store: The packrat store.
+        config: Server configuration holding the seed repositories.
+        now: Unused; kept for callers that pass it.
+        public_repo_checker: Called as `(owner, name)` for each seed that is
+            not registered yet; returns True only when GitHub reports the
+            repository public. Defaults to a `gh api repos/{owner}/{name}`
+            lookup that treats every failure as not public. Used only with
+            `forbid_private`.
+        forbid_private: Skip new seeds the checker does not confirm public, so
+            a multi-user server never starts mirroring a private repository.
+            Seeds that are already registered are not checked again here;
+            `github_sync.sync_github_metadata(forbid_private=True)` stops
+            syncing one that later becomes private.
+        log: Receives one line per rejected seed.
+
+    Returns:
+        The repositories registered or updated by this call.
+    """
     del now
+    is_public = public_repo_checker or _gh_reports_public
     registered: list[RepoConfig] = []
     for spec in config.repos:
         owner, name = spec.full_name.split("/", 1)
-        existing = store.get_repo(spec.full_name, include_pending_delete=True)
-        if existing is not None and spec.full_name.lower() in {
-            r.full_name.lower() for r in store.list_repos()
-        }:
-            branch = spec.default_branch or existing.default_branch or "main"
-        elif existing is not None:
+        branch, is_new = _seed_default_branch(store, spec)
+        if branch is None:
             # Skip re-seeding a repo currently queued for pending deletion.
             continue
-        else:
-            branch = spec.default_branch or "main"
+        if forbid_private and is_new and not is_public(owner, name):
+            log(f"seed repository {spec.full_name} skipped: not confirmed public")
+            continue
         repo = store.register_repo(
             owner=owner,
             name=name,
@@ -485,6 +576,7 @@ class PackratService:
         transport_for_owner: Callable[[str], Any] | None = None,
         remove_git_fn: Callable[[Any], Any] | None = None,
         rebuild_mmap_fn: Callable[[Any], None] | None = None,
+        repo_write_lock: threading.Lock | None = None,
     ) -> None:
         """Initializes the scheduler; nothing runs until `run()` or `run_once()`.
 
@@ -507,6 +599,10 @@ class PackratService:
             managed_git: Managed bare git remote poller and fetcher; None skips git polls.
             scoped_child_argv: Builder returning the ungated scoped indexing child argv for
                 a sequence of `repo_id`s; None disables scoped child spawns.
+            repo_write_lock: Lock shared with the in-process HTTP server's
+                `repos.sqlite` writers. The scheduler holds it while it
+                deletes repositories, writes the heartbeat, and reconciles
+                `personal.sqlite` repository names; None takes no lock.
         """
         self.store = store
         self.signals = signals
@@ -528,6 +624,10 @@ class PackratService:
         self.transport_for_owner = transport_for_owner
         self._remove_git_fn = remove_git_fn
         self._rebuild_mmap_fn = rebuild_mmap_fn or _default_rebuild_mmap
+        self._repo_write_lock = repo_write_lock
+        self._mmap_stale = False
+        self._next_mmap_rebuild = 0.0
+        self._known_repo_slugs: set[str] = set()
         self.child: ChildProcess | None = None
         self._child_kind: Literal["backfill", "scoped"] | None = None
         self._scoped_repo_ids: list[int] = []
@@ -566,6 +666,17 @@ class PackratService:
         if db_path is None:
             raise ValueError("PackratService needs sync_lock or a store with db_path")
         return acquire_sync_lock(Path(db_path), mode="skip")
+
+    def _write_guard(self) -> AbstractContextManager[Any]:
+        """Returns the `repo_write_lock` context, or a no-op context without a lock.
+
+        The lock is not reentrant: never call a guarded section from inside
+        another one. The HTTP server holds it only around its own short
+        `repos.sqlite` writes and takes no other lock inside it.
+        """
+        if self._repo_write_lock is None:
+            return contextlib.nullcontext()
+        return self._repo_write_lock
 
     # ----- budget and error handling -------------------------------------------------
 
@@ -751,6 +862,10 @@ class PackratService:
         transport: Any | None = None,
         force_workflow_approvals: bool = False,
     ) -> bool:
+        # A user-token attempt that fails and is then served by the server
+        # transport is not a failed tick, so its report entries are dropped.
+        err_start = len(report.errors)
+        def_start = len(report.deferred)
         ok, changed = self._guarded(
             "hot",
             report,
@@ -770,6 +885,9 @@ class PackratService:
                     force_workflow_approvals=force_workflow_approvals,
                 ),
             )
+            if ok:
+                del report.errors[err_start:]
+                del report.deferred[def_start:]
         if not ok:
             return False
         for key in keys:
@@ -874,6 +992,18 @@ class PackratService:
         if keep:
             self.store.request_refresh(keep, now)
 
+    def _call_poll_repo_events(self, now: float) -> DirtySignals:
+        """Polls repository events, passing `personal_store` to pollers that accept it.
+
+        The personal store's leases let the poller mark an item hot when only a
+        remote user watches it. Pollers with the older one-argument signature
+        are called without it.
+        """
+        poll = self.signals.poll_repo_events
+        if self.personal_store is not None and _accepts_keyword(poll, "personal_store"):
+            return poll(now, personal_store=self.personal_store)
+        return poll(now)
+
     def _poll_signals(self, now: float, dirty: _Dirty, report: TickReport) -> None:
         if now < self._next_signals:
             return
@@ -894,7 +1024,7 @@ class PackratService:
         if ok:
             dirty.add(found)
         ok, found = self._guarded(
-            "events", report, lambda: self.signals.poll_repo_events(now)
+            "events", report, lambda: self._call_poll_repo_events(now)
         )
         if ok:
             dirty.add(found)
@@ -1098,13 +1228,56 @@ class PackratService:
             or now - self._last_mirror >= MIRROR_MIN_INTERVAL_S
         )
 
+    def _vector_watermark(self) -> Any:
+        """Returns the store's vector cache watermark, or None when it has none."""
+        reader = getattr(self.store, "vector_cache_watermark", None)
+        if reader is None:
+            return None
+        try:
+            return reader()
+        except sqlite3.OperationalError:
+            return None
+
+    def _maybe_rebuild_mmap(self, now: float) -> None:
+        """Rebuilds the vector cache when a mirror run left it stale and a rebuild is due.
+
+        Rebuilds are at least `MMAP_REBUILD_MIN_INTERVAL_S` apart. A stale
+        cache inside that window is rebuilt by a later tick.
+        """
+        if not self._mmap_stale or now < self._next_mmap_rebuild:
+            return
+        self._mmap_stale = False
+        self._next_mmap_rebuild = now + MMAP_REBUILD_MIN_INTERVAL_S
+        self._rebuild_mmap_fn(self.store)
+
+    def _rebuild_mmap_at_startup(self) -> None:
+        """Rebuilds a missing or stale vector cache once, when a mirror repository exists.
+
+        `_rebuild_mmap_fn` returns early for a cache that already matches the
+        database, so a current cache costs one watermark query.
+        """
+        list_repos = getattr(self.store, "list_repos", None)
+        if list_repos is None:
+            return
+        with contextlib.suppress(sqlite3.OperationalError):
+            if list_repos("mirror"):
+                self._rebuild_mmap_fn(self.store)
+
     def _run_mirror(self, now: float, dirty: _Dirty, report: TickReport) -> None:
+        """Runs a due mirror sync, then rebuilds the vector cache when it is stale and due."""
+        self._sync_pending_mirrors(now, dirty, report)
+        self._maybe_rebuild_mmap(now)
+
+    def _sync_pending_mirrors(
+        self, now: float, dirty: _Dirty, report: TickReport
+    ) -> None:
         self._pending_mirror |= dirty.mirror_repos
         if not self._mirror_due(now) or not self._gate(
             "mirror", Priority.MIRROR, now, report
         ):
             return
         repos = sorted(self._pending_mirror)
+        watermark_before = self._vector_watermark()
         with self.sync_lock() as lock:
             if not lock.acquired:
                 report.mirror_skipped_locked = True
@@ -1116,6 +1289,9 @@ class PackratService:
         if ok:
             self._pending_mirror.difference_update(repos)
             report.mirror_ran = True
+        # A failed run can still have written chunks or embeddings.
+        if self._vector_watermark() != watermark_before:
+            self._mmap_stale = True
 
     # ----- backfill and scoped child -------------------------------------------------
 
@@ -1142,12 +1318,21 @@ class PackratService:
             for rid in sorted(pending_ids):
                 self._execute_pending_delete(rid, report)
             self._rebuild_mmap_fn(self.store)
+        # Read the token before the query, so a marker written in between is
+        # seen as a change by the next tick instead of being masked.
+        post_token = _store_db_token(self.store)
         remaining = pending_fn()
         self._has_known_pending_deletes = bool(remaining)
         if not remaining:
-            self._pending_delete_checked_token = _store_db_token(self.store)
+            self._pending_delete_checked_token = post_token
 
     def _execute_pending_delete(self, repo_id: int, report: TickReport) -> None:
+        """Removes one repository queued for deletion: its managed clone, then its rows.
+
+        Only the `repos.sqlite` writes hold `repo_write_lock`. Removing the
+        clone can wait on a git lock held by a child process, and HTTP writers
+        must not wait behind that.
+        """
         get_by_id = getattr(self.store, "get_repo_by_id", None)
         remove_repo_fn = getattr(self.store, "remove_repo", None)
         if get_by_id is None or remove_repo_fn is None:
@@ -1156,7 +1341,8 @@ class PackratService:
         if repo is None:
             clear_fn = getattr(self.store, "clear_repo_pending_delete", None)
             if clear_fn is not None:
-                clear_fn(repo_id)
+                with self._write_guard():
+                    clear_fn(repo_id)
             return
         try:
             if self._remove_git_fn is not None:
@@ -1165,7 +1351,8 @@ class PackratService:
                 git_root = getattr(self.store, "git_root", None)
                 if git_root is not None and repo.git_source == "managed":
                     remove_git(git_root, repo, blocking_lock=True)
-            remove_repo_fn(repo.full_name)
+            with self._write_guard():
+                remove_repo_fn(repo.full_name)
             self._pending_mirror.discard(repo_id)
             self._pending_git.discard(repo_id)
             self._pending_index.discard(repo_id)
@@ -1300,6 +1487,10 @@ class PackratService:
             )
         if views_ver != self._startup_views_version:
             return f"views version changed {self._startup_views_version} -> {views_ver}"
+        # The versions were read after `current_token`, so the database is
+        # known good as of that token. `_write_store_heartbeat` advances it
+        # only while nothing else has written since.
+        self._last_db_token = current_token
         return None
 
     def _check_upgrade(self, report: TickReport, *, force_db: bool = False) -> bool:
@@ -1314,24 +1505,41 @@ class PackratService:
         return True
 
     def _write_store_heartbeat(self, beat_at: float) -> None:
-        """Persists the heartbeat, falling back for 3-arg test doubles."""
-        try:
-            self.store.write_heartbeat(
-                os.getpid(),
-                self._version_string,
-                beat_at,
-                last_ok_at=self._last_ok_at,
-                consecutive_failed_ticks=self._consecutive_failed_ticks,
-            )
-        except TypeError:
-            self.store.write_heartbeat(os.getpid(), self._version_string, beat_at)
-        prev_token = self._last_db_token
-        self._last_db_token = _store_db_token(self.store)
+        """Persists the heartbeat, falling back for 3-arg test doubles.
+
+        `_last_db_token` and `_pending_delete_checked_token` let idle ticks
+        skip the version and pending-delete queries while the database is
+        unchanged. The heartbeat is itself a change, so both tokens move past
+        it, but only when the database still matched `_last_db_token` just
+        before the write. Otherwise another writer got in since the last
+        check (such as `DELETE /api/v1/repos` queuing a repository mid-tick),
+        and moving the tokens would hide that write from the next tick.
+
+        The whole section holds `repo_write_lock`, so an in-process HTTP write
+        cannot land between reading the tokens and writing the heartbeat.
+        """
+        with self._write_guard():
+            prev_token = self._last_db_token
+            before_token = _store_db_token(self.store)
+            try:
+                self.store.write_heartbeat(
+                    os.getpid(),
+                    self._version_string,
+                    beat_at,
+                    last_ok_at=self._last_ok_at,
+                    consecutive_failed_ticks=self._consecutive_failed_ticks,
+                )
+            except TypeError:
+                self.store.write_heartbeat(os.getpid(), self._version_string, beat_at)
+            after_token = _store_db_token(self.store)
+        if before_token != prev_token:
+            return
+        self._last_db_token = after_token
         if (
             not self._has_known_pending_deletes
             and self._pending_delete_checked_token == prev_token
         ):
-            self._pending_delete_checked_token = self._last_db_token
+            self._pending_delete_checked_token = after_token
 
     def _beat(self, now: float, report: TickReport | None = None) -> None:
         """Writes the heartbeat stamped with the later of `now` and the clock."""
@@ -1403,6 +1611,94 @@ class PackratService:
                 return
             self._note_sqlite_error("housekeeping", exc, report)
 
+    def _reconcile_one_slug(self, slug: str, repo: Any, known_before: set[str]) -> None:
+        """Rewrites or deletes the `personal.sqlite` rows stored under `slug`.
+
+        Args:
+            slug: Lowercase `owner/name` found in `personal.sqlite`.
+            repo: The repository `slug` resolves to (aliases included), or None.
+            known_before: Lowercase canonical names seen by the previous pass.
+        """
+        personal = self.personal_store
+        if repo is None:
+            if slug in known_before:
+                self._call_personal(lambda: personal.delete_repo_rows(slug))
+                self.log(f"personal rows of removed repository {slug} deleted")
+            return
+        if repo.full_name.lower() != slug:
+            self._call_personal(
+                lambda: personal.rewrite_repo_full_name(slug, repo.full_name)
+            )
+            self.log(f"personal rows of {slug} renamed to {repo.full_name}")
+
+    def _reconcile_personal_slugs(self, now: float) -> None:
+        """Aligns repository names in `personal.sqlite` with `repos.sqlite`.
+
+        The store rewrites or deletes the personal rows right after it renames
+        or removes a repository, but the two databases commit separately. A
+        crash between the commits, or a `packrat repo rename` or `repo remove`
+        run on the host without the personal database, leaves personal rows
+        under a name `repos.sqlite` no longer uses. This hourly pass repairs
+        both cases:
+
+        - A name that resolves through `repo_aliases` to a repository with a
+          different name is rewritten to the canonical name.
+        - A name that resolves to nothing is deleted only when the previous
+          pass saw that repository. A name this process has never seen is left
+          alone: after `repos.sqlite` is restored from a snapshot the missing
+          `items` repositories are registered again on demand, and their
+          personal rows must survive until then.
+
+        Names that differ only by letter case are left as they are; lookups
+        compare them case-insensitively.
+        """
+        personal = self.personal_store
+        refs_fn = getattr(personal, "referenced_repo_names", None)
+        get_repo = getattr(self.store, "get_repo", None)
+        list_repos = getattr(self.store, "list_repos", None)
+        if refs_fn is None or get_repo is None or list_repos is None:
+            return
+        cutoff_iso = iso_at(now - PERSONAL_SLUG_LOOKBACK_S)
+        with self._write_guard():
+            slugs = self._call_personal(
+                lambda: refs_fn(cutoff_iso, now_iso=iso_at(now))
+            )
+            for slug in sorted(slugs):
+                self._reconcile_one_slug(
+                    slug,
+                    get_repo(slug, include_pending_delete=True),
+                    self._known_repo_slugs,
+                )
+            self._known_repo_slugs = {
+                repo.full_name.lower()
+                for repo in list_repos(include_pending_delete=True)
+            }
+
+    def _prune_and_checkpoint(
+        self,
+        now: float,
+        active: Sequence[WatchLease],
+        report: TickReport,
+        *,
+        prune_due: bool,
+    ) -> None:
+        """Drops expired leases, runs the hourly prune and reconcile, and truncates the WAL."""
+        if self._should_prune_watches(now):
+            self.store.prune_expired_watches(now)
+            personal_store = self.personal_store
+            if personal_store is not None:
+                self._call_personal(lambda: personal_store.prune_expired_watches(now))
+            self._next_watch_expiry = _earliest_lease_expiry(active)
+        if prune_due:
+            self.store.prune(now)
+            report.pruned = True
+            self._next_prune = now + PRUNE_INTERVAL_S
+            self._wal_checkpoint_due = True
+            self._reconcile_personal_slugs(now)
+        if self._wal_checkpoint_due and self.child is None:
+            self._run_wal_checkpoint(report)
+            self._wal_checkpoint_due = False
+
     def _housekeeping(
         self, now: float, active: Sequence[WatchLease], report: TickReport
     ) -> None:
@@ -1412,22 +1708,7 @@ class PackratService:
         if self._check_upgrade(report, force_db=prune_due):
             return
         try:
-            if self._should_prune_watches(now):
-                self.store.prune_expired_watches(now)
-                personal_store = self.personal_store
-                if personal_store is not None:
-                    self._call_personal(
-                        lambda: personal_store.prune_expired_watches(now)
-                    )
-                self._next_watch_expiry = _earliest_lease_expiry(active)
-            if prune_due:
-                self.store.prune(now)
-                report.pruned = True
-                self._next_prune = now + PRUNE_INTERVAL_S
-                self._wal_checkpoint_due = True
-            if self._wal_checkpoint_due and self.child is None:
-                self._run_wal_checkpoint(report)
-                self._wal_checkpoint_due = False
+            self._prune_and_checkpoint(now, active, report, prune_due=prune_due)
         except sqlite3.DatabaseError as exc:
             if is_db_corruption_error(exc):
                 self._note_db_corruption("housekeeping", exc, report)
@@ -1523,6 +1804,7 @@ class PackratService:
         try:
             if self._upgrade_drift_reason(force_db=True) is None:
                 self._beat(self.clock())
+                self._rebuild_mmap_at_startup()
             while not stop.is_set():
                 report = self.run_once()
                 if report.db_corrupt is not None:

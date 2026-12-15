@@ -126,7 +126,7 @@ class TestMigrations(unittest.TestCase):
         store = PackratStore(self.db_path)
         try:
             self.assertEqual(
-                store.applied_migrations, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+                store.applied_migrations, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
             )
             self.assertEqual(read_schema_version(store.conn), LATEST_SCHEMA_VERSION)
             self.assertEqual(self._view_names(store), set(READER_VIEWS))
@@ -149,7 +149,7 @@ class TestMigrations(unittest.TestCase):
         store = PackratStore(self.db_path)
         try:
             self.assertEqual(
-                store.applied_migrations, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+                store.applied_migrations, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
             )
             repo = store.get_repo("octo-org/widgets")
             assert repo is not None
@@ -247,7 +247,7 @@ class TestMigrations(unittest.TestCase):
                 "VALUES (1, 7, 'abc', 'build', 'CheckRun', 'FAILURE')"
             )
             conn.commit()
-            self.assertEqual(apply_migrations(conn), [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])
+            self.assertEqual(apply_migrations(conn), [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18])
             rows = conn.execute(
                 "SELECT item_key, run_key, name, conclusion FROM v_pr_checks"
             ).fetchall()
@@ -319,7 +319,7 @@ class TestMigrations(unittest.TestCase):
 
         store = PackratStore(self.db_path)
         try:
-            self.assertEqual(store.applied_migrations, [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])
+            self.assertEqual(store.applied_migrations, [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18])
             self.assertNotIn("vector_json", stale_init.read_text(encoding="utf-8"))
             self.assertIn("vector_u8", stale_init.read_text(encoding="utf-8"))
             seq_row = store.conn.execute(
@@ -342,7 +342,7 @@ class TestMigrations(unittest.TestCase):
             conn.executescript(db_migrations.CONNECTION_PRAGMAS)
             for version, migrate in db_migrations.MIGRATIONS[:5]:
                 db_migrations._run_migration(conn, version, migrate)
-            self.assertEqual(apply_migrations(conn), [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])
+            self.assertEqual(apply_migrations(conn), [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18])
             conn.execute(
                 "INSERT INTO repos (owner, name, full_name, created_at, updated_at) "
                 "VALUES ('octo-org', 'widgets', 'octo-org/widgets', 'now', 'now')"
@@ -362,7 +362,7 @@ class TestMigrations(unittest.TestCase):
             conn.close()
 
     def test_migration_0007_adds_timeline_tables_columns_and_indexes(self) -> None:
-        self.assertEqual(LATEST_SCHEMA_VERSION, 17)
+        self.assertEqual(LATEST_SCHEMA_VERSION, 18)
         conn = sqlite3.connect(str(self.db_path))
         try:
             conn.executescript(db_migrations.CONNECTION_PRAGMAS)
@@ -374,8 +374,8 @@ class TestMigrations(unittest.TestCase):
             )
             conn.execute(OLD_PR_INSERT, (1, 7, "Add focus ring", "fix-focus"))
             conn.commit()
-            self.assertEqual(apply_migrations(conn), [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])
-            self.assertEqual(read_schema_version(conn), 17)
+            self.assertEqual(apply_migrations(conn), [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18])
+            self.assertEqual(read_schema_version(conn), 18)
             tables = {
                 str(r[0])
                 for r in conn.execute(
@@ -422,7 +422,7 @@ class TestMigrations(unittest.TestCase):
             conn.execute("BEGIN IMMEDIATE")
             db_migrations.migrate_0007_timeline_events(conn)
             conn.execute("COMMIT")
-            self.assertEqual(read_schema_version(conn), 17)
+            self.assertEqual(read_schema_version(conn), 18)
 
             conn.execute(
                 "INSERT INTO timeline_events (event_id, repo_id, item_kind, item_number, "
@@ -458,7 +458,7 @@ class TestMigrations(unittest.TestCase):
                 "VALUES (1, 7, 'bob', 'User', 'CHANGES_REQUESTED', '2026-10-27T20:00:00Z')"
             )
             conn.commit()
-            self.assertEqual(apply_migrations(conn), [8, 9, 10, 11, 12, 13, 14, 15, 16, 17])
+            self.assertEqual(apply_migrations(conn), [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18])
             rows = conn.execute(
                 "SELECT item_key, author, author_type, state, submitted_at, commit_oid "
                 "FROM v_pr_latest_author_reviews"
@@ -507,8 +507,8 @@ class TestMigrations(unittest.TestCase):
             )
             conn.commit()
 
-            self.assertEqual(apply_migrations(conn), [9, 10, 11, 12, 13, 14, 15, 16, 17])
-            self.assertEqual(read_schema_version(conn), 17)
+            self.assertEqual(apply_migrations(conn), [9, 10, 11, 12, 13, 14, 15, 16, 17, 18])
+            self.assertEqual(read_schema_version(conn), 18)
             thread_rows = conn.execute(
                 "SELECT item_key, thread_id, participants_json FROM v_pr_threads"
             ).fetchall()
@@ -521,7 +521,7 @@ class TestMigrations(unittest.TestCase):
             conn.execute("BEGIN IMMEDIATE")
             db_migrations.migrate_0009_review_turn_signals(conn)
             conn.execute("COMMIT")
-            self.assertEqual(read_schema_version(conn), 17)
+            self.assertEqual(read_schema_version(conn), 18)
         finally:
             conn.close()
 
@@ -560,8 +560,8 @@ class TestMigrations(unittest.TestCase):
             )
             conn.commit()
 
-            self.assertEqual(apply_migrations(conn), [10, 11, 12, 13, 14, 15, 16, 17])
-            self.assertEqual(read_schema_version(conn), 17)
+            self.assertEqual(apply_migrations(conn), [10, 11, 12, 13, 14, 15, 16, 17, 18])
+            self.assertEqual(read_schema_version(conn), 18)
             fts_rows = conn.execute("SELECT rowid, chunk_id FROM chunks_fts").fetchall()
             self.assertEqual(fts_rows, [(5, "c5")])
             conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('integrity-check')")
@@ -622,8 +622,8 @@ class TestMigrations(unittest.TestCase):
             }
             self.assertIn("chunks_fts_content", before_tables)
 
-            self.assertEqual(apply_migrations(conn), [11, 12, 13, 14, 15, 16, 17])
-            self.assertEqual(read_schema_version(conn), 17)
+            self.assertEqual(apply_migrations(conn), [11, 12, 13, 14, 15, 16, 17, 18])
+            self.assertEqual(read_schema_version(conn), 18)
             after_tables = {
                 str(r[0])
                 for r in conn.execute(
@@ -729,7 +729,7 @@ class TestMigrations(unittest.TestCase):
             )
             conn.commit()
 
-            self.assertEqual(apply_migrations(conn), [12, 13, 14, 15, 16, 17])
+            self.assertEqual(apply_migrations(conn), [12, 13, 14, 15, 16, 17, 18])
             committed_at = conn.execute(
                 "SELECT committed_at FROM commits WHERE sha = 'sha1'"
             ).fetchone()[0]
@@ -798,7 +798,7 @@ class TestMigrations(unittest.TestCase):
 
         store = PackratStore(self.db_path)
         try:
-            self.assertEqual(store.applied_migrations, [13, 14, 15, 16, 17])
+            self.assertEqual(store.applied_migrations, [13, 14, 15, 16, 17, 18])
             watches = store.active_watches(now=1_800_000_000.0)
             self.assertEqual(
                 [(w.consumer, w.item_key, w.freshness_s, w.lease_expires_at) for w in watches],
@@ -1154,7 +1154,7 @@ class TestMigration0014SymbolParsers(unittest.TestCase):
 
             store = PackratStore(v13_db)
             try:
-                self.assertEqual(store.applied_migrations, [14, 15, 16, 17])
+                self.assertEqual(store.applied_migrations, [14, 15, 16, 17, 18])
                 self.assertEqual(store.table_counts(1)["code_symbols"], 3)
                 chunk_ids = {
                     str(r[0])
@@ -1251,8 +1251,8 @@ class TestMigration0015ManagedGit(unittest.TestCase):
                 store = PackratStore(v14_db)
             self.assertEqual(buf.getvalue(), "")
             try:
-                self.assertEqual(read_schema_version(store.conn), 17)
-                self.assertEqual(store.applied_migrations, [15, 16, 17])
+                self.assertEqual(read_schema_version(store.conn), 18)
+                self.assertEqual(store.applied_migrations, [15, 16, 17, 18])
                 self.assertEqual(store.get_repo("octo/checkout").git_source, "path")  # type: ignore[union-attr]
                 self.assertEqual(store.get_repo("flutter/flutter").git_source, "managed")  # type: ignore[union-attr]
                 self.assertEqual(store.get_repo("octo/gh-only").git_source, "none")  # type: ignore[union-attr]
@@ -1290,8 +1290,8 @@ class TestMigration0016ReviewRequestCodeOwner(unittest.TestCase):
 
             store = PackratStore(v15_db)
             try:
-                self.assertEqual(read_schema_version(store.conn), 17)
-                self.assertEqual(store.applied_migrations, [16, 17])
+                self.assertEqual(read_schema_version(store.conn), 18)
+                self.assertEqual(store.applied_migrations, [16, 17, 18])
                 rows = store.conn.execute(
                     "SELECT item_key, reviewer, reviewer_kind, as_code_owner "
                     "FROM v_pr_review_requests"
@@ -1335,8 +1335,8 @@ class TestMigration0017PendingWorkflowApprovals(unittest.TestCase):
 
             store = PackratStore(v16_db)
             try:
-                self.assertEqual(read_schema_version(store.conn), 17)
-                self.assertEqual(store.applied_migrations, [17])
+                self.assertEqual(read_schema_version(store.conn), 18)
+                self.assertEqual(store.applied_migrations, [17, 18])
                 rows = store.conn.execute(
                     "SELECT item_key, pending_workflow_approvals, pending_workflow_runs_json "
                     "FROM v_pr_live"
@@ -1344,6 +1344,18 @@ class TestMigration0017PendingWorkflowApprovals(unittest.TestCase):
                 self.assertEqual(
                     [tuple(r) for r in rows], [("octo/widgets#42", None, None)]
                 )
+                idx = store.conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_chunks_repo_chunk'"
+                ).fetchone()
+                self.assertIsNotNone(idx)
+                plan = " ".join(
+                    str(r["detail"])
+                    for r in store.conn.execute(
+                        "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM chunk_embeddings ce "
+                        "JOIN chunks c ON c.chunk_id = ce.chunk_id WHERE c.repo_id = 1"
+                    ).fetchall()
+                )
+                self.assertIn("idx_chunks_repo_chunk", plan)
             finally:
                 store.close()
 

@@ -2024,6 +2024,93 @@ class TestImportDatabase(unittest.TestCase):
         self.assertEqual(ov.local_path, str(override_dir.resolve()))
         self.assertIsNone(d_path.git_url)
 
+    def test_import_personal_store_notifications_post_commit_and_silent_on_rollback(
+        self,
+    ) -> None:
+        from personal_store import PersonalStore
+
+        ps = PersonalStore(Path(self.tmp_dir) / "personal.sqlite")
+        dest_path = Path(self.tmp_dir) / "dest_personal.sqlite"
+        dest = PackratStore(dest_path, personal_store=ps)
+        try:
+            dest_w = dest.register_repo("octo-org", "widgets", now=T0)
+            _seed_repo_mirror_artifacts(
+                dest, dest_w, "widgets_old", watermark="2027-01-10T00:00:00Z"
+            )
+            ps.add_watch(
+                "owner-1",
+                "monitor",
+                "c1",
+                ["octo-org/widgets#2"],
+                freshness_s=30,
+                ttl_s=3600,
+                now=T0,
+            )
+            dest.add_watch(
+                "monitor",
+                "c1",
+                ["octo-org/widgets#4"],
+                freshness_s=30,
+                ttl_s=3600,
+                now=T0,
+            )
+
+            _, src_store = self._new_source_store("personal_src_raw.sqlite")
+            src_exp = Path(self.tmp_dir) / "sources" / "personal_src.sqlite"
+            try:
+                src_w = src_store.register_repo("octo-org", "widgets", now=T0)
+                _seed_repo_mirror_artifacts(
+                    src_store,
+                    src_w,
+                    "widgets_new_committed",
+                    watermark="2027-03-01T00:00:00Z",
+                )
+                src_store.export_database(src_exp, now=T0 + 10)
+            finally:
+                src_store.close()
+
+            # Rollback during _verify_before_commit must emit zero personal_store events.
+            seq_before = ps.max_change_seq()
+            with (
+                mock.patch("db_import._rebuild_fts", return_value=None),
+                mock.patch.object(ps, "append_change", wraps=ps.append_change) as spy,
+                self.assertRaises(ImportAbortedError),
+            ):
+                dest.import_database(src_exp, now=T0 + 50)
+            spy.assert_not_called()
+            self.assertEqual(ps.max_change_seq(), seq_before)
+
+            # Successful import emits personal_store events only after COMMIT is visible.
+            observed: list[tuple[bool, str, bool]] = []
+            real_append = ps.append_change
+
+            def _check_post_commit(item_key: str, *args: Any, **kwargs: Any) -> int:
+                ro = PackratStore(dest_path, read_only=True)
+                try:
+                    row = ro.conn.execute(
+                        "SELECT title FROM chunks WHERE repo_id = ? AND title LIKE '%widgets_new_committed%' LIMIT 1",
+                        (dest_w.repo_id,),
+                    ).fetchone()
+                    observed.append((dest.conn.in_transaction, item_key, row is not None))
+                finally:
+                    ro.close()
+                return real_append(item_key, *args, **kwargs)
+
+            with mock.patch.object(ps, "append_change", side_effect=_check_post_commit):
+                summary = dest.import_database(src_exp, now=T0 + 100)
+            self.assertEqual(summary.replaced_count, 1)
+            self.assertEqual(
+                observed,
+                [
+                    (False, "octo-org/widgets#2", True),
+                    (False, "octo-org/widgets#4", True),
+                ],
+            )
+            self.assertGreater(ps.max_change_seq(), seq_before)
+        finally:
+            dest.close()
+            ps.close()
+
 
 if __name__ == "__main__":
     unittest.main()

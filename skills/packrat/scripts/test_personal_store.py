@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -855,6 +856,38 @@ class TestPersonalStoreAndPrimitives(unittest.TestCase):
         )
         self.assertIsNotNone(self.store.get_repo_by_id(repo.repo_id))
         self.assertTrue(rebuilt)
+
+    def test_load_server_config_strict_validation_and_empty_orgs_default(self) -> None:
+        cfg_path = self.tmp_path / "minimal_server.json"
+        cfg_path.write_text("{}", encoding="utf-8")
+        cfg = load_server_config(cfg_path)
+        self.assertEqual(cfg.allowlisted_orgs, ())
+
+        bad_key = self.tmp_path / "bad_key.json"
+        bad_key.write_text(json.dumps({"allowlisted_org": ["octo"]}), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            load_server_config(bad_key)
+
+        bad_type = self.tmp_path / "bad_type.json"
+        bad_type.write_text(json.dumps({"allowlisted_orgs": "octo"}), encoding="utf-8")
+        with self.assertRaises(TypeError):
+            load_server_config(bad_type)
+
+    def test_change_notifier_epoch_prevents_lost_wakeup(self) -> None:
+        notifier = ChangeNotifier()
+        seen = notifier.epoch
+        notifier.notify_all()
+        self.assertEqual(notifier.epoch, seen + 1)
+        self.assertTrue(notifier.wait_until(time.monotonic() + 5.0, since_epoch=seen))
+
+    def test_changes_since_for_caller_never_regresses_next_seq(self) -> None:
+        seq1 = self.personal.append_change("octo/w#1", "pr", ["state"])
+        next_seq, truncated, changes = self.personal.changes_since_for_caller(
+            0, viewer_login="", owner_id="alice@example.com", limit=10
+        )
+        self.assertFalse(truncated)
+        self.assertEqual(len(changes), 1)
+        self.assertGreaterEqual(next_seq, seq1)
 
 
 if __name__ == "__main__":

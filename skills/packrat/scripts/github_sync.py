@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -386,6 +387,22 @@ def _parse_events_json(body: str) -> tuple[dict[str, Any], ...]:
     return tuple(parsed) if isinstance(parsed, list) else ()
 
 
+def _poll_interval_sec(headers: Mapping[str, str], repo: RepoConfig) -> int:
+    """Returns the `X-Poll-Interval` header in seconds, or the repo's stored interval.
+
+    A missing or malformed header (a proxy can rewrite it) falls back to
+    `repo.poll_interval_sec`, or 60 when that is unset.
+    """
+    fallback = int(repo.poll_interval_sec or 60)
+    raw = headers.get("x-poll-interval")
+    if raw is None:
+        return fallback
+    try:
+        return int(raw)
+    except ValueError:
+        return fallback
+
+
 def poll_repo_events(
     repo: RepoConfig,
     runner: GhRunner = run_gh_command,
@@ -430,9 +447,7 @@ def poll_repo_events(
         budget.record(headers, worker="sync")
     etag = headers.get("etag") or repo.events_etag
     last_mod = headers.get("last-modified") or repo.events_last_modified
-    poll_interval = int(
-        headers.get("x-poll-interval", str(repo.poll_interval_sec or 60))
-    )
+    poll_interval = _poll_interval_sec(headers, repo)
 
     if _is_not_modified_response(status_code, res):
         return EventsPollResult(
@@ -2107,6 +2122,114 @@ def _mark_remaining_deferred(stats: SyncStats, specs: Sequence[StreamSpec]) -> N
         _mark_stream_deferred(stats, spec.stream)
 
 
+FORBID_PRIVATE_ENV = "PACKRAT_FORBID_PRIVATE"
+"""Environment variable that turns on `forbid_private` in child `packrat sync` runs.
+
+A multi-user `packrat serve` sets it to `1` for its backfill and indexing
+children, which call the sync functions through the CLI.
+"""
+
+PRIVATE_REPO_SKIP_REASON = "github_private_repo"
+"""`SyncStats.skipped_reason` prefix of a run skipped because the repository is private."""
+
+_VISIBILITY_STREAM = "visibility"
+_VISIBILITY_TIMEOUT_SEC = 15
+
+
+def _forbids_private(forbid_private: bool) -> bool:
+    """Returns True when the caller or `FORBID_PRIVATE_ENV` forbids private repositories."""
+    return forbid_private or os.environ.get(FORBID_PRIVATE_ENV, "").strip() == "1"
+
+
+def _private_flag(res: GhCommandResult) -> tuple[bool | None, str]:
+    """Returns `(private, body)` from a `GET /repos/{owner}/{name}` result.
+
+    `private` is None unless gh succeeded and the body is a JSON object whose
+    `private` field is a boolean.
+    """
+    body = res.stdout
+    if body.lstrip().startswith("HTTP/"):
+        _status, _headers, body = _split_http_response(body)
+    if res.returncode != 0 or res.timed_out:
+        return None, body
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError:
+        return None, body
+    flag = payload.get("private") if isinstance(payload, dict) else None
+    return (flag if isinstance(flag, bool) else None), body
+
+
+def _record_unknown_visibility(
+    stats: SyncStats,
+    repo: RepoConfig,
+    res: GhCommandResult,
+    body: str,
+    reporter: ProgressReporter,
+) -> None:
+    """Records an inconclusive visibility check as a deferral (rate limits) or an error."""
+    detail = _first_gh_detail(res, f"gh api exited with {res.returncode}")
+    if res.error_kind in _DEFERRING_ERROR_KINDS or _is_rate_limited(
+        f"{res.stderr}\n{body}"
+    ):
+        _mark_stream_deferred(stats, _VISIBILITY_STREAM)
+        stats.skipped_reason = f"github_{DEFERRED_RATE_LIMIT}: {detail}"
+        reporter.warn(repo.full_name, f"github sync deferred: {detail}")
+        return
+    stats.skipped_reason = f"github_visibility_error: {detail}"
+    msg = f"github visibility check failed: {detail}"
+    stats.errors.append(msg)
+    reporter.error(repo.full_name, msg)
+
+
+def _is_verified_public(
+    stats: SyncStats,
+    repo: RepoConfig,
+    runner: GhRunner,
+    reporter: ProgressReporter,
+) -> bool:
+    """Checks `GET /repos/{owner}/{name}` and returns True only for a public repository.
+
+    A repository can be made private after it was registered. When GitHub
+    reports `private: true`, `stats.skipped_reason` starts with
+    `PRIVATE_REPO_SKIP_REASON` and nothing is recorded as an error, so the
+    caller stops without retrying. An inconclusive answer also returns False
+    (the check fails closed) and is recorded as a deferral or an error, so the
+    next run asks again.
+    """
+    args = ["api", "-i", f"repos/{repo.owner}/{repo.name}"]
+    try:
+        res = runner(args, _VISIBILITY_TIMEOUT_SEC)
+    except BudgetDeferred as exc:
+        _mark_stream_deferred(stats, _VISIBILITY_STREAM)
+        stats.skipped_reason = f"github_{DEFERRED_RATE_LIMIT}: {exc.detail}"
+        return False
+    private, body = _private_flag(res)
+    if private is False:
+        return True
+    if private is True:
+        stats.skipped_reason = (
+            f"{PRIVATE_REPO_SKIP_REASON}: {repo.full_name} is private on GitHub"
+        )
+        reporter.warn(repo.full_name, "github sync skipped: repository is private")
+        return False
+    _record_unknown_visibility(stats, repo, res, body, reporter)
+    return False
+
+
+def _private_gate_blocks(
+    forbid_private: bool,
+    stats: SyncStats,
+    repo: RepoConfig,
+    runner: GhRunner,
+    reporter: ProgressReporter,
+) -> bool:
+    """Returns True when private repositories are forbidden and `repo` is not verified public."""
+    return _forbids_private(forbid_private) and not _is_verified_public(
+        stats, repo, runner, reporter
+    )
+
+
 def sync_github_metadata(
     store: PackratStore,
     repo: RepoConfig,
@@ -2118,6 +2241,7 @@ def sync_github_metadata(
     auth_probe: AuthProbeFn | None = None,
     budget: RateBudget | None = None,
     skip_events_poll: bool = False,
+    forbid_private: bool = False,
 ) -> SyncStats:
     """Polls /events with ETag and syncs issues, PRs, and discussions via GraphQL.
 
@@ -2142,11 +2266,18 @@ def sync_github_metadata(
         skip_events_poll: skip the /events poll because the caller already
             saw a change (the service's signals worker); the streams are
             walked as if events changed.
+        forbid_private: check the repository's visibility first and sync
+            nothing unless GitHub reports it public (a multi-user server must
+            not mirror a repository that was made private). Also turned on by
+            `FORBID_PRIVATE_ENV`. A private repository ends the run with a
+            `PRIVATE_REPO_SKIP_REASON` `skipped_reason` and no error.
 
     A run that ends with errors or deferrals keeps the previous events ETag,
     so the next sync's poll answers 200 and walks again instead of a 304.
     """
     stats = SyncStats(repo_full_name=repo.full_name)
+    if _private_gate_blocks(forbid_private, stats, repo, runner, reporter):
+        return stats
     now_iso = utc_now_iso()
     poll = _skipped_events_poll(repo) if skip_events_poll else None
     poll = poll or _defer_events_poll(repo, budget, runner)
@@ -2218,6 +2349,7 @@ def sync_backfill_only(
     reporter: ProgressReporter = NULL_REPORTER,
     auth_probe: AuthProbeFn | None = None,
     budget: RateBudget | None = None,
+    forbid_private: bool = False,
 ) -> SyncStats:
     """Runs only the history backfill walks of streams whose backfill isn't complete.
 
@@ -2227,10 +2359,15 @@ def sync_backfill_only(
     backfill never started walks from the newest item (which also moves its
     watermark); one in progress resumes from its saved cursor. Pages are
     requested at `Priority.BACKFILL`.
+
+    With `forbid_private` (or `FORBID_PRIVATE_ENV`), a pending backfill first
+    checks the repository's visibility, as `sync_github_metadata` does.
     """
     stats = SyncStats(repo_full_name=repo.full_name)
     effective_probe = _resolve_auth_probe(runner, auth_probe)
     pending = [s for s in STREAM_SPECS if not repo.backfill(s.stream).complete]
+    if pending and _private_gate_blocks(forbid_private, stats, repo, runner, reporter):
+        return stats
     for idx, spec in enumerate(pending):
         state = repo.backfill(spec.stream)
         has_watermark = getattr(repo, f"{spec.stream}_watermark") is not None

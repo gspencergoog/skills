@@ -6,6 +6,7 @@ import concurrent.futures
 import http.client
 import json
 import os
+import socket
 import sqlite3
 import tempfile
 import threading
@@ -16,30 +17,46 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+import http_server
 from db_store import PackratStore
 from embedder import DeterministicHashEmbedder
+from gh_transport import RateLimited
 from http_server import (
+    MAX_WATCH_KEYS,
+    REQUEST_IDLE_TIMEOUT_S,
     SECURITY_HEADERS,
     ApiError,
     DuckDbSqlSandbox,
+    EdgeAuthenticator,
     PackratHttpServer,
     TokenRegistry,
+    check_sandbox_sql,
     sign_edge_request,
 )
 from models import (
+    API_VERSION,
+    ChangeRecord,
+    CheckRunRecord,
     CommitFileRecord,
     CommitRecord,
     IssueRecord,
+    ItemCommentRecord,
+    LatestReviewRecord,
     NotificationRecord,
+    OpinionatedReviewRecord,
     PrLiveRecord,
     PrRecord,
+    ReviewRequestRecord,
     ReviewThreadRecord,
     ServerConfig,
     StoredEmbeddingRecord,
     TextChunk,
+    ThreadActivityRecord,
     compute_content_sha256,
 )
-from personal_store import ChangeNotifier, PersonalStore
+from personal_store import ChangeNotifier, IdentityConflictError, PersonalStore
+from rate_budget import Priority
+from reader_ops import execute_reader_batch
 
 REQUIRED_SECURITY_HEADERS: dict[str, str] = dict(SECURITY_HEADERS)
 
@@ -280,7 +297,7 @@ class _HttpServerFixture(unittest.TestCase):
             notifier=self.notifier,
             token_verifier=self._verify_token,
             public_repo_checker=self._check_public,
-            embedder=self.embedder,
+            embedder=overrides.pop("embedder", self.embedder),
             disk_stats_fn=self._disk_stats,
             **overrides,
         )
@@ -342,7 +359,7 @@ class TestHygieneAndSecurityHeaders(_HttpServerFixture):
         )
         self.assertEqual(status, 200)
         self.assertEqual(health["owner_id"], "local")
-        self.assertEqual(health["schema_version"], 17)
+        self.assertEqual(health["schema_version"], 18)
 
         # Oversized body (> 1 MiB) returns 413 with security headers.
         big_body = b"x" * (1024 * 1024 + 16)
@@ -814,8 +831,8 @@ class TestDuckDbSqlSandbox(_HttpServerFixture):
             "/api/v1/sql",
             body={"query": "SELECT * FROM kb.notifications", "raw": True},
         )
-        self.assertEqual(st_kb, 200)
-        self.assertEqual(kb_env["rows"], [])
+        self.assertEqual(st_kb, 400)
+        self.assertEqual(kb_env["error"]["code"], "forbidden_catalog")
 
         # Cross-request CREATE TABLE isolation on a single-slot semaphore.
         single_slot = DuckDbSqlSandbox(self.db_path, max_concurrent=1)
@@ -1288,7 +1305,7 @@ class TestRoutesVisibilityAndConcurrency(_HttpServerFixture):
         snap_check.write_bytes(outcomes[0][2])
         imported_store = PackratStore(snap_check, read_only=True)
         try:
-            self.assertEqual(imported_store.read_schema_and_views_version()[0], 17)
+            self.assertEqual(imported_store.read_schema_and_views_version()[0], 18)
             self.assertEqual(
                 [r.full_name for r in imported_store.list_repos()], ["flutter/flutter"]
             )
@@ -1569,6 +1586,575 @@ class TestRoutesVisibilityAndConcurrency(_HttpServerFixture):
             r for r in repos_res["repos"] if r["full_name"] == "flutter/flutter"
         )
         self.assertTrue(flutter_entry["warnings"])
+
+
+class TestSandboxSqlGuard(unittest.TestCase):
+    """Unit tests for `check_sandbox_sql`, the `kb` catalog and dynamic-SQL guard."""
+
+    def _assert_forbidden(self, sql: str) -> None:
+        with self.assertRaises(ApiError) as cm:
+            check_sandbox_sql(sql)
+        self.assertEqual(cm.exception.status, 400)
+        self.assertEqual(cm.exception.code, "forbidden_catalog")
+
+    def test_rejects_kb_references_and_indirect_catalog_access(self) -> None:
+        for sql in (
+            "SELECT * FROM kb.notifications",
+            'SELECT * FROM "KB".notifications',
+            "SELECT * FROM kb . notifications",
+            "SELECT * FROM kb/**/.notifications",
+            "SELECT * FROM kb.main.watches",
+            "USE kb; SELECT * FROM notifications",
+            "SET search_path = 'kb'; SELECT * FROM notifications",
+            "SET SESSION schema = 'kb.main'; SELECT 1",
+            "PRAGMA search_path = 'kb'",
+            "RESET search_path",
+            "SELECT * FROM query('SELECT * FROM k' || 'b.notifications')",
+            "SELECT * FROM query_table('kb.notifications')",
+            "CALL query_table('x')",
+            "SELECT * FROM main.\"query\"('SELECT 1')",
+            "SELECT * FROM json_execute_serialized_sql(json_serialize_sql('SELECT 1'))",
+        ):
+            with self.subTest(sql=sql):
+                self._assert_forbidden(sql)
+
+    def test_literal_and_comment_smuggling_cannot_hide_code(self) -> None:
+        # Each payload puts real `kb` code where a naive lexer sees a literal.
+        for sql in (
+            "SELECT $$ ' $$ AS a, kb.notifications --'",
+            "SELECT $t$ ' $t$ AS a FROM kb.notifications --'",
+            "SELECT E'\\'' AS a FROM kb.notifications --'",
+            "SELECT 1 /* /* */ ' */ FROM kb.notifications --'",
+            "SELECT 1 AS \"x'\" FROM kb.notifications --'",
+        ):
+            with self.subTest(sql=sql):
+                self._assert_forbidden(sql)
+
+    def test_allows_kb_inside_literals_comments_and_longer_identifiers(self) -> None:
+        for sql in (
+            "SELECT 'kb.notifications' AS s",
+            "-- kb.notifications\nSELECT 1",
+            "/* kb.notifications */ SELECT 1",
+            "SELECT $$kb.watches$$ AS s",
+            "SELECT 1 AS kbytes, 2 AS my_kb",
+            "SET VARIABLE packrat_viewer = 'kb'; SELECT getvariable('packrat_viewer')",
+            "SELECT title FROM v_pull_requests WHERE title ILIKE '%search_path%'",
+            "SELECT query_count FROM (SELECT 1 AS query_count)",
+        ):
+            with self.subTest(sql=sql):
+                check_sandbox_sql(sql)
+
+
+class TestHardeningRoutes(_HttpServerFixture):
+    """Regression tests for HTTP v1 bounds, aliases, and error framing."""
+
+    def test_kb_sql_rejected_but_literal_mention_allowed_over_http(self) -> None:
+        st, _, err = self.req_json(
+            "POST",
+            "/api/v1/sql",
+            body={"query": "SELECT * FROM query_table('kb.watches')"},
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(err["error"]["code"], "forbidden_catalog")
+        st_ok, _, ok_env = self.req_json(
+            "POST",
+            "/api/v1/sql",
+            body={"query": "SELECT 'kb.watches' AS s", "raw": True},
+        )
+        self.assertEqual(st_ok, 200)
+        self.assertEqual(ok_env["rows"], [{"s": "kb.watches"}])
+
+    def test_api_version_header_uses_shared_constant(self) -> None:
+        _, headers, _ = self.req_json("GET", "/api/v1/health")
+        self.assertEqual(headers.get("x-packrat-api-version"), API_VERSION)
+
+    def test_watch_add_caps_keys(self) -> None:
+        keys = [f"flutter/flutter#{n}" for n in range(MAX_WATCH_KEYS + 1)]
+        st, _, err = self.req_json(
+            "POST",
+            "/api/v1/watches",
+            body={"op": "add", "consumer": "m", "consumer_id": "c", "keys": keys},
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(err["error"]["code"], "too_many_keys")
+        self.assertEqual(self.visibility_calls, [])
+
+    def test_removed_request_aliases_are_rejected(self) -> None:
+        st_w, _, err_w = self.req_json(
+            "POST",
+            "/api/v1/watches",
+            body={
+                "action": "add",
+                "consumer": "m",
+                "id": "c",
+                "items": ["flutter/flutter#101"],
+            },
+        )
+        self.assertEqual(st_w, 400)
+        self.assertEqual(err_w["error"]["code"], "invalid_request")
+        st_r, _, err_r = self.req_json(
+            "POST", "/api/v1/refresh", body={"items": ["flutter/flutter#101"]}
+        )
+        self.assertEqual(st_r, 400)
+        self.assertEqual(err_r["error"]["code"], "invalid_request")
+        st_t, _, add_t = self.req_json(
+            "POST",
+            "/api/v1/watches",
+            body={
+                "op": "add",
+                "consumer": "m",
+                "consumer_id": "c",
+                "keys": ["flutter/flutter#101"],
+                "ttl": 5,
+                "freshness": 5,
+            },
+        )
+        self.assertEqual(st_t, 200)
+        self.assertEqual((add_t["ttl_s"], add_t["freshness_s"]), (900, 120))
+
+    def test_unknown_reader_op_returns_400(self) -> None:
+        st, _, err = self.req_json(
+            "POST", "/api/v1/reader/batch", body={"ops": {"health": True, "bogus": 1}}
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(err["error"]["code"], "unknown_op")
+        self.assertIn("bogus", err["error"]["message"])
+
+    def test_post_errors_close_connection_but_get_errors_keep_alive(self) -> None:
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=5.0)
+        try:
+            conn.request(
+                "POST",
+                "/api/v1/search",
+                body=b"{not json",
+                headers={"Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 400)
+            self.assertEqual(resp.getheader("Connection"), "close")
+        finally:
+            conn.close()
+        status, headers, _ = _request(self.host, self.port, "GET", "/api/v1/nope")
+        self.assertEqual(status, 404)
+        self.assertNotEqual(headers.get("connection"), "close")
+
+    def test_changes_wakes_for_commit_between_query_and_wait(self) -> None:
+        calls = 0
+        notifier = self.notifier
+
+        def _racy(store_self: PersonalStore, cursor: int, **kw: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                # A commit lands after the query returned but before the wait.
+                notifier.notify_all()
+                return cursor, False, []
+            row = ChangeRecord(
+                seq=cursor + 1,
+                item_key="flutter/flutter#101",
+                kind="pr",
+                fields=("head_sha",),
+                at="2026-11-14T01:00:00Z",
+            )
+            return cursor + 1, False, [row]
+
+        probe = PersonalStore(self.personal_db_path)
+        try:
+            since = probe.max_change_seq()
+        finally:
+            probe.close()
+        started = time.monotonic()
+        with mock.patch.object(PersonalStore, "changes_since_for_caller", _racy):
+            st, _, body = self.req_json("GET", f"/api/v1/changes?since={since}&wait=5")
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual(st, 200)
+        self.assertEqual(len(body["changes"]), 1)
+
+    def test_export_refuses_uncached_build_above_disk_high_water(self) -> None:
+        self.disk_used_pct = 90.0
+        st, _, err = self.req_json("GET", "/api/v1/export?repo=flutter/flutter")
+        self.assertEqual(st, 503)
+        self.assertEqual(err["error"]["code"], "disk_high_water")
+        self.assertFalse((self.server.export_dir / "flutter__flutter.sqlite").exists())
+
+    def test_handler_idle_timeout_and_worker_headroom(self) -> None:
+        self.assertEqual(http_server._PackratRequestHandler.timeout, 120.0)
+        self.assertEqual(REQUEST_IDLE_TIMEOUT_S, 120.0)
+        self.assertGreater(self.server.max_workers, self.notifier.max_waiters)
+
+    def test_shutdown_unblocks_idle_keep_alive_connection(self) -> None:
+        sock = socket.create_connection((self.host, self.port), timeout=5.0)
+        try:
+            sock.sendall(
+                f"GET /api/v1/health HTTP/1.1\r\nHost: {self.host}\r\n\r\n".encode()
+            )
+            first = sock.recv(65536)
+            self.assertIn(b"200", first.split(b"\r\n", 1)[0])
+            started = time.monotonic()
+            self.server.shutdown()
+            self.server.server_close()
+            self.assertLess(time.monotonic() - started, 3.0)
+            sock.settimeout(3.0)
+            self.assertEqual(sock.recv(65536), b"")
+        finally:
+            sock.close()
+
+    def test_drain_waits_for_in_flight_requests(self) -> None:
+        release = threading.Event()
+
+        def _hold() -> None:
+            with self.server.track_request():
+                release.wait(5.0)
+
+        holder = threading.Thread(target=_hold)
+        holder.start()
+        try:
+            deadline = time.monotonic() + 2.0
+            while self.server.active_requests == 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(self.server._drain_active_requests(0.05))
+            threading.Timer(0.1, release.set).start()
+            self.assertTrue(self.server._drain_active_requests(2.0))
+        finally:
+            release.set()
+            holder.join(timeout=5.0)
+
+    def test_search_shares_one_lazily_loaded_embedder(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.server = self._make_server(embedder=None)
+        self.host, self.port = (
+            str(self.server.server_address[0]),
+            int(self.server.server_address[1]),
+        )
+        self._thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
+        self._thread.start()
+        with mock.patch.object(
+            http_server, "get_default_embedder", return_value=self.embedder
+        ) as factory:
+            st_fts, _, _ = self.req_json(
+                "POST", "/api/v1/search", body={"query": "scheduler", "mode": "fts"}
+            )
+            self.assertEqual(st_fts, 200)
+            self.assertEqual(factory.call_count, 0)
+            for _ in range(2):
+                st, _, env = self.req_json(
+                    "POST",
+                    "/api/v1/search",
+                    body={"query": "scheduler frame race", "mode": "hybrid"},
+                )
+                self.assertEqual(st, 200)
+                self.assertTrue(env["hits"])
+        self.assertEqual(factory.call_count, 1)
+
+
+def _row_sort_key(row: Mapping[str, Any]) -> str:
+    return json.dumps(row, sort_keys=True, default=str)
+
+
+class TestBatchViewParity(_HttpServerFixture):
+    """Keeps `execute_reader_batch` item rows in lockstep with the `views.sql` contract."""
+
+    _VIEW_FOR_BUNDLE: tuple[tuple[str, str], ...] = (
+        ("pr_live", "v_pr_live"),
+        ("checks", "v_pr_checks"),
+        ("review_requests", "v_pr_review_requests"),
+        ("latest_reviews", "v_pr_latest_reviews"),
+        ("latest_author_reviews", "v_pr_latest_author_reviews"),
+        ("threads", "v_pr_threads"),
+        ("comments", "v_item_comments"),
+        ("pr_basic", "v_pr_basic"),
+        ("issue_basic", "v_issue_basic"),
+    )
+
+    def _seed_live_children(self) -> None:
+        store = PackratStore(self.db_path)
+        rid = self.seeded_repo.repo_id
+        try:
+            store.replace_check_runs(
+                rid,
+                101,
+                "abc1234",
+                [CheckRunRecord(name="build", kind="CheckRun", status="COMPLETED")],
+            )
+            store.replace_review_requests(
+                rid, 101, [ReviewRequestRecord(reviewer="carol", reviewer_kind="User")]
+            )
+            store.replace_latest_opinionated_reviews(
+                rid, 101, [OpinionatedReviewRecord(author="bob-gh", state="APPROVED")]
+            )
+            store.replace_latest_reviews(
+                rid,
+                101,
+                [
+                    LatestReviewRecord(
+                        author="bob-gh", state="APPROVED", commit_oid="a1"
+                    )
+                ],
+            )
+            store.replace_thread_activity(
+                rid, 101, [ThreadActivityRecord(thread_id="RT_1", last_author="bob")]
+            )
+            store.upsert_item_comments(
+                rid,
+                "pr",
+                101,
+                [
+                    ItemCommentRecord(
+                        comment_id="IC_1",
+                        author="alice-gh",
+                        created_at="2026-11-14T01:01:00Z",
+                        body="  /rebase please",
+                    ),
+                    ItemCommentRecord(
+                        comment_id="IC_2",
+                        author="bob-gh",
+                        created_at="2026-11-14T01:02:00Z",
+                        body="Looks good",
+                    ),
+                ],
+            )
+        finally:
+            store.close()
+
+    def test_batch_rows_match_reader_views(self) -> None:
+        self._seed_live_children()
+        keys = ["flutter/flutter#101", "flutter/flutter#202"]
+        store = PackratStore(self.db_path, read_only=True)
+        try:
+            bundle = execute_reader_batch(store, {"items": {"keys": keys}})["items"]
+            for bundle_key, view in self._VIEW_FOR_BUNDLE:
+                with self.subTest(view=view):
+                    cur = store.conn.execute(
+                        f"SELECT * FROM {view} WHERE item_key IN (?, ?)", keys
+                    )
+                    view_cols = [d[0] for d in cur.description]
+                    view_rows = [dict(r) for r in cur.fetchall()]
+                    batch_rows = [
+                        {k: v for k, v in row.items() if k != "age_s"}
+                        for row in bundle[bundle_key]
+                    ]
+                    self.assertTrue(view_rows, f"{view} fixture has no rows")
+                    self.assertEqual(list(batch_rows[0]), view_cols)
+                    self.assertEqual(
+                        sorted(batch_rows, key=_row_sort_key),
+                        sorted(view_rows, key=_row_sort_key),
+                    )
+        finally:
+            store.close()
+        commands = {c["comment_id"]: c["is_command"] for c in bundle["comments"]}
+        self.assertEqual(commands, {"IC_1": 1, "IC_2": 0})
+
+    def test_unknown_reader_ops_raise_value_error(self) -> None:
+        store = PackratStore(self.db_path, read_only=True)
+        try:
+            with self.assertRaisesRegex(ValueError, r"unknown reader ops: \['nope'\]"):
+                execute_reader_batch(store, {"health": True, "nope": {}})
+        finally:
+            store.close()
+
+
+class TestServerStartupAndAuthHardening(unittest.TestCase):
+    """Startup fail-closed checks, HMAC caching, token registry ordering, and pools."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmp.name)
+        self.db_path = self.tmp_path / "repos.sqlite"
+        self.personal_db_path = self.tmp_path / "personal.sqlite"
+        self._servers: list[PackratHttpServer] = []
+
+    def tearDown(self) -> None:
+        for srv in self._servers:
+            srv.server_close()
+        self._tmp.cleanup()
+
+    def _server(self, listen: Any = "127.0.0.1:0", **kw: Any) -> PackratHttpServer:
+        srv = PackratHttpServer(
+            listen,
+            self.db_path,
+            self.personal_db_path,
+            public_repo_checker=lambda _o, _n, _t: True,
+            **kw,
+        )
+        self._servers.append(srv)
+        return srv
+
+    def test_non_loopback_requires_trust_edge_proxy(self) -> None:
+        for listen in ("0.0.0.0:0", ("192.0.2.10", 0), "example.invalid:0"):
+            with self.subTest(listen=listen), self.assertRaises(ValueError):
+                self._server(listen)
+        for host in ("127.0.0.1", "localhost", "::1", "127.0.0.2"):
+            with self.subTest(host=host):
+                self.assertTrue(http_server._is_loopback_host(host))
+
+    def test_trust_edge_proxy_requires_hmac_keys(self) -> None:
+        with mock.patch.dict(os.environ, {"PACKRAT_EDGE_HMAC_KEYS_JSON": ""}):
+            with self.assertRaises(ValueError):
+                self._server(trust_edge_proxy=True)
+            with self.assertRaises(ValueError):
+                self._server(trust_edge_proxy=True, hmac_keys={})
+        with (
+            mock.patch.dict(os.environ, {"PACKRAT_EDGE_HMAC_KEYS_JSON": "{not json"}),
+            self.assertRaises(ValueError),
+        ):
+            self._server(trust_edge_proxy=True)
+        srv = self._server(trust_edge_proxy=True, hmac_keys={"k1": "secret"})
+        self.assertTrue(srv.edge_auth.trust_edge_proxy)
+
+    def test_hmac_env_keys_are_cached_until_value_or_file_changes(self) -> None:
+        key_file = self.tmp_path / "hmac.json"
+        key_file.write_text(json.dumps({"keys": {"k1": "one"}}), encoding="utf-8")
+        edge = EdgeAuthenticator(trust_edge_proxy=True)
+        real_loader = http_server._load_hmac_keys_from_env
+        with (
+            mock.patch.dict(os.environ, {"PACKRAT_EDGE_HMAC_KEYS_JSON": str(key_file)}),
+            mock.patch.object(
+                http_server, "_load_hmac_keys_from_env", side_effect=real_loader
+            ) as loader,
+        ):
+            self.assertEqual(edge._active_keys(), {"k1": b"one"})
+            self.assertEqual(edge._active_keys(), {"k1": b"one"})
+            self.assertEqual(loader.call_count, 1)
+            key_file.write_text(
+                json.dumps({"keys": {"k2": "two-longer"}}), encoding="utf-8"
+            )
+            stamp = time.time() + 5
+            os.utime(key_file, (stamp, stamp))
+            self.assertEqual(edge._active_keys(), {"k2": b"two-longer"})
+            self.assertEqual(loader.call_count, 2)
+            os.environ["PACKRAT_EDGE_HMAC_KEYS_JSON"] = '{"k3": "three"}'
+            self.assertEqual(edge._active_keys(), {"k3": b"three"})
+            self.assertEqual(edge._active_keys(), {"k3": b"three"})
+            self.assertEqual(loader.call_count, 3)
+
+    def test_startup_sweeps_export_temps_and_clears_legacy_tables(self) -> None:
+        export_dir = self.tmp_path / "exports"
+        export_dir.mkdir()
+        orphan = export_dir / "flutter__flutter.sqlite.tmp.123.456"
+        orphan.write_bytes(b"partial")
+        keep = export_dir / "flutter__flutter.sqlite"
+        keep.write_bytes(b"done")
+        cleared: list[str] = []
+        with mock.patch.object(
+            PackratStore,
+            "clear_legacy_personal_tables",
+            lambda store_self: cleared.append(str(store_self.db_path)) or 0,
+            create=True,
+        ):
+            self._server(export_dir=export_dir)
+            self.assertEqual(cleared, [])
+            self._server(
+                export_dir=export_dir, trust_edge_proxy=True, hmac_keys={"k": "s"}
+            )
+        self.assertFalse(orphan.exists())
+        self.assertTrue(keep.exists())
+        self.assertEqual(len(cleared), 1)
+
+    def test_shared_repo_write_lock_is_used(self) -> None:
+        lock = threading.Lock()
+        srv = self._server(repo_write_lock=lock)
+        self.assertIs(srv._repo_write_lock, lock)
+
+    def test_full_pool_sheds_new_connections_with_503(self) -> None:
+        srv = self._server(max_workers=1, max_backlog=0)
+        thread = threading.Thread(
+            target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        thread.start()
+        host, port = str(srv.server_address[0]), int(srv.server_address[1])
+        parked = socket.create_connection((host, port), timeout=5.0)
+        try:
+            deadline = time.monotonic() + 2.0
+            while srv._pending == 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            status, _, raw = _request(host, port, "GET", "/api/v1/health")
+            self.assertEqual(status, 503)
+            self.assertEqual(json.loads(raw)["error"]["code"], "server_busy")
+        finally:
+            parked.close()
+            srv.shutdown()
+            thread.join(timeout=5.0)
+
+    def test_sql_busy_when_no_slot_frees_up(self) -> None:
+        PackratStore(self.db_path).close()
+        sandbox = DuckDbSqlSandbox(
+            self.db_path, max_concurrent=1, acquire_timeout_s=0.05
+        )
+        self.assertTrue(sandbox._sem.acquire(timeout=1.0))
+        read_store = PackratStore(self.db_path, read_only=True)
+        personal = PersonalStore(self.personal_db_path)
+        try:
+            with self.assertRaises(ApiError) as cm:
+                sandbox.run_query(
+                    "SELECT 1",
+                    read_store=read_store,
+                    personal_store=personal,
+                    owner_id="local",
+                    viewer_login="",
+                )
+        finally:
+            sandbox._sem.release()
+            read_store.close()
+            personal.close()
+        self.assertEqual(
+            (cm.exception.status, cm.exception.code, cm.exception.retryable),
+            (503, "sql_busy", True),
+        )
+
+    def test_rate_limited_verification_maps_to_429(self) -> None:
+        tx = mock.Mock()
+        tx.rest_get.side_effect = RateLimited("core", Priority.HOT)
+        with self.assertRaises(ApiError) as cm:
+            http_server._default_verify_github_user(tx)
+        self.assertEqual(
+            (cm.exception.status, cm.exception.code), (429, "rate_limited")
+        )
+        self.assertTrue(cm.exception.retryable)
+
+        def _limited(_tok: str) -> str:
+            raise RateLimited("core", Priority.HOT)
+
+        reg = TokenRegistry(self.tmp_path / "cfg", verifier=_limited)
+        with self.assertRaises(ApiError) as cm_reg:
+            reg.authenticate("alice", "tok", mock.Mock())
+        self.assertEqual(cm_reg.exception.status, 429)
+
+    def test_token_cache_untouched_when_identity_link_fails(self) -> None:
+        reg = TokenRegistry(self.tmp_path / "cfg", verifier=lambda _t: "alice-gh")
+        personal = mock.Mock()
+        personal.link_identity.side_effect = IdentityConflictError("taken")
+        with self.assertRaises(IdentityConflictError):
+            reg.authenticate("mallory", "tok", personal)
+        self.assertIsNone(reg.transport_for_owner("mallory"))
+
+
+def _try_reuse(meta: dict[str, Any], snap: Path, wm: list[Any], now: float) -> Any:
+    meta_path = snap.with_suffix(".meta.json")
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    return http_server._try_reuse_export_cache(snap, meta_path, wm, now, 3600.0)
+
+
+class TestExportCacheFreshness(unittest.TestCase):
+    def test_cache_requires_ttl_and_matching_watermarks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = Path(tmp) / "o__n.sqlite"
+            snap.write_bytes(b"12345")
+            wm = [3, "2026-11-14T01:00:00Z", "deadbeef"]
+            meta = {"etag": '"e1"', "built_at": 1000.0, "size_bytes": 5}
+            self.assertEqual(
+                _try_reuse({**meta, "freshness": wm}, snap, wm, 1100.0), '"e1"'
+            )
+            stale_wm = [3, "2026-11-14T00:00:00Z", "deadbeef"]
+            self.assertIsNone(
+                _try_reuse({**meta, "freshness": stale_wm}, snap, wm, 1100.0)
+            )
+            self.assertIsNone(_try_reuse({**meta, "freshness": wm}, snap, wm, 9000.0))
 
 
 if __name__ == "__main__":

@@ -1067,6 +1067,17 @@ def migrate_0017_pending_workflow_approvals(conn: sqlite3.Connection) -> None:
 
 Migration = Callable[[sqlite3.Connection], None]
 
+def migrate_0018_chunks_repo_chunk_index(conn: sqlite3.Connection) -> None:
+    """Adds a covering `(repo_id, chunk_id)` index on `chunks` for fast per-repo counts.
+
+    Additive-only (expand-contract): existing tables and columns stay untouched so
+    data remains compatible with prior readers if the index and version row are reverted.
+    """
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_chunks_repo_chunk ON chunks(repo_id, chunk_id)"
+    )
+
+
 MIGRATIONS: tuple[tuple[int, Migration], ...] = (
     (1, migrate_0001_baseline),
     (2, migrate_0002_live_github),
@@ -1085,6 +1096,7 @@ MIGRATIONS: tuple[tuple[int, Migration], ...] = (
     (15, migrate_0015_managed_git),
     (16, migrate_0016_review_request_code_owner),
     (17, migrate_0017_pending_workflow_approvals),
+    (18, migrate_0018_chunks_repo_chunk_index),
 )
 
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1][0]
@@ -1101,6 +1113,7 @@ IMPORT_ROW_FIXUPS: dict[int, RowFixup | None] = {
     15: None,
     16: None,
     17: None,
+    18: None,
 }
 """Per-migration row rewrites that `packrat import` replays on rows copied from older sources.
 
@@ -1197,7 +1210,8 @@ def _run_migration(conn: sqlite3.Connection, version: int, migrate: Migration) -
         conn.execute("COMMIT")
         return True
     except BaseException:
-        conn.execute("ROLLBACK")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
 
 
@@ -1220,7 +1234,8 @@ def refresh_views(conn: sqlite3.Connection, path: Path = VIEWS_SQL_PATH) -> None
             )
         conn.execute("COMMIT")
     except BaseException:
-        conn.execute("ROLLBACK")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
 
 

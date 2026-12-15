@@ -1,6 +1,6 @@
 """In-process multi-user HTTP v1 server and sandboxed DuckDB endpoint for packrat.
 
-Serves all `/api/v1/*` routes on a `ThreadingHTTPServer` sharing in-memory
+Serves all `/api/v1/*` routes on a bounded worker pool sharing in-memory
 `ChangeNotifier` wakeups and `TokenRegistry` transports with `PackratService`.
 """
 
@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -16,6 +17,7 @@ import re
 import selectors
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -23,14 +25,16 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
 try:
     from .db_store import PackratStore, mirror_freshness_key
-    from .embedder import Embedder
+    from .duckdb_runner import parse_duckdb_json, resolve_bin, wrap_untrusted_rows
+    from .embedder import Embedder, get_default_embedder
     from .gh_transport import (
         BudgetDeferred,
         GhApiError,
@@ -47,8 +51,9 @@ try:
         validate_url,
     )
     from .models import (
+        API_VERSION,
         BACKFILL_STREAMS,
-        UNTRUSTED_PROSE_COLUMNS,
+        PERSONAL_VIEWS,
         PendingDeleteError,
         RepoConfig,
         SearchFilters,
@@ -57,7 +62,6 @@ try:
         SqlColumnMeta,
         SqlResponseEnvelope,
         parse_item_key,
-        wrap_untrusted_text,
     )
     from .personal_store import (
         ChangeNotifier,
@@ -81,7 +85,12 @@ try:
     from .service import disk_usage_stats
 except ImportError:
     from db_store import PackratStore, mirror_freshness_key  # type: ignore[no-redef]
-    from embedder import Embedder  # type: ignore[no-redef]
+    from duckdb_runner import (  # type: ignore[no-redef]
+        parse_duckdb_json,
+        resolve_bin,
+        wrap_untrusted_rows,
+    )
+    from embedder import Embedder, get_default_embedder  # type: ignore[no-redef]
     from gh_transport import (  # type: ignore[no-redef]
         BudgetDeferred,
         GhApiError,
@@ -98,8 +107,9 @@ except ImportError:
         validate_url,
     )
     from models import (  # type: ignore[no-redef]
+        API_VERSION,
         BACKFILL_STREAMS,
-        UNTRUSTED_PROSE_COLUMNS,
+        PERSONAL_VIEWS,
         PendingDeleteError,
         RepoConfig,
         SearchFilters,
@@ -108,7 +118,6 @@ except ImportError:
         SqlColumnMeta,
         SqlResponseEnvelope,
         parse_item_key,
-        wrap_untrusted_text,
     )
     from personal_store import (  # type: ignore[no-redef]
         ChangeNotifier,
@@ -144,16 +153,24 @@ DEFAULT_EXPORT_CACHE_TTL_S = 3600.0
 MAX_CHANGES_WAIT_S = 60.0
 MAX_CHANGES_LIMIT = 500
 MAX_REFRESH_KEYS = 50
+MAX_WATCH_KEYS = 50
 MAX_SEARCH_LIMIT = 100
+DEFAULT_SQL_ACQUIRE_TIMEOUT_S = 10.0
+DEFAULT_HTTP_WORKERS = 64
+DEFAULT_HTTP_BACKLOG = 256
+REQUEST_IDLE_TIMEOUT_S = 120.0
+SHUTDOWN_DRAIN_S = 5.0
+EXPORT_BUILD_WAIT_S = 30.0
 _EXPORT_STREAM_CHUNK = 65536
 _IDENTITY_TOUCH_INTERVAL_S = 3600.0
+_HTTP_WORKER_HEADROOM = 32
 
 SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("X-Content-Type-Options", "nosniff"),
     ("X-Frame-Options", "DENY"),
     ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'"),
     ("Cache-Control", "no-store"),
-    ("X-Packrat-Api-Version", "1"),
+    ("X-Packrat-Api-Version", API_VERSION),
 )
 
 _SERVER_STARTUP_HOME = Path.home()
@@ -161,7 +178,7 @@ _INIT_SQL_TEMPLATE_PATH = Path(__file__).resolve().parent / "init.sql"
 _FS_PATH_RE = re.compile(r"(?:/[A-Za-z0-9._-]+){2,}")
 _PERSONAL_VIEW_SQL_RE = re.compile(
     r"CREATE\s+OR\s+REPLACE\s+VIEW\s+"
-    r"(?:v_viewer_items|v_notifications|v_watches|v_changes|v_api_calls|v_service_health)"
+    rf"(?:{'|'.join(PERSONAL_VIEWS)})"
     r"\s+AS\b.*?;",
     re.IGNORECASE | re.DOTALL,
 )
@@ -302,6 +319,17 @@ def _decode_hmac_mapping(raw_map: Mapping[str, Any]) -> dict[str, bytes]:
     return out
 
 
+def _hmac_env_cache_token(raw: str) -> tuple[Any, ...]:
+    """Returns a token that changes whenever the HMAC env value or its key file changes."""
+    if not raw or raw.startswith("{"):
+        return (raw,)
+    try:
+        st = os.stat(raw)
+    except OSError:
+        return (raw, None)
+    return (raw, st.st_mtime_ns, st.st_size, st.st_ino)
+
+
 def _load_hmac_keys_from_env(env_name: str) -> dict[str, bytes]:
     """Loads `{kid: key_bytes}` from `os.environ[env_name]` JSON text or file path."""
     raw = os.environ.get(env_name, "").strip()
@@ -353,14 +381,42 @@ class EdgeAuthenticator:
         self._explicit_keys = (
             _decode_hmac_mapping(hmac_keys) if hmac_keys is not None else None
         )
+        self._env_cache_lock = threading.Lock()
+        self._env_cache: tuple[tuple[Any, ...], dict[str, bytes]] | None = None
 
     def _active_keys(self) -> dict[str, bytes]:
+        """Returns the current keys, re-parsing env JSON only when its value or file changes."""
         if self._explicit_keys is not None:
             return self._explicit_keys
-        try:
-            return _load_hmac_keys_from_env(self.hmac_secret_env)
-        except (OSError, TypeError, ValueError):
-            return {}
+        token = _hmac_env_cache_token(os.environ.get(self.hmac_secret_env, "").strip())
+        with self._env_cache_lock:
+            if self._env_cache is not None and self._env_cache[0] == token:
+                return self._env_cache[1]
+            try:
+                keys = _load_hmac_keys_from_env(self.hmac_secret_env)
+            except (OSError, TypeError, ValueError):
+                keys = {}
+            self._env_cache = (token, keys)
+            return keys
+
+    def validate_startup(self) -> None:
+        """Fails closed when edge-proxy trust is enabled without any usable HMAC key.
+
+        Raises:
+            ValueError: If `trust_edge_proxy` is set and no HMAC key is loaded.
+        """
+        if not self.trust_edge_proxy:
+            return
+        if self._explicit_keys is None:
+            try:
+                _load_hmac_keys_from_env(self.hmac_secret_env)
+            except (OSError, TypeError) as exc:
+                raise ValueError(str(exc)) from exc
+        if not self._active_keys():
+            raise ValueError(
+                "trust_edge_proxy requires at least one HMAC key in "
+                f"${self.hmac_secret_env} (JSON object or key file path)."
+            )
 
     def authenticate(
         self,
@@ -411,11 +467,22 @@ def _hash_github_token(token: str) -> str:
     return hashlib.sha256(b"github.com\0" + token.encode()).hexdigest()
 
 
+def _rate_limited_auth_error() -> _ApiError:
+    return _ApiError(
+        429,
+        "rate_limited",
+        "GitHub rate limit reached while verifying the bearer token; retry later.",
+        retryable=True,
+    )
+
+
 def _default_verify_github_user(transport: GhTransport) -> str:
     """Verifies a bearer token via `GET /user` and returns normalized `login`."""
     try:
         resp = transport.rest_get("user", worker="auth", priority=Priority.HOT)
         payload = json.loads(resp.body)
+    except RateLimited as exc:
+        raise _rate_limited_auth_error() from exc
     except (GhApiError, BudgetDeferred, json.JSONDecodeError, OSError) as exc:
         raise _ApiError(401, "unauthorized", "Invalid GitHub bearer token.") from exc
     if not isinstance(payload, Mapping) or not payload.get("login"):
@@ -480,6 +547,8 @@ class TokenRegistry:
                 login = normalize_github_login(str(raw_login))
             except _ApiError:
                 raise
+            except RateLimited as exc:
+                raise _rate_limited_auth_error() from exc
             except (
                 GhApiError,
                 BudgetDeferred,
@@ -528,11 +597,13 @@ class TokenRegistry:
             return cached
 
         entry = self._verify_and_build(clean_token, token_sha, moment)
-        with self._lock:
-            self._cache[owner_id] = entry
+        # Link first: a rejected link (e.g. IdentityConflictError) must not leave
+        # a cached transport that later requests would trust without re-linking.
         personal_store.link_identity(
             owner_id, entry.github_login, verified=True, now=moment
         )
+        with self._lock:
+            self._cache[owner_id] = entry
         return entry
 
     def transport_for_owner(
@@ -551,29 +622,6 @@ class TokenRegistry:
 
 
 # ----- 3. Sandboxed Per-Request DuckDB SQL Runner --------------------------------
-
-
-def _resolve_duckdb_binary(explicit: str | None = None) -> str:
-    """Resolves the DuckDB CLI binary, preferring direct binaries over shell shims."""
-    if explicit:
-        return explicit
-    env_bin = os.environ.get("DUCKDB_BIN", "").strip()
-    if env_bin:
-        return env_bin
-    candidates = (
-        _SERVER_STARTUP_HOME
-        / ".local/share/mise/installs/github-duckdb-duckdb/2/duckdb",
-        _SERVER_STARTUP_HOME / ".local/share/mise/installs/duckdb/2/duckdb",
-        _SERVER_STARTUP_HOME / "cmd/duckdb",
-        _SERVER_STARTUP_HOME / ".local/bin/duckdb",
-    )
-    for path in candidates:
-        if path.is_file() and os.access(path, os.X_OK):
-            return str(path.resolve())
-    found = shutil.which("duckdb")
-    if found:
-        return found
-    return str(_SERVER_STARTUP_HOME / ".local/bin/duckdb")
 
 
 def _strip_init_sql_template(raw_sql: str) -> str:
@@ -752,22 +800,6 @@ FROM _caller_health;
     return "".join(parts)
 
 
-def _parse_duckdb_json(stdout: str) -> list[dict[str, Any]]:
-    """Parses `duckdb -json` output into the final statement's row list."""
-    rows: list[dict[str, Any]] = []
-    decoder = json.JSONDecoder()
-    text = stdout.strip()
-    idx = 0
-    while idx < len(text):
-        parsed, end = decoder.raw_decode(text, idx)
-        if isinstance(parsed, list):
-            rows = [item for item in parsed if isinstance(item, dict)]
-        idx = end
-        while idx < len(text) and text[idx].isspace():
-            idx += 1
-    return rows
-
-
 def _infer_column_type(rows: Sequence[Mapping[str, Any]], col: str) -> str:
     for row in rows:
         val = row.get(col)
@@ -783,25 +815,6 @@ def _infer_column_type(rows: Sequence[Mapping[str, Any]], col: str) -> str:
             return "JSON"
         return "VARCHAR"
     return "VARCHAR"
-
-
-def _sql_source_ref(row: Mapping[str, Any], col: str) -> str:
-    for key in ("item_key", "source_ref", "repo_full_name", "repo", "full_name"):
-        val = row.get(key)
-        if isinstance(val, str) and val:
-            return val
-    return f"packrat:sql:{col}"
-
-
-def _wrap_untrusted_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    wrapped: list[dict[str, Any]] = []
-    for row in rows:
-        out = dict(row)
-        for col, val in row.items():
-            if isinstance(val, str) and col.lower() in UNTRUSTED_PROSE_COLUMNS:
-                out[col] = wrap_untrusted_text(_sql_source_ref(row, col), val)
-        wrapped.append(out)
-    return wrapped
 
 
 def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
@@ -899,6 +912,134 @@ def _drain_duckdb_process(
     )
 
 
+_SQL_WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+_SQL_DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+_DYNAMIC_SQL_FUNCTIONS: frozenset[str] = frozenset(
+    {"query", "query_table", "json_execute_serialized_sql"}
+)
+_SEARCH_PATH_SETTINGS: frozenset[str] = frozenset({"search_path", "schema"})
+_SETTING_VERBS: frozenset[str] = frozenset({"set", "reset", "pragma"})
+_KB_FORBIDDEN_MESSAGE = "Direct kb.* table access is disabled; query v_* views instead."
+
+
+def _skip_sql_block_comment(sql: str, idx: int) -> int:
+    """Returns the index after the (possibly nested) `/* ... */` comment at `idx`."""
+    depth = 0
+    while idx < len(sql):
+        if sql.startswith("/*", idx):
+            depth += 1
+            idx += 2
+        elif sql.startswith("*/", idx):
+            depth -= 1
+            idx += 2
+            if depth == 0:
+                return idx
+        else:
+            idx += 1
+    return len(sql)
+
+
+def _skip_sql_quoted(sql: str, idx: int, quote: str, *, backslash: bool = False) -> int:
+    """Returns the index after the quoted token opened at `idx` (doubled quotes escape)."""
+    idx += 1
+    while idx < len(sql):
+        ch = sql[idx]
+        if backslash and ch == "\\":
+            idx += 2
+        elif ch != quote:
+            idx += 1
+        elif sql.startswith(quote * 2, idx):
+            idx += 2
+        else:
+            return idx + 1
+    return len(sql)
+
+
+def _scan_sql_token(sql: str, idx: int, tokens: list[tuple[str, str]]) -> int:
+    """Scans one lexical element at `idx`, appending code tokens, and returns the next index."""
+    ch = sql[idx]
+    if sql.startswith("--", idx):
+        end = sql.find("\n", idx)
+        return len(sql) if end == -1 else end + 1
+    if sql.startswith("/*", idx):
+        return _skip_sql_block_comment(sql, idx)
+    if ch == "'":
+        return _skip_sql_quoted(sql, idx, "'")
+    if ch == '"':
+        end = _skip_sql_quoted(sql, idx, '"')
+        tokens.append(("id", sql[idx + 1 : end - 1].replace('""', '"').lower()))
+        return end
+    dollar = _SQL_DOLLAR_TAG_RE.match(sql, idx) if ch == "$" else None
+    if dollar is not None:
+        close = sql.find(dollar.group(0), dollar.end())
+        return len(sql) if close == -1 else close + len(dollar.group(0))
+    word = _SQL_WORD_RE.match(sql, idx)
+    if word is None:
+        if ch in ";(":
+            tokens.append(("p", ch))
+        return idx + 1
+    if word.group(0) in ("e", "E") and sql.startswith("'", word.end()):
+        return _skip_sql_quoted(sql, word.end(), "'", backslash=True)
+    tokens.append(("id", word.group(0).lower()))
+    return word.end()
+
+
+def _sql_code_tokens(sql: str) -> list[tuple[str, str]]:
+    """Returns identifier and `;`/`(` tokens outside string literals and comments.
+
+    Follows the DuckDB lexer for standard and `E'...'` strings, `$tag$`
+    strings, double-quoted identifiers, and nested block comments, so text
+    hidden inside a literal or comment cannot smuggle code past the checks.
+    """
+    tokens: list[tuple[str, str]] = []
+    idx = 0
+    while idx < len(sql):
+        idx = _scan_sql_token(sql, idx, tokens)
+    return tokens
+
+
+def _identifier_violation(val: str, stmt_verb: str, calls: bool) -> str | None:
+    """Returns why identifier `val` is forbidden in a statement led by `stmt_verb`."""
+    if val == "kb" or stmt_verb == "use":
+        return _KB_FORBIDDEN_MESSAGE
+    if calls and val in _DYNAMIC_SQL_FUNCTIONS:
+        return f"Dynamic SQL function {val}() is disabled; query v_* views instead."
+    if stmt_verb in _SETTING_VERBS and val in _SEARCH_PATH_SETTINGS:
+        return "Changing search_path or schema is disabled; query v_* views instead."
+    return None
+
+
+def _forbidden_sql_reason(tokens: Sequence[tuple[str, str]]) -> str | None:
+    """Returns why the token stream may reach `kb` tables, or None when it cannot."""
+    stmt_verb: str | None = None
+    for pos, (kind, val) in enumerate(tokens):
+        if kind == "p":
+            stmt_verb = None if val == ";" else stmt_verb
+            continue
+        stmt_verb = stmt_verb or val
+        calls = pos + 1 < len(tokens) and tokens[pos + 1] == ("p", "(")
+        reason = _identifier_violation(val, stmt_verb, calls)
+        if reason is not None:
+            return reason
+    return None
+
+
+def check_sandbox_sql(sql: str) -> None:
+    """Rejects user SQL that names the `kb` catalog or can reach it indirectly.
+
+    Blocks the `kb` identifier, `USE`, `SET`/`RESET`/`PRAGMA` of
+    `search_path` or `schema`, and dynamic-SQL table functions (`query`,
+    `query_table`, `json_execute_serialized_sql`), all outside string
+    literals and comments.
+
+    Raises:
+        _ApiError: 400 `forbidden_catalog` when the query is rejected.
+    """
+    reason = _forbidden_sql_reason(_sql_code_tokens(sql))
+    if reason is not None:
+        raise _ApiError(400, "forbidden_catalog", reason)
+
+
 class DuckDbSqlSandbox:
     """Bounded-concurrency `:memory:` DuckDB runner isolated from `personal.sqlite`."""
 
@@ -912,12 +1053,14 @@ class DuckDbSqlSandbox:
         max_rows: int = MAX_SQL_ROWS,
         duckdb_bin: str | None = None,
         hmac_secret_env: str = "PACKRAT_EDGE_HMAC_KEYS_JSON",
+        acquire_timeout_s: float = DEFAULT_SQL_ACQUIRE_TIMEOUT_S,
     ) -> None:
         self.db_path = Path(db_path).expanduser().resolve()
         self.timeout_s = float(timeout_s)
+        self.acquire_timeout_s = float(acquire_timeout_s)
         self.max_stdout_bytes = int(max_stdout_bytes)
         self.max_rows = int(max_rows)
-        self.duckdb_bin = _resolve_duckdb_binary(duckdb_bin)
+        self.duckdb_bin = resolve_bin(duckdb_bin)
         self._hmac_secret_env = hmac_secret_env
         self._sem = threading.BoundedSemaphore(max(1, int(max_concurrent)))
         self._shared_views_sql = _strip_init_sql_template(
@@ -1040,7 +1183,7 @@ class DuckDbSqlSandbox:
             )
             if rc != 0:
                 return []
-            desc_rows = _parse_duckdb_json(stdout)
+            desc_rows = parse_duckdb_json(stdout)
         except (_ApiError, json.JSONDecodeError, ValueError):
             return []
         return [
@@ -1051,6 +1194,37 @@ class DuckDbSqlSandbox:
             for item in desc_rows
             if "column_name" in item and "column_type" in item
         ]
+
+    def _collect_rows(
+        self, setup_path: Path, query: str, row_cap: int
+    ) -> tuple[list[dict[str, Any]], list[SqlColumnMeta]]:
+        deadline = time.monotonic() + self.timeout_s
+        rc, stdout, stderr = self._spawn_and_collect(setup_path, query, deadline)
+        if rc != 0:
+            msg = _sanitize_error_text(
+                stderr, redact_paths=(str(setup_path), str(self.db_path))
+            )
+            raise _ApiError(400, "sql_error", msg, retryable=False)
+        try:
+            rows = parse_duckdb_json(stdout)
+        except json.JSONDecodeError as exc:
+            raise _ApiError(
+                500, "sql_parse_error", "Failed to decode DuckDB JSON output."
+            ) from exc
+        if len(rows) > row_cap:
+            raise _ApiError(
+                413,
+                "too_many_rows",
+                f"SQL query returned {len(rows)} rows (limit {row_cap}).",
+                retryable=False,
+            )
+        if not rows:
+            return rows, self._describe_empty_query(setup_path, query, deadline)
+        columns = [
+            SqlColumnMeta(name=col, type=_infer_column_type(rows, col))
+            for col in rows[0]
+        ]
+        return rows, columns
 
     def run_query(
         self,
@@ -1064,50 +1238,38 @@ class DuckDbSqlSandbox:
         limit_rows: int | None = None,
         now: float | None = None,
     ) -> SqlResponseEnvelope:
-        """Runs `query` inside a fresh locked-down `:memory:` DuckDB subprocess."""
+        """Runs `query` inside a fresh locked-down `:memory:` DuckDB subprocess.
+
+        Raises:
+            _ApiError: 400 `forbidden_catalog` for SQL that can reach `kb`
+                tables, 503 `sql_busy` when no slot frees up within
+                `acquire_timeout_s`, or a query execution failure.
+        """
+        check_sandbox_sql(query)
         row_cap = (
             min(max(1, int(limit_rows)), self.max_rows)
             if limit_rows is not None
             else self.max_rows
         )
         moment = time.time() if now is None else now
-        with self._sem:
+        if not self._sem.acquire(timeout=self.acquire_timeout_s):
+            raise _ApiError(
+                503,
+                "sql_busy",
+                "All SQL execution slots are busy; retry shortly.",
+                retryable=True,
+            )
+        try:
             setup_path = self._write_setup_file(
                 read_store, personal_store, owner_id, viewer_login, moment
             )
             try:
-                deadline = time.monotonic() + self.timeout_s
-                rc, stdout, stderr = self._spawn_and_collect(
-                    setup_path, query, deadline
-                )
-                if rc != 0:
-                    msg = _sanitize_error_text(
-                        stderr, redact_paths=(str(setup_path), str(self.db_path))
-                    )
-                    raise _ApiError(400, "sql_error", msg, retryable=False)
-                try:
-                    rows = _parse_duckdb_json(stdout)
-                except json.JSONDecodeError as exc:
-                    raise _ApiError(
-                        500, "sql_parse_error", "Failed to decode DuckDB JSON output."
-                    ) from exc
-                if len(rows) > row_cap:
-                    raise _ApiError(
-                        413,
-                        "too_many_rows",
-                        f"SQL query returned {len(rows)} rows (limit {row_cap}).",
-                        retryable=False,
-                    )
-                if rows:
-                    columns = [
-                        SqlColumnMeta(name=col, type=_infer_column_type(rows, col))
-                        for col in rows[0]
-                    ]
-                else:
-                    columns = self._describe_empty_query(setup_path, query, deadline)
+                rows, columns = self._collect_rows(setup_path, query, row_cap)
             finally:
                 setup_path.unlink(missing_ok=True)
-        final_rows = rows if raw else _wrap_untrusted_rows(rows)
+        finally:
+            self._sem.release()
+        final_rows = rows if raw else wrap_untrusted_rows(rows)
         return SqlResponseEnvelope(rows=final_rows, columns=columns)
 
 
@@ -1300,6 +1462,7 @@ class _PackratRequestHandler(BaseHTTPRequestHandler):
     """HTTP/1.1 handler delegating `/api/v1/*` routes to `PackratHttpServer`."""
 
     protocol_version = "HTTP/1.1"
+    timeout = REQUEST_IDLE_TIMEOUT_S
     server: PackratHttpServer
 
     def log_message(self, fmt: str, *args: Any) -> None:
@@ -1335,6 +1498,12 @@ class _PackratRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _send_api_error(self, err: _ApiError) -> None:
+        # An error may fire before the request body was read; closing keeps
+        # unread body bytes from being parsed as the next keep-alive request.
+        extra: dict[str, str] | None = None
+        if self.command != "GET" or self.headers.get("Content-Length"):
+            self.close_connection = True
+            extra = {"Connection": "close"}
         self._send_json(
             err.status,
             {
@@ -1344,6 +1513,7 @@ class _PackratRequestHandler(BaseHTTPRequestHandler):
                     "retryable": err.retryable,
                 }
             },
+            extra_headers=extra,
         )
 
     def _parse_body_length(self, *, allow_empty: bool) -> int:
@@ -1391,7 +1561,10 @@ class _PackratRequestHandler(BaseHTTPRequestHandler):
         return decoded
 
     def _dispatch(self, method: str) -> None:
-        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+        with (
+            self.server.track_request(),
+            contextlib.suppress(BrokenPipeError, ConnectionResetError),
+        ):
             try:
                 self.server.dispatch_request(self, method)
             except _ApiError as err:
@@ -1489,10 +1662,85 @@ def _float_param(
     return min(parsed, maximum)
 
 
-class PackratHttpServer(ThreadingHTTPServer):
-    """Multi-threaded HTTP v1 server backed by read-only `PackratStore` + `PersonalStore`."""
+class _SerializedQueryEmbedder:
+    """Shares one embedder across request threads, serializing calls under a lock.
 
-    daemon_threads = True
+    ONNX sessions and tokenizers are not guaranteed to be thread-safe, and
+    loading a second model per request would multiply memory use.
+    """
+
+    def __init__(self, inner: Embedder) -> None:
+        self._inner = inner
+        self._lock = threading.Lock()
+        self.model_id = getattr(inner, "model_id", "")
+
+    def embed_query(self, query: str) -> list[float]:
+        """Embeds `query` while holding the shared lock."""
+        with self._lock:
+            return self._inner.embed_query(query)
+
+    def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
+        """Embeds `texts` while holding the shared lock."""
+        with self._lock:
+            return self._inner.embed_texts(texts)
+
+    def embed_chunks(self, chunks: Sequence[Any]) -> list[list[float]]:
+        """Embeds `chunks` while holding the shared lock."""
+        with self._lock:
+            return self._inner.embed_chunks(chunks)
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Returns True only for `localhost` and loopback IP literals."""
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def _shed_response_bytes() -> bytes:
+    body = json.dumps(
+        {
+            "error": {
+                "code": "server_busy",
+                "message": "Server request queue is full; retry shortly.",
+                "retryable": True,
+            }
+        },
+        separators=(",", ":"),
+    ).encode()
+    head = [
+        "HTTP/1.1 503 Service Unavailable",
+        "Content-Type: application/json; charset=utf-8",
+        f"Content-Length: {len(body)}",
+        "Connection: close",
+        "Retry-After: 1",
+        *(f"{k}: {v}" for k, v in SECURITY_HEADERS),
+    ]
+    return ("\r\n".join(head) + "\r\n\r\n").encode() + body
+
+
+def _sweep_orphan_export_temps(export_dir: Path) -> int:
+    """Deletes `*.tmp.*` leftovers from exports interrupted by a crash or kill."""
+    if not export_dir.is_dir():
+        return 0
+    removed = 0
+    for orphan in export_dir.glob("*.tmp.*"):
+        with contextlib.suppress(OSError):
+            orphan.unlink()
+            removed += 1
+    return removed
+
+
+class PackratHttpServer(HTTPServer):
+    """HTTP v1 server backed by read-only `PackratStore` + `PersonalStore`.
+
+    Connections run on a bounded `ThreadPoolExecutor`. When the pool and its
+    backlog are full, new connections get an immediate `503 server_busy`.
+    """
+
     allow_reuse_address = True
 
     def __init__(
@@ -1516,7 +1764,23 @@ class PackratHttpServer(ThreadingHTTPServer):
         stop_event: threading.Event | None = None,
         access_log: Callable[[str], None] | None = None,
         clock: Callable[[], float] = time.time,
+        repo_write_lock: threading.Lock | None = None,
+        max_workers: int | None = None,
+        max_backlog: int = DEFAULT_HTTP_BACKLOG,
     ) -> None:
+        """Binds the listener and prepares stores, auth, and the worker pool.
+
+        Raises:
+            ValueError: If `listen_address` is not loopback while
+                `trust_edge_proxy` is False, or if `trust_edge_proxy` is True
+                but no HMAC key is configured.
+        """
+        address = parse_listen_address(listen_address)
+        if not trust_edge_proxy and not _is_loopback_host(address[0]):
+            raise ValueError(
+                f"Refusing to listen on non-loopback address {address[0]!r} without "
+                "trust_edge_proxy; unauthenticated callers would all act as 'local'."
+            )
         self.db_path = Path(db_path).expanduser().resolve()
         self.personal_db_path = (
             Path(personal_db_path).expanduser().resolve()
@@ -1530,6 +1794,10 @@ class PackratHttpServer(ThreadingHTTPServer):
         self._clock = clock
         self._disk_stats_fn = disk_stats_fn
         self.embedder = embedder
+        self._embedder_lock = threading.Lock()
+        self._query_embedder: _SerializedQueryEmbedder | None = (
+            _SerializedQueryEmbedder(embedder) if embedder is not None else None
+        )
         self.export_dir = (
             Path(export_dir).expanduser().resolve()
             if export_dir is not None
@@ -1537,14 +1805,21 @@ class PackratHttpServer(ThreadingHTTPServer):
         )
         self.export_cache_ttl_s = float(export_cache_ttl_s)
         self._public_repo_checker = public_repo_checker
-        self._ensure_databases_initialized()
-
         self.edge_auth = EdgeAuthenticator(
             trust_edge_proxy=trust_edge_proxy,
             hmac_keys=hmac_keys,
             hmac_secret_env=self.server_config.hmac_secret_env,
             clock=clock,
         )
+        self.edge_auth.validate_startup()
+        self._repo_write_lock = (
+            repo_write_lock if repo_write_lock is not None else threading.Lock()
+        )
+        self._ensure_databases_initialized()
+        if trust_edge_proxy:
+            self._clear_legacy_personal_tables()
+        _sweep_orphan_export_temps(self.export_dir)
+
         self.token_registry = (
             token_registry
             if token_registry is not None
@@ -1564,17 +1839,57 @@ class PackratHttpServer(ThreadingHTTPServer):
         self._tls = threading.local()
         self._stores_lock = threading.Lock()
         self._open_stores: list[PackratStore | PersonalStore] = []
-        self._repo_write_lock = threading.Lock()
         self._export_locks_guard = threading.Lock()
         self._export_locks: dict[str, threading.Lock] = {}
+        self._export_build_sem = threading.BoundedSemaphore(1)
         self._shutting_down = False
-        super().__init__(parse_listen_address(listen_address), _PackratRequestHandler)
+        self._active_cond = threading.Condition()
+        self._active_requests = 0
+        workers = (
+            max_workers
+            if max_workers is not None
+            else max(
+                DEFAULT_HTTP_WORKERS, self.notifier.max_waiters + _HTTP_WORKER_HEADROOM
+            )
+        )
+        self.max_workers = max(1, int(workers))
+        self._max_pending = self.max_workers + max(0, int(max_backlog))
+        self._pending_lock = threading.Lock()
+        self._pending = 0
+        self._connections: set[Any] = set()
+        self._executor = ThreadPoolExecutor(
+            max_workers=self.max_workers, thread_name_prefix="packrat-http"
+        )
+        try:
+            super().__init__(address, _PackratRequestHandler)
+        except BaseException:
+            self._executor.shutdown(wait=False)
+            raise
 
     def _ensure_databases_initialized(self) -> None:
         if not self.db_path.is_file():
             PackratStore(self.db_path).close()
         if not self.personal_db_path.is_file():
             PersonalStore(self.personal_db_path, notifier=self.notifier).close()
+
+    def _clear_legacy_personal_tables(self) -> None:
+        """Deletes pre-split personal rows from `repos.sqlite` in multi-user mode.
+
+        Per-caller state lives in `personal.sqlite`; leftover single-user rows
+        in the shared database must not outlive the switch. Read-only or busy
+        databases are left untouched.
+        """
+        try:
+            with self._repo_write_lock:
+                store = PackratStore(self.db_path)
+                try:
+                    clear_fn = getattr(store, "clear_legacy_personal_tables", None)
+                    if callable(clear_fn):
+                        clear_fn()
+                finally:
+                    store.close()
+        except (sqlite3.Error, OSError):
+            return
 
     @property
     def base_url(self) -> str:
@@ -1583,6 +1898,92 @@ class PackratHttpServer(ThreadingHTTPServer):
         port = int(self.server_address[1])
         fmt_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
         return f"http://{fmt_host}:{port}"
+
+    def _get_query_embedder(self) -> _SerializedQueryEmbedder:
+        """Returns the shared serialized embedder, loading the default one at most once."""
+        with self._embedder_lock:
+            if self._query_embedder is None:
+                self._query_embedder = _SerializedQueryEmbedder(get_default_embedder())
+            return self._query_embedder
+
+    # ----- Bounded worker pool, request tracking & shutdown drain ---------------
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        """Hands the connection to the worker pool, or sheds it with a 503."""
+        with self._pending_lock:
+            admit = not self._shutting_down and self._pending < self._max_pending
+            if admit:
+                self._pending += 1
+        if not admit:
+            self._shed_request(request)
+            return
+        try:
+            self._executor.submit(self._process_in_pool, request, client_address)
+        except RuntimeError:
+            self._release_pending()
+            self._shed_request(request)
+
+    def _shed_request(self, request: Any) -> None:
+        with contextlib.suppress(OSError):
+            request.settimeout(1.0)
+            request.sendall(_shed_response_bytes())
+        self.shutdown_request(request)
+
+    def _release_pending(self) -> None:
+        with self._pending_lock:
+            self._pending -= 1
+
+    def _process_in_pool(self, request: Any, client_address: Any) -> None:
+        with self._pending_lock:
+            self._connections.add(request)
+        try:
+            if self._shutting_down:
+                return
+            self.finish_request(request, client_address)
+        except Exception:  # noqa: BLE001
+            self.handle_error(request, client_address)
+        finally:
+            with self._pending_lock:
+                self._connections.discard(request)
+            self.shutdown_request(request)
+            self._close_current_thread_stores()
+            self._release_pending()
+
+    def _abort_open_connections(self) -> None:
+        """Unblocks workers parked on idle keep-alive reads so the pool can exit."""
+        with self._pending_lock:
+            conns = list(self._connections)
+        for conn in conns:
+            with contextlib.suppress(OSError):
+                conn.shutdown(socket.SHUT_RDWR)
+
+    @contextlib.contextmanager
+    def track_request(self) -> Any:
+        """Counts one in-flight request so `server_close()` can drain it."""
+        with self._active_cond:
+            self._active_requests += 1
+        try:
+            yield
+        finally:
+            with self._active_cond:
+                self._active_requests -= 1
+                self._active_cond.notify_all()
+
+    @property
+    def active_requests(self) -> int:
+        """Number of requests currently inside route dispatch."""
+        with self._active_cond:
+            return self._active_requests
+
+    def _drain_active_requests(self, timeout_s: float) -> bool:
+        deadline = time.monotonic() + timeout_s
+        with self._active_cond:
+            while self._active_requests > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._active_cond.wait(timeout=remaining)
+        return True
 
     # ----- Thread-local store lifecycle ------------------------------------------
 
@@ -1620,17 +2021,16 @@ class PackratHttpServer(ThreadingHTTPServer):
         with contextlib.suppress(sqlite3.Error):
             personal_store.close()
 
-    def process_request_thread(self, request: Any, client_address: Any) -> None:
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._close_current_thread_stores()
-
     def server_close(self) -> None:
-        self._shutting_down = True
+        """Stops accepting work, drains in-flight requests briefly, then closes stores."""
+        with self._pending_lock:
+            self._shutting_down = True
         self.stop_event.set()
         self.notifier.notify_all()
         super().server_close()
+        self._drain_active_requests(SHUTDOWN_DRAIN_S)
+        self._abort_open_connections()
+        self._executor.shutdown(wait=False)
         self._close_current_thread_stores()
         with self._stores_lock:
             remaining = list(self._open_stores)
@@ -1777,6 +2177,10 @@ class PackratHttpServer(ThreadingHTTPServer):
         split = urllib.parse.urlsplit(handler.path)
         route = split.path.rstrip("/") or "/"
         params = urllib.parse.parse_qs(split.query, keep_blank_values=False)
+        if self._shutting_down:
+            raise _ApiError(
+                503, "shutting_down", "Server is shutting down.", retryable=True
+            )
         ctx = self._build_context(method, handler.path, handler.headers)
 
         if method == "GET":
@@ -1989,7 +2393,7 @@ class PackratHttpServer(ThreadingHTTPServer):
             raise _ApiError(
                 400, "invalid_git_source", f"Unsupported git_source {src!r}."
             )
-        raw_branch = str(body.get("default_branch") or body.get("branch") or "").strip()
+        raw_branch = str(body.get("default_branch") or "").strip()
         try:
             branch = validate_branch(raw_branch) if raw_branch else "main"
         except ValueError as exc:
@@ -2068,13 +2472,14 @@ class PackratHttpServer(ThreadingHTTPServer):
         self, ctx: _RequestContext, body: Mapping[str, Any]
     ) -> SearchResponseEnvelope:
         query, mode, limit, filters = _parse_search_body(body)
+        embedder = None if mode == "fts" else self._get_query_embedder()
         hits = hybrid_rrf_search(
             ctx.read_store,
             query=query,
             filters=filters,
             mode=mode,  # type: ignore[arg-type]
             limit=limit,
-            embedder=self.embedder,
+            embedder=embedder,
             allow_cache_rebuild=False,
         )
         return SearchResponseEnvelope(
@@ -2113,47 +2518,60 @@ class PackratHttpServer(ThreadingHTTPServer):
             now=ctx.now,
         )
 
+    def _watch_add(
+        self,
+        ctx: _RequestContext,
+        consumer: str,
+        consumer_id: str,
+        body: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        raw_keys = body.get("keys")
+        if not isinstance(raw_keys, list) or not raw_keys:
+            raise _ApiError(
+                400, "invalid_request", "watch add requires a non-empty keys list."
+            )
+        if len(raw_keys) > MAX_WATCH_KEYS:
+            raise _ApiError(
+                400,
+                "too_many_keys",
+                f"watch add accepts at most {MAX_WATCH_KEYS} item keys per request.",
+            )
+        freshness_s = _positive_int_field(body, "freshness_s", default=120)
+        ttl_s = _positive_int_field(body, "ttl_s", default=900)
+        canon_keys = self._ensure_public_item_repos(ctx, [str(k) for k in raw_keys])
+        leased = ctx.personal_store.add_watch(
+            ctx.owner_id,
+            consumer,
+            consumer_id,
+            canon_keys,
+            freshness_s,
+            ttl_s,
+            now=ctx.now,
+        )
+        return {
+            "leased": leased,
+            "expires_at": round(ctx.now + ttl_s, 3),
+            "ttl_s": ttl_s,
+            "freshness_s": freshness_s,
+        }
+
     def _handle_watches(
         self, ctx: _RequestContext, body: Mapping[str, Any]
     ) -> dict[str, Any]:
-        op = str(body.get("op") or body.get("action") or "").strip()
+        op = str(body.get("op") or "").strip()
         consumer = str(body.get("consumer") or "").strip()
-        consumer_id = str(body.get("consumer_id") or body.get("id") or "").strip()
+        consumer_id = str(body.get("consumer_id") or "").strip()
         if op not in ("add", "renew", "remove") or not consumer or not consumer_id:
             raise _ApiError(
                 400,
                 "invalid_request",
                 "Watch request requires op ('add'|'renew'|'remove'), consumer, and consumer_id.",
             )
-        raw_keys = body.get("keys") if "keys" in body else body.get("items")
         if op == "add":
-            if not isinstance(raw_keys, list) or not raw_keys:
-                raise _ApiError(
-                    400, "invalid_request", "watch add requires a non-empty keys list."
-                )
-            freshness_s = _positive_int_field(
-                body, "freshness_s", "freshness", default=120
-            )
-            ttl_s = _positive_int_field(body, "ttl_s", "ttl", default=900)
-            canon_keys = self._ensure_public_item_repos(ctx, [str(k) for k in raw_keys])
-            leased = ctx.personal_store.add_watch(
-                ctx.owner_id,
-                consumer,
-                consumer_id,
-                canon_keys,
-                freshness_s,
-                ttl_s,
-                now=ctx.now,
-            )
-            return {
-                "leased": leased,
-                "expires_at": round(ctx.now + ttl_s, 3),
-                "ttl_s": ttl_s,
-                "freshness_s": freshness_s,
-            }
-        opt_keys = _optional_canonical_keys(ctx.read_store, raw_keys)
+            return self._watch_add(ctx, consumer, consumer_id, body)
+        opt_keys = _optional_canonical_keys(ctx.read_store, body.get("keys"))
         if op == "renew":
-            ttl_s = _positive_int_field(body, "ttl_s", "ttl", default=900)
+            ttl_s = _positive_int_field(body, "ttl_s", default=900)
             renewed = ctx.personal_store.renew_watch(
                 ctx.owner_id,
                 consumer,
@@ -2171,7 +2589,7 @@ class PackratHttpServer(ThreadingHTTPServer):
     def _handle_refresh(
         self, ctx: _RequestContext, body: Mapping[str, Any]
     ) -> dict[str, Any]:
-        raw_keys = body.get("keys") if "keys" in body else body.get("items")
+        raw_keys = body.get("keys")
         if not isinstance(raw_keys, list) or not raw_keys:
             raise _ApiError(
                 400, "invalid_request", "refresh requires a non-empty keys list."
@@ -2206,6 +2624,9 @@ class PackratHttpServer(ThreadingHTTPServer):
         cursor = since
         deadline = time.monotonic() + wait_s
         while True:
+            # Read the epoch before querying so a commit landing between the
+            # query and the wait wakes us instead of being slept through.
+            seen_epoch = self.notifier.epoch
             next_seq, truncated, rows = ctx.personal_store.changes_since_for_caller(
                 cursor,
                 viewer_login=ctx.viewer_login,
@@ -2219,7 +2640,7 @@ class PackratHttpServer(ThreadingHTTPServer):
                     "truncated": truncated,
                     "changes": [{**asdict(r), "fields": list(r.fields)} for r in rows],
                 }
-            self.notifier.wait_until(deadline)
+            self.notifier.wait_until(deadline, since_epoch=seen_epoch)
 
     def _handle_reader_batch(
         self, ctx: _RequestContext, body: Mapping[str, Any]
@@ -2227,14 +2648,19 @@ class PackratHttpServer(ThreadingHTTPServer):
         ops = body["ops"] if isinstance(body.get("ops"), Mapping) else body
         if not isinstance(ops, Mapping):
             raise _ApiError(400, "invalid_request", "ops must be a JSON object.")
-        return execute_reader_batch(
-            ctx.read_store,
-            ops,
-            personal_store=ctx.personal_store,
-            owner_id=ctx.owner_id,
-            viewer_login=ctx.viewer_login,
-            now=ctx.now,
-        )
+        try:
+            return execute_reader_batch(
+                ctx.read_store,
+                ops,
+                personal_store=ctx.personal_store,
+                owner_id=ctx.owner_id,
+                viewer_login=ctx.viewer_login,
+                now=ctx.now,
+            )
+        except ValueError as exc:
+            if str(exc).startswith("unknown reader ops:"):
+                raise _ApiError(400, "unknown_op", str(exc)) from exc
+            raise
 
     # ----- Per-repo locked snapshot export ---------------------------------------
 
@@ -2245,6 +2671,40 @@ class PackratHttpServer(ThreadingHTTPServer):
                 lock = threading.Lock()
                 self._export_locks[slug_lower] = lock
             return lock
+
+    def _build_export(
+        self,
+        ctx: _RequestContext,
+        full_name: str,
+        snap_path: Path,
+        meta_path: Path,
+        wm_list: list[Any],
+    ) -> str:
+        """Builds one snapshot at a time server-wide, refusing above disk high water."""
+        _, used_pct = self._disk_stats_fn(self.db_path)
+        if used_pct >= self.server_config.disk_high_water_pct:
+            raise _ApiError(
+                503,
+                "disk_high_water",
+                f"Server disk usage ({used_pct}%) exceeds high-water threshold "
+                f"({self.server_config.disk_high_water_pct}%); export not built.",
+                retryable=False,
+            )
+        if not self._export_build_sem.acquire(timeout=EXPORT_BUILD_WAIT_S):
+            raise _ApiError(
+                503,
+                "export_busy",
+                "Another export snapshot is being built; retry shortly.",
+                retryable=True,
+            )
+        try:
+            summary, etag = ctx.read_store.export_single_repo_snapshot(
+                full_name, snap_path, now=ctx.now
+            )
+        finally:
+            self._export_build_sem.release()
+        _write_export_meta(meta_path, ctx.now, wm_list, etag, summary.dest_bytes)
+        return etag
 
     def _open_or_build_export(
         self, ctx: _RequestContext, owner: str, name: str
@@ -2293,11 +2753,8 @@ class PackratHttpServer(ThreadingHTTPServer):
                 snap_path, meta_path, wm_list, ctx.now, self.export_cache_ttl_s
             )
             if cached_etag is None:
-                summary, cached_etag = ctx.read_store.export_single_repo_snapshot(
-                    fresh.full_name, snap_path, now=ctx.now
-                )
-                _write_export_meta(
-                    meta_path, ctx.now, wm_list, cached_etag, summary.dest_bytes
+                cached_etag = self._build_export(
+                    ctx, fresh.full_name, snap_path, meta_path, wm_list
                 )
             handle = snap_path.open("rb")
             size = os.fstat(handle.fileno()).st_size
@@ -2346,9 +2803,7 @@ def _parse_search_body(
     mode = str(body.get("mode") or "hybrid").strip()
     if mode not in VALID_SEARCH_MODES:
         raise _ApiError(400, "invalid_request", f"Unsupported search mode {mode!r}.")
-    limit = min(
-        MAX_SEARCH_LIMIT, _positive_int_field(body, "limit", "limit", default=15)
-    )
+    limit = min(MAX_SEARCH_LIMIT, _positive_int_field(body, "limit", default=15))
     repo_filter = str(body.get("repo") or "").strip() or None
     path_prefix = str(body.get("path_prefix") or body.get("path") or "").strip() or None
     state = str(body.get("state") or "").strip() or None
@@ -2361,10 +2816,8 @@ def _parse_search_body(
     return query, mode, limit, filters
 
 
-def _positive_int_field(
-    body: Mapping[str, Any], primary: str, alt: str, *, default: int
-) -> int:
-    raw = body.get(primary, body.get(alt, default))
+def _positive_int_field(body: Mapping[str, Any], primary: str, *, default: int) -> int:
+    raw = body.get(primary, default)
     try:
         val = int(raw)
     except (TypeError, ValueError) as exc:
@@ -2412,7 +2865,8 @@ def _try_reuse_export_cache(
         return None
     if snap_path.stat().st_size != size_bytes or not etag:
         return None
-    if (now - built_at) < ttl_s or freshness == wm_list:
+    # Reuse only while BOTH fresh in time and built from the current watermarks.
+    if (now - built_at) < ttl_s and freshness == wm_list:
         return etag
     return None
 

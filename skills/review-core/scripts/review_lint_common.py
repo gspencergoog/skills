@@ -1654,13 +1654,60 @@ def _odd_backslashes_before(text: str, idx: int) -> bool:
     return count % 2 == 1
 
 
-def _find_closing_ticks(text: str, pos: int, ticks: str) -> tuple[int, int] | None:
-    """Finds the next CommonMark closing backtick run matching `ticks`."""
+def _find_closing_ticks(
+    text: str, pos: int, ticks: str, *, skip_escaped_single: bool = False
+) -> tuple[int, int] | None:
+    """Finds the next closing backtick run matching `ticks`."""
     while (match := _BACKTICK_RUN_RE.search(text, pos)) is not None:
-        if match.group(1) == ticks:
+        if match.group(1) == ticks and not (
+            skip_escaped_single
+            and ticks == "`"
+            and _odd_backslashes_before(text, match.start())
+        ):
             return match.start(), match.end()
         pos = match.end()
     return None
+
+
+def _find_escaped_quoted_code_close(
+    text: str, body_start: int, first_end: int
+) -> tuple[int, int, re.Match[str]] | None:
+    """Finds the first unescaped single-backtick close for a quoted code span.
+
+    Stops at the first unescaped single backtick after `first_end` and accepts
+    it only when the spanned body matches `_QUOTED_CODE_SPAN_RE`, so an
+    unclosed `"`-leading code span never swallows later citations.
+    """
+    found = _find_closing_ticks(text, first_end, "`", skip_escaped_single=True)
+    if found is None:
+        return None
+    cand_start, cand_end = found
+    quoted = _QUOTED_CODE_SPAN_RE.fullmatch(text[body_start:cand_start])
+    if quoted is None:
+        return None
+    return cand_start, cand_end, quoted
+
+
+def _unwrap_code_span_quote(body: str) -> str:
+    """Unwraps one balanced code span covering all of `body`, if present."""
+    match = _BACKTICK_RUN_RE.match(body)
+    if match is None:
+        return body
+    ticks = match.group(1)
+    found = _find_closing_ticks(body, match.end(), ticks)
+    if found is None:
+        return body
+    c_start, c_end = found
+    if c_end != len(body) and ticks == "`" and _odd_backslashes_before(body, c_start):
+        ext = _find_closing_ticks(body, c_end, "`", skip_escaped_single=True)
+        if ext is not None and ext[1] == len(body):
+            c_start, c_end = ext
+    if c_end != len(body):
+        return body
+    inner = body[match.end() : c_start]
+    if len(inner) >= 2 and inner[0] == " " and inner[-1] == " " and inner.strip():
+        inner = inner[1:-1]
+    return inner
 
 
 def _next_unescaped_tick(text: str, pos: int) -> re.Match[str] | None:
@@ -1682,15 +1729,50 @@ def _has_even_unescaped_quotes(body: str) -> bool:
     return count % 2 == 0
 
 
-def _skip_nested_code_span(text: str, pos: int) -> int | None:
+def _first_unescaped_quote_closes(text: str, start: int, end: int) -> bool:
+    """Reports whether the first unescaped `"` in `[start, end)` closes an outer quote."""
+    for idx in range(start, end):
+        if text[idx] == '"' and not _odd_backslashes_before(text, idx):
+            return bool(_CLOSE_STRAIGHT_QUOTE_RE.match(text, idx))
+    return False
+
+
+def _extend_wrapped_code_span(
+    text: str,
+    body_start: int,
+    c_start: int,
+    c_end: int,
+    quote_start: int,
+) -> tuple[int, int]:
+    """Extends a plain-quote-wrapping single-backtick span past `\\`-escaped ticks."""
+    if not _odd_backslashes_before(text, c_start) or _is_closing_straight_quote(
+        text, quote_start, c_end
+    ):
+        return c_start, c_end
+    ext = _find_closing_ticks(text, c_end, "`", skip_escaped_single=True)
+    if ext is None or not _is_closing_straight_quote(text, quote_start, ext[1]):
+        return c_start, c_end
+    if _first_unescaped_quote_closes(text, body_start, ext[0]):
+        return c_start, c_end
+    return ext
+
+
+def _skip_nested_code_span(
+    text: str, pos: int, *, quote_start: int | None = None
+) -> int | None:
     """Returns end index of a balanced code span at `pos`, or None if unclosed."""
     match = _BACKTICK_RUN_RE.match(text, pos)
     if match is None or _odd_backslashes_before(text, pos):
         return None
-    found = _find_closing_ticks(text, match.end(), match.group(1))
+    ticks = match.group(1)
+    found = _find_closing_ticks(text, match.end(), ticks)
     if found is None:
         return None
     c_start, c_end = found
+    if quote_start is not None and pos == quote_start + 1 and ticks == "`":
+        c_start, c_end = _extend_wrapped_code_span(
+            text, match.end(), c_start, c_end, quote_start
+        )
     if _has_even_unescaped_quotes(text[match.end() : c_start]):
         return c_end
     return None
@@ -1712,7 +1794,7 @@ def _find_plain_quote_end(text: str, start: int) -> int | None:
         if ch == "\\":
             pos += 2
         elif ch == "`":
-            pos = _skip_nested_code_span(text, pos) or (pos + 1)
+            pos = _skip_nested_code_span(text, pos, quote_start=start) or (pos + 1)
         elif ch == '"':
             return pos + 1 if _is_closing_straight_quote(text, start, pos) else None
         else:
@@ -1730,7 +1812,8 @@ def _consume_plain_quote(
     end = _find_plain_quote_end(text, match.start())
     if end is None:
         return match.end()
-    quotes.append(_Quote(match.start(), end, text[match.start() + 1 : end - 1]))
+    body = _unwrap_code_span_quote(text[match.start() + 1 : end - 1])
+    quotes.append(_Quote(match.start(), end, body))
     view[match.start() : end] = " " * (end - match.start())
     return end
 
@@ -1742,16 +1825,27 @@ def _consume_code_span(
     view: list[str],
 ) -> int:
     """Consumes one CommonMark code span starting at `match` and returns next cursor."""
-    found = _find_closing_ticks(text, match.end(), match.group(1))
+    ticks = match.group(1)
+    found = _find_closing_ticks(text, match.end(), ticks)
     if found is None:
         return match.end()
     c_start, c_end = found
-    quoted = _QUOTED_CODE_SPAN_RE.fullmatch(text[match.end() : c_start])
+    body = text[match.end() : c_start]
+    quoted = _QUOTED_CODE_SPAN_RE.fullmatch(body)
+    if (
+        quoted is None
+        and ticks == "`"
+        and body.lstrip().startswith('"')
+        and _odd_backslashes_before(text, c_start)
+    ):
+        extended = _find_escaped_quoted_code_close(text, match.end(), c_end)
+        if extended is not None:
+            c_start, c_end, quoted = extended
     if quoted:
         quotes.append(_Quote(match.start(), c_end, quoted.group(1)))
         view[match.start() : c_end] = " " * (c_end - match.start())
     else:
-        tlen = len(match.group(1))
+        tlen = len(ticks)
         view[match.start() : match.start() + tlen] = " " * tlen
         view[c_start:c_end] = " " * tlen
     return c_end

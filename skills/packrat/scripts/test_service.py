@@ -12,7 +12,7 @@ import unittest
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -25,11 +25,15 @@ from service import (
     GIT_POLL_TICK_BUDGET_S,
     MAX_CHECK_LEASES_PER_TICK,
     MAX_REFRESH_ATTEMPTS,
+    MMAP_REBUILD_MIN_INTERVAL_S,
+    PRUNE_INTERVAL_S,
     SCOPED_CHILD_BACKOFF_S,
     SERVICE_VERSION,
     VIEWER_INTERVAL_S,
     PackratService,
+    TickReport,
     format_service_version,
+    reconcile_server_config,
     spawn_niced_child,
 )
 from sync_runtime import SyncLockInfo, acquire_sync_lock
@@ -686,9 +690,14 @@ class TestHousekeepingAndChild(ServiceHarness):
                     spawn=self._spawn,
                     log=self.logs.append,
                 )
-                # Initial tick at T0 warms _last_hot, _last_checks, and housekeeping
+                # Initial tick at T0 warms _last_hot, _last_checks, and housekeeping.
+                # Its own writes change the database after the tick's upgrade and
+                # pending-delete checks, so the heartbeat leaves the cached tokens
+                # alone and the next tick re-checks once before going idle.
                 first = svc.run_once(T0)
                 self.assertFalse(first.upgrade_detected)
+                svc.clock = lambda: T0 + 1
+                svc.run_once(T0 + 1)
 
                 sql_statements: list[str] = []
                 real_store.conn.set_trace_callback(sql_statements.append)
@@ -1629,6 +1638,603 @@ class TestDatabaseCorruptionHandling(ServiceHarness):
                 self.assertEqual(report.db_corrupt_path, db_path)
             finally:
                 real_store.close()
+
+
+class FakePersonal:
+    """Minimal multi-user personal store for scheduler tests."""
+
+    def __init__(self) -> None:
+        self.user_requests: list[tuple[str, str]] = []
+        self.requeued: list[list[tuple[str, str]]] = []
+
+    def take_user_refresh_requests(self) -> list[tuple[str, str]]:
+        taken, self.user_requests = self.user_requests, []
+        return taken
+
+    def requeue_user_refresh_requests(
+        self, pairs: Sequence[tuple[str, str]], now: float | None = None
+    ) -> None:
+        self.requeued.append(list(pairs))
+
+    def active_watches(self, now: float | None = None) -> list[WatchLease]:
+        return []
+
+    def prune_expired_watches(self, now: float | None = None) -> int:
+        return 0
+
+
+class TransportAwareHot:
+    """Hot refresher whose user-token attempt fails with a scripted exception."""
+
+    def __init__(self, user_error: Exception, server_error: Exception | None) -> None:
+        self.user_error = user_error
+        self.server_error = server_error
+        self.transports: list[Any] = []
+
+    def refresh_hot(
+        self,
+        keys: Sequence[str],
+        *,
+        transport: Any | None = None,
+        force_workflow_approvals: bool = False,
+    ) -> list[str]:
+        self.transports.append(transport)
+        error = self.user_error if transport is not None else self.server_error
+        if error is not None:
+            raise error
+        return list(keys)
+
+
+class RecordingLock:
+    """A `threading.Lock` stand-in that counts acquisitions."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.acquired = 0
+
+    def __enter__(self) -> Self:
+        self._lock.acquire()
+        self.acquired += 1
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._lock.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+
+class TestUserTokenFallbackAndSignals(ServiceHarness):
+    """Tests the user-token fallback report and the events poll's personal leases."""
+
+    def _service(self, hot: Any, personal: FakePersonal) -> PackratService:
+        return PackratService(
+            self.store,
+            self.signals,
+            hot,
+            self.viewer,
+            self.mirror,
+            None,
+            clock=lambda: T0,
+            budget=self.budget,
+            sync_lock=self._lock,
+            spawn=self._spawn,
+            log=self.logs.append,
+            personal_store=personal,
+            transport_for_owner=lambda _owner: "user-transport",
+        )
+
+    def test_server_fallback_success_drops_user_token_errors_and_deferrals(
+        self,
+    ) -> None:
+        for user_error in (
+            GhApiError(401, "bad credentials"),
+            BudgetDeferred("graphql", Priority.HOT, "user budget low"),
+        ):
+            with self.subTest(user_error=type(user_error).__name__):
+                self.setUp()
+                personal = FakePersonal()
+                personal.user_requests = [("alice@example.com", "o/r#1")]
+                hot = TransportAwareHot(user_error, None)
+                svc = self._service(hot, personal)
+                report = svc.run_once(T0)
+                self.assertEqual(hot.transports, ["user-transport", None])
+                self.assertEqual(report.errors, [])
+                self.assertEqual(report.deferred, [])
+                self.assertEqual(report.changed, ["o/r#1"])
+                self.assertEqual(personal.requeued, [])
+                # The tick counts as healthy in the heartbeat.
+                self.assertEqual(svc._consecutive_failed_ticks, 0)
+                self.assertEqual(
+                    self.store.heartbeat_records[-1].consecutive_failed_ticks, 0
+                )
+
+    def test_failed_fallback_keeps_both_attempts_and_earlier_entries(self) -> None:
+        personal = FakePersonal()
+        personal.user_requests = [("alice@example.com", "o/r#1")]
+        hot = TransportAwareHot(
+            GhApiError(401, "bad credentials"), GhApiError(502, "bad gateway")
+        )
+        svc = self._service(hot, personal)
+        report = TickReport(at=T0, errors=["earlier: kept"], deferred=["viewer"])
+        ok = svc._refresh_hot(["o/r#1"], T0, report, transport="user-transport")
+        self.assertFalse(ok)
+        self.assertEqual(len(report.errors), 3)
+        self.assertEqual(report.errors[0], "earlier: kept")
+
+        # A later successful fallback removes only its own attempt's entries.
+        hot.server_error = None
+        report = TickReport(at=T0, errors=["earlier: kept"], deferred=["viewer"])
+        self.assertTrue(
+            svc._refresh_hot(["o/r#1"], T0, report, transport="user-transport")
+        )
+        self.assertEqual(report.errors, ["earlier: kept"])
+        self.assertEqual(report.deferred, ["viewer"])
+
+    def test_events_poll_receives_personal_store_when_supported(self) -> None:
+        personal = FakePersonal()
+        seen: list[Any] = []
+
+        class PersonalAwareSignals(FakeSignals):
+            def poll_repo_events(  # type: ignore[override]
+                self, now: float, personal_store: Any | None = None
+            ) -> Dirty:
+                seen.append(personal_store)
+                return Dirty()
+
+        self.signals = PersonalAwareSignals(self.events)
+        self._service(self.hot, personal).run_once(T0)
+        self.assertEqual(seen, [personal])
+
+        # Without a personal store the poller is called with `now` only.
+        seen.clear()
+        self.make().run_once(T0)
+        self.assertEqual(seen, [None])
+
+    def test_events_poll_falls_back_for_one_argument_pollers(self) -> None:
+        report = self._service(self.hot, FakePersonal()).run_once(T0)
+        self.assertTrue(report.signals_polled)
+        self.assertEqual(report.errors, [])
+        self.assertIn("events", self.events)
+
+
+class TestChildEnvAndSeedVisibility(unittest.TestCase):
+    """Tests the child environment and the private-seed gate."""
+
+    def test_spawn_niced_child_strips_edge_hmac_env(self) -> None:
+        from unittest import mock
+
+        secrets = {
+            "PACKRAT_EDGE_HMAC_KEYS_JSON": '{"k1": "secret"}',
+            "PACKRAT_EDGE_HMAC_KEYS_FILE": "/etc/packrat/keys.json",
+            "PACKRAT_TEST_KEEP": "1",
+        }
+        with (
+            mock.patch.dict("os.environ", secrets, clear=False),
+            mock.patch("service.subprocess.Popen") as popen,
+        ):
+            popen.return_value = mock.Mock(pid=4242)
+            spawn_niced_child(["packrat.py", "sync"])
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual(env["PACKRAT_TEST_KEEP"], "1")
+        self.assertFalse([k for k in env if k.startswith("PACKRAT_EDGE_HMAC_")])
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+
+    def test_reconcile_server_config_rejects_private_seeds(self) -> None:
+        from unittest import mock
+
+        from db_store import PackratStore
+        from gh_transport import GhCommandResult
+        from models import SeedRepoSpec, ServerConfig
+
+        cfg = ServerConfig(
+            repos=(
+                SeedRepoSpec(full_name="octo-org/public", git_source="none"),
+                SeedRepoSpec(full_name="octo-org/private", git_source="none"),
+                SeedRepoSpec(full_name="octo-org/unknown", git_source="none"),
+            )
+        )
+        answers = {
+            "repos/octo-org/public": GhCommandResult(0, '{"private": false}', ""),
+            "repos/octo-org/private": GhCommandResult(0, '{"private": true}', ""),
+            "repos/octo-org/unknown": GhCommandResult(1, "", "HTTP 404: Not Found"),
+        }
+        gh_calls: list[str] = []
+
+        def fake_gh(args: Sequence[str], timeout: int = 20) -> GhCommandResult:
+            gh_calls.append(args[1])
+            return answers[args[1]]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PackratStore(Path(tmp) / "repos.sqlite")
+            try:
+                # Default: no visibility lookups, every seed registers.
+                with mock.patch("service.run_gh_command", side_effect=fake_gh):
+                    plain = reconcile_server_config(
+                        store, ServerConfig(repos=cfg.repos[:1])
+                    )
+                self.assertEqual([r.full_name for r in plain], ["octo-org/public"])
+                self.assertEqual(gh_calls, [])
+
+                # forbid_private with the default gh lookup: the registered seed
+                # is not looked up again; private and unverifiable seeds are skipped.
+                logs: list[str] = []
+                with mock.patch("service.run_gh_command", side_effect=fake_gh):
+                    seeded = reconcile_server_config(
+                        store, cfg, forbid_private=True, log=logs.append
+                    )
+                self.assertEqual([r.full_name for r in seeded], ["octo-org/public"])
+                self.assertEqual(
+                    gh_calls, ["repos/octo-org/private", "repos/octo-org/unknown"]
+                )
+                self.assertEqual(
+                    [r.full_name for r in store.list_repos()], ["octo-org/public"]
+                )
+                self.assertEqual(len(logs), 2)
+                self.assertIn("octo-org/private skipped", logs[0])
+
+                # An injected checker replaces the gh lookup.
+                checked: list[tuple[str, str]] = []
+
+                def checker(owner: str, name: str) -> bool:
+                    checked.append((owner, name))
+                    return name == "unknown"
+
+                seeded = reconcile_server_config(
+                    store,
+                    cfg,
+                    forbid_private=True,
+                    public_repo_checker=checker,
+                    log=logs.append,
+                )
+                self.assertEqual(
+                    checked, [("octo-org", "private"), ("octo-org", "unknown")]
+                )
+                self.assertEqual(
+                    sorted(r.full_name for r in store.list_repos()),
+                    ["octo-org/public", "octo-org/unknown"],
+                )
+            finally:
+                store.close()
+
+
+class TestWriteLockAndDbTokens(ServiceHarness):
+    """Tests `repo_write_lock` use and the heartbeat's cached database tokens."""
+
+    def _real_service(self, store: Any, **kwargs: Any) -> PackratService:
+        return PackratService(
+            store,
+            self.signals,
+            self.hot,
+            self.viewer,
+            self.mirror,
+            None,
+            clock=lambda: T0,
+            budget=self.budget,
+            sync_lock=self._lock,
+            spawn=self._spawn,
+            log=self.logs.append,
+            rebuild_mmap_fn=lambda _store: None,
+            **kwargs,
+        )
+
+    def test_write_lock_is_held_for_heartbeat_and_pending_delete_writes(self) -> None:
+        from db_store import PackratStore
+
+        lock = RecordingLock()
+        held: dict[str, list[bool]] = {"heartbeat": [], "remove_repo": [], "git": []}
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PackratStore(Path(tmp) / "repos.sqlite")
+            try:
+                repo = store.register_repo("octo-org", "obsolete", git_source="none")
+                store.mark_repo_pending_delete(repo.repo_id)
+                orig_beat, orig_remove = store.write_heartbeat, store.remove_repo
+
+                def beat(*args: Any, **kwargs: Any) -> None:
+                    held["heartbeat"].append(lock.locked())
+                    orig_beat(*args, **kwargs)
+
+                def remove(full_name: str) -> bool:
+                    held["remove_repo"].append(lock.locked())
+                    return orig_remove(full_name)
+
+                store.write_heartbeat = beat  # type: ignore[method-assign]
+                store.remove_repo = remove  # type: ignore[method-assign]
+                svc = self._real_service(
+                    store,
+                    repo_write_lock=lock,
+                    remove_git_fn=lambda _repo: held["git"].append(lock.locked()),
+                )
+                svc.run_once(T0)
+                self.assertIsNone(
+                    store.get_repo_by_id(repo.repo_id, include_pending_delete=True)
+                )
+            finally:
+                store.close()
+        self.assertEqual(held["heartbeat"], [True])
+        self.assertEqual(held["remove_repo"], [True])
+        # Removing the managed clone can block on a git lock, so it runs unlocked.
+        self.assertEqual(held["git"], [False])
+        self.assertFalse(lock.locked())
+        self.assertGreaterEqual(lock.acquired, 2)
+
+    def test_service_without_write_lock_still_ticks(self) -> None:
+        svc = self.make()
+        self.assertIsNone(svc._repo_write_lock)
+        self.assertEqual(svc.run_once(T0).errors, [])
+
+    def _external_pending_delete(self, db_path: Path, repo_id: int) -> None:
+        """Queues a delete through a second connection, as `DELETE /api/v1/repos` does."""
+        from db_store import PackratStore
+
+        other = PackratStore(db_path)
+        try:
+            other.mark_repo_pending_delete(repo_id)
+        finally:
+            other.close()
+
+    def _steady_service(self, store: Any) -> PackratService:
+        """Returns a service ticked until idle ticks skip the pending-delete query."""
+        svc = self._real_service(store, remove_git_fn=lambda _repo: None)
+        for offset in (0, 5, 10):
+            svc.run_once(T0 + offset)
+        self.assertEqual(svc._pending_delete_checked_token, svc._last_db_token)
+        return svc
+
+    def test_pending_delete_written_mid_tick_is_drained_on_the_next_tick(self) -> None:
+        from db_store import PackratStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "repos.sqlite"
+            store = PackratStore(db_path)
+            try:
+                repo = store.register_repo("octo-org", "obsolete", git_source="none")
+                svc = self._steady_service(store)
+                orig_watches = store.active_watches
+                inject = [True]
+
+                def watches_after_delete(now: float | None = None) -> list[WatchLease]:
+                    # Runs after this tick's pending-delete check.
+                    if inject.pop() if inject else False:
+                        self._external_pending_delete(db_path, repo.repo_id)
+                    return orig_watches(now)
+
+                store.active_watches = watches_after_delete  # type: ignore[method-assign]
+                svc.run_once(T0 + 15)
+                self.assertIsNotNone(
+                    store.get_repo_by_id(repo.repo_id, include_pending_delete=True)
+                )
+                svc.run_once(T0 + 20)
+                self.assertIsNone(
+                    store.get_repo_by_id(repo.repo_id, include_pending_delete=True)
+                )
+            finally:
+                store.close()
+
+    def test_heartbeat_keeps_tokens_when_database_changed_since_last_check(
+        self,
+    ) -> None:
+        from db_store import PackratStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "repos.sqlite"
+            store = PackratStore(db_path)
+            try:
+                repo = store.register_repo("octo-org", "obsolete", git_source="none")
+                svc = self._steady_service(store)
+                checked_before = svc._pending_delete_checked_token
+                # A write lands after the tick's checks, right before the heartbeat.
+                self._external_pending_delete(db_path, repo.repo_id)
+                svc._write_store_heartbeat(T0 + 15)
+                self.assertEqual(svc._last_db_token, checked_before)
+                self.assertEqual(svc._pending_delete_checked_token, checked_before)
+
+                svc.run_once(T0 + 20)
+                self.assertIsNone(
+                    store.get_repo_by_id(repo.repo_id, include_pending_delete=True)
+                )
+            finally:
+                store.close()
+
+
+class WatermarkStore(FakeStore):
+    """`FakeStore` with a vector cache watermark that mirror runs can move."""
+
+    def __init__(self, log: list[str]) -> None:
+        super().__init__(log)
+        self.watermark = ["0", 0]
+
+    def vector_cache_watermark(self) -> list[Any]:
+        return list(self.watermark)
+
+
+class TestVectorCacheRebuilds(ServiceHarness):
+    """Tests the startup and post-mirror vector cache rebuild triggers."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.store = WatermarkStore(self.events)
+        self.rebuilt: list[Any] = []
+        self.writes_embeddings = True
+        harness = self
+
+        class EmbeddingMirror(FakeMirror):
+            def sync_mirror(self, repo_ids: Collection[int]) -> None:
+                super().sync_mirror(repo_ids)
+                if harness.writes_embeddings:
+                    harness.store.watermark[1] += 1
+
+        self.mirror = EmbeddingMirror()
+
+    def _service(self) -> PackratService:
+        return PackratService(
+            self.store,
+            self.signals,
+            self.hot,
+            self.viewer,
+            self.mirror,
+            None,
+            clock=lambda: T0,
+            budget=self.budget,
+            sync_lock=self._lock,
+            spawn=self._spawn,
+            log=self.logs.append,
+            rebuild_mmap_fn=self.rebuilt.append,
+        )
+
+    def test_run_rebuilds_cache_once_at_startup_when_a_mirror_exists(self) -> None:
+        stop = threading.Event()
+        stop.set()  # run() beats, rebuilds, and returns without ticking
+        self._service().run(stop)
+        self.assertEqual(self.rebuilt, [self.store])
+
+        self.rebuilt.clear()
+        self.store.mirror_repos = []
+        self._service().run(stop)
+        self.assertEqual(self.rebuilt, [])
+
+    def test_run_skips_startup_rebuild_when_an_upgrade_is_pending(self) -> None:
+        svc = self._service()
+        self.store.schema_version += 1
+        stop = threading.Event()
+        stop.set()
+        svc.run(stop)
+        self.assertEqual(self.rebuilt, [])
+
+    def test_mirror_run_that_writes_embeddings_rebuilds_the_cache(self) -> None:
+        svc = self._service()
+        self.signals.events.append(Dirty(mirror_repos={1}))
+        report = svc.run_once(T0)
+        self.assertTrue(report.mirror_ran)
+        self.assertEqual(self.rebuilt, [self.store])
+
+    def test_mirror_run_without_new_embeddings_does_not_rebuild(self) -> None:
+        self.writes_embeddings = False
+        svc = self._service()
+        self.signals.events.append(Dirty(mirror_repos={1}))
+        self.assertTrue(svc.run_once(T0).mirror_ran)
+        self.assertEqual(self.rebuilt, [])
+
+    def test_rebuilds_after_mirror_runs_are_rate_limited(self) -> None:
+        svc = self._service()
+        self.signals.events.append(Dirty(mirror_repos={1}))
+        svc.run_once(T0)
+        self.assertEqual(len(self.rebuilt), 1)
+
+        # A second mirror run inside the window marks the cache stale only.
+        self.signals.events.append(Dirty(mirror_repos={1}))
+        second = svc.run_once(T0 + 120)
+        self.assertTrue(second.mirror_ran)
+        self.assertEqual(len(self.rebuilt), 1)
+        svc.run_once(T0 + MMAP_REBUILD_MIN_INTERVAL_S - 1)
+        self.assertEqual(len(self.rebuilt), 1)
+
+        # The first tick past the window rebuilds once, with no mirror run needed.
+        later = svc.run_once(T0 + MMAP_REBUILD_MIN_INTERVAL_S)
+        self.assertFalse(later.mirror_ran)
+        self.assertEqual(len(self.rebuilt), 2)
+        svc.run_once(T0 + MMAP_REBUILD_MIN_INTERVAL_S + 5)
+        self.assertEqual(len(self.rebuilt), 2)
+
+    def test_failed_mirror_run_that_wrote_embeddings_still_rebuilds(self) -> None:
+        harness = self
+
+        class FailingMirror(FakeMirror):
+            def sync_mirror(self, repo_ids: Collection[int]) -> None:
+                harness.store.watermark[1] += 1
+                raise GhApiError(502, "bad gateway")
+
+        self.mirror = FailingMirror()
+        svc = self._service()
+        self.signals.events.append(Dirty(mirror_repos={1}))
+        report = svc.run_once(T0)
+        self.assertFalse(report.mirror_ran)
+        self.assertEqual(self.rebuilt, [self.store])
+
+
+class TestPersonalSlugReconcile(ServiceHarness):
+    """Tests the hourly `personal.sqlite` repository name reconcile."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        from db_store import PackratStore
+        from personal_store import PersonalStore
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        # No `personal_store` on the store: renames and removes made this way
+        # (as by a `packrat repo` command on the host) never reach personal.sqlite.
+        self.real_store = PackratStore(root / "repos.sqlite")
+        self.addCleanup(self.real_store.close)
+        self.personal = PersonalStore(root / "personal.sqlite")
+        self.addCleanup(self.personal.close)
+        self.lock = RecordingLock()
+        self.svc = PackratService(
+            self.real_store,
+            self.signals,
+            self.hot,
+            self.viewer,
+            self.mirror,
+            None,
+            clock=lambda: T0,
+            budget=self.budget,
+            sync_lock=self._lock,
+            spawn=self._spawn,
+            log=self.logs.append,
+            personal_store=self.personal,
+            rebuild_mmap_fn=lambda _store: None,
+            repo_write_lock=self.lock,
+        )
+
+    def _watch(self, key: str) -> None:
+        self.personal.add_watch(
+            "alice@example.com", "monitor", "c1", [key], 120, 86_400 * 7, now=T0
+        )
+
+    def _watched_keys(self, now: float) -> list[str]:
+        return sorted(lease.item_key for lease in self.personal.active_watches(now))
+
+    def test_renamed_repository_rows_follow_the_alias(self) -> None:
+        self.real_store.register_repo("octo-org", "old-name", git_source="none")
+        self._watch("octo-org/old-name#1")
+        first = self.svc.run_once(T0)  # hourly housekeeping runs the first pass
+        self.assertTrue(first.pruned)
+        self.assertEqual(self._watched_keys(T0), ["octo-org/old-name#1"])
+
+        self.real_store.rename_repo("octo-org/old-name", "octo-org/new-name")
+        self.assertFalse(self.svc.run_once(T0 + 60).pruned)
+        self.assertEqual(self._watched_keys(T0 + 60), ["octo-org/old-name#1"])
+
+        acquired = self.lock.acquired
+        later = T0 + PRUNE_INTERVAL_S
+        self.assertTrue(self.svc.run_once(later).pruned)
+        self.assertEqual(self._watched_keys(later), ["octo-org/new-name#1"])
+        self.assertGreater(self.lock.acquired, acquired)
+        self.assertTrue(any("renamed to octo-org/new-name" in m for m in self.logs))
+
+    def test_removed_repository_rows_are_deleted_only_when_seen_before(self) -> None:
+        self.real_store.register_repo("octo-org", "gone", git_source="none")
+        self._watch("octo-org/gone#2")
+        # Never registered while this service ran, as after repos.sqlite is
+        # restored from a snapshot that lacks an `items` repository.
+        self._watch("ghost/unseen#3")
+        self.svc._reconcile_personal_slugs(T0)
+        self.assertEqual(self._watched_keys(T0), ["ghost/unseen#3", "octo-org/gone#2"])
+
+        self.real_store.remove_repo("octo-org/gone")
+        self.svc._reconcile_personal_slugs(T0 + 60)
+        self.assertEqual(self._watched_keys(T0 + 60), ["ghost/unseen#3"])
+        self.assertTrue(any("octo-org/gone deleted" in m for m in self.logs))
+
+        # Later passes keep leaving the unseen name alone.
+        self.svc._reconcile_personal_slugs(T0 + 120)
+        self.assertEqual(self._watched_keys(T0 + 120), ["ghost/unseen#3"])
+
+    def test_reconcile_is_a_no_op_without_a_personal_store(self) -> None:
+        svc = self.make()
+        svc._reconcile_personal_slugs(T0)
+        self.assertTrue(svc.run_once(T0).pruned)
 
 
 if __name__ == "__main__":

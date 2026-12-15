@@ -107,7 +107,7 @@ Destination matching resolves `full_name` and `repo_aliases` case-insensitively 
 | Personal, viewer, & runtime tables | `notifications`, `viewer_sets`, `watches`, `refresh_requests`, `changes`, `api_calls`, `service_heartbeat` | Never copied from the source; destination rows stay intact. |
 | `service_state` & reader handoff | `signals_events:<id>`, `events_last_id:<id>`, `refetch_open_prs:<id>`, `gap_cursor:<id>:*`, `gap_floor:<id>:*`, `vector_cache_seq`, `refresh_requests`, `changes` | Per-repository sync keys for `<dest_id>` are replaced from `<src_id>`, while machine-local (`git_poll:<id>`) and global keys (`viewer_login`, `notifications_last_modified`, `viewer_set:*`, `node_id:*`) stay untouched and `vector_cache_seq` increments so `vectors.*.mmap` caches rebuild on the next `packrat search`. On `promoted` and `replaced` repositories, `import` queues `refresh_requests` for leased items and non-issue `viewer_sets` entries, and appends `changes` rows (`kind = 'pr'`, `fields = ["pr", "checks", "reviews", "threads"]`) for matching pull requests. |
 
-Sources at schema versions `11` through `15` copy via `PRAGMA table_info` column intersection; schemas below `11` or above `15` exit `2`. Schema v11 sources missing `indexed_files` or `commits_backfill_*` columns default cleanly without schema errors. Pre-v12 sources run repo-scoped Migration 12 fixups before `COMMIT`: UTC `Z` commit timestamps, `review_threads.participants_json` backfill, and stale `check_runs` cleanup. Pre-v14 sources also run repo-scoped Migration 14 fixups. They backfill `code_symbols.qualified_name`, mark `doc_section` and documented `code_symbol` chunks `is_untrusted = 1`, and clear `repos.parser_fingerprint`.
+Sources at schema versions `11` through `18` copy via `PRAGMA table_info` column intersection; schemas below `11` or above `18` exit `2`. Schema v11 sources missing `indexed_files` or `commits_backfill_*` columns default cleanly without schema errors. Pre-v12 sources run repo-scoped Migration 12 fixups before `COMMIT`: UTC `Z` commit timestamps, `review_threads.participants_json` backfill, and stale `check_runs` cleanup. Pre-v14 sources also run repo-scoped Migration 14 fixups. They backfill `code_symbols.qualified_name`, mark `doc_section` and documented `code_symbol` chunks `is_untrusted = 1`, and clear `repos.parser_fingerprint`. Schema v18 adds the covering `idx_chunks_repo_chunk` index on `chunks(repo_id, chunk_id)` for per-repository counts.
 
 ## DuckDB v2.0 Views and Macros (`~/.local/share/packrat/init.sql`)
 
@@ -579,7 +579,7 @@ packrat export /tmp/widgets.sqlite --repo octo-org/widgets --remote --force
 packrat import /tmp/widgets.sqlite
 ```
 
-Multi-user servers store per-caller state in a separate `personal.sqlite` file (`repos.sqlite` stays at schema v15):
+Multi-user servers store per-caller state in a separate `personal.sqlite` file alongside `repos.sqlite`:
 
 | Personal Table | Primary Key | Columns |
 | :--- | :--- | :--- |

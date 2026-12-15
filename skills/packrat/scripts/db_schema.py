@@ -243,6 +243,7 @@ CREATE TABLE IF NOT EXISTS chunks (
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_repo_kind ON chunks(repo_id, source_kind);
 CREATE INDEX IF NOT EXISTS idx_chunks_repo_file ON chunks(repo_id, file_path);
+CREATE INDEX IF NOT EXISTS idx_chunks_repo_chunk ON chunks(repo_id, chunk_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_sha ON chunks(content_sha256);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(

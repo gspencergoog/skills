@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import heapq
 import json
 import os
 import re
+import secrets
 import sys
-from collections.abc import Iterable, Sequence
+import time
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -31,6 +35,7 @@ RRF_K_DEFAULT = 60
 _MMAP_BLOCK_ROWS = 8192
 _UV_SITE_CACHE_FILE = "uv_site_packages.json"
 _MMAP_META_FILE = "vectors.meta.json"
+_MMAP_LOCK_FILE = "vectors.lock"
 _MMAP_U8_FILE = "vectors.u8.mmap"
 _MMAP_SCALES_FILE = "vectors.scales.f32.mmap"
 _MMAP_ROWIDS_FILE = "vectors.rowids.i64.mmap"
@@ -174,28 +179,89 @@ def _mmap_paths(cache_dir: Path) -> tuple[Path, Path, Path, Path]:
     )
 
 
+@contextlib.contextmanager
+def _vector_mmap_lock(cache_dir: Path) -> Iterator[None]:
+    """Acquires an exclusive advisory flock on `vectors.lock` inside `cache_dir`."""
+    lock_path = cache_dir / _MMAP_LOCK_FILE
+    with open(lock_path, "a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _resolve_meta_mmap_path(
+    cache_dir: Path, meta: dict[str, Any], key: str, default_name: str
+) -> Path | None:
+    """Resolves a validated sidecar filename from metadata, defaulting to legacy names."""
+    raw = meta.get(key)
+    name = default_name if raw is None else str(raw)
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        return None
+    return cache_dir / name
+
+
+def _read_meta_mmap_filenames(meta_path: Path) -> set[str]:
+    """Returns sidecar filenames referenced by `vectors.meta.json`, or an empty set."""
+    if not meta_path.exists():
+        return set()
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(meta, dict):
+        return set()
+    return {
+        str(meta.get(key) or default)
+        for key, default in (
+            ("u8_file", _MMAP_U8_FILE),
+            ("scales_file", _MMAP_SCALES_FILE),
+            ("rowids_file", _MMAP_ROWIDS_FILE),
+        )
+    }
+
+
+def _mmap_files_complete(
+    u8_path: Path | None,
+    scales_path: Path | None,
+    rowids_path: Path | None,
+    count: int,
+) -> bool:
+    """Returns True when all three sidecar files exist and match expected byte sizes."""
+    if count < 0 or u8_path is None or scales_path is None or rowids_path is None:
+        return False
+    if not (u8_path.exists() and scales_path.exists() and rowids_path.exists()):
+        return False
+    return (
+        u8_path.stat().st_size == count * EMBEDDING_DIM
+        and scales_path.stat().st_size == count * 4
+        and rowids_path.stat().st_size == count * 8
+    )
+
+
 def _try_load_existing_mmap(
-    cache_dir: Path, watermark: list[Any]
+    cache_dir: Path, watermark: list[Any] | None
 ) -> dict[str, Any] | None:
-    """Returns mmap cache metadata if all sidecar files exist and match watermark."""
-    meta_path, u8_path, scales_path, rowids_path = _mmap_paths(cache_dir)
-    if not (
-        meta_path.exists()
-        and u8_path.exists()
-        and scales_path.exists()
-        and rowids_path.exists()
-    ):
+    """Returns mmap cache metadata if all sidecar files exist and match watermark (or any complete cache when None)."""
+    meta_path = cache_dir / _MMAP_META_FILE
+    if not meta_path.exists():
         return None
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict):
+            return None
+        if watermark is not None and meta.get("watermark") != watermark:
+            return None
         count = int(meta.get("count", -1))
-        if (
-            meta.get("watermark") != watermark
-            or count < 0
-            or u8_path.stat().st_size != count * EMBEDDING_DIM
-            or scales_path.stat().st_size != count * 4
-            or rowids_path.stat().st_size != count * 8
-        ):
+        u8_path = _resolve_meta_mmap_path(cache_dir, meta, "u8_file", _MMAP_U8_FILE)
+        scales_path = _resolve_meta_mmap_path(
+            cache_dir, meta, "scales_file", _MMAP_SCALES_FILE
+        )
+        rowids_path = _resolve_meta_mmap_path(
+            cache_dir, meta, "rowids_file", _MMAP_ROWIDS_FILE
+        )
+        if not _mmap_files_complete(u8_path, scales_path, rowids_path, count):
             return None
         return {
             "count": count,
@@ -208,49 +274,130 @@ def _try_load_existing_mmap(
         return None
 
 
-def _write_vector_mmap_files(
-    cache_dir: Path,
-    rows: list[Any],
-    watermark: list[Any],
-    uniform_model: str | None,
-) -> dict[str, Any] | None:
-    """Writes sidecar np.memmap files atomically and returns cache metadata."""
+def _prune_mmap_generations(cache_dir: Path, keep_names: set[str]) -> None:
+    """Deletes older vector `.mmap` files not present in `keep_names`."""
+    for path in cache_dir.glob("vectors.*.mmap"):
+        if path.name not in keep_names:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _flush_mmap_block(
+    u8_f: Any,
+    scales_f: Any,
+    rowids_f: Any,
+    block: list[tuple[int, float, bytes, str]],
+    models: set[str],
+) -> None:
+    """Writes one block of embedding rows to the open mmap temp files."""
     import numpy as np
 
-    meta_path, u8_path, scales_path, rowids_path = _mmap_paths(cache_dir)
-    n_rows = len(rows)
-    pid = os.getpid()
-    u8_tmp = cache_dir / f"{_MMAP_U8_FILE}.tmp.{pid}"
-    scales_tmp = cache_dir / f"{_MMAP_SCALES_FILE}.tmp.{pid}"
-    rowids_tmp = cache_dir / f"{_MMAP_ROWIDS_FILE}.tmp.{pid}"
-    meta_tmp = cache_dir / f"{_MMAP_META_FILE}.tmp.{pid}"
-    try:
-        u8_arr = np.frombuffer(
-            b"".join(bytes(r[2]) for r in rows), dtype=np.uint8
-        ).reshape(n_rows, EMBEDDING_DIM)
-        scales_arr = np.array([float(r[1]) for r in rows], dtype=np.float32)
-        rowids_arr = np.array([int(r[0]) for r in rows], dtype=np.int64)
+    raw_u8 = b"".join(bytes(r[2]) for r in block)
+    u8_arr = np.frombuffer(raw_u8, dtype=np.uint8).reshape(len(block), EMBEDDING_DIM)
+    scales_arr = np.array([float(r[1]) for r in block], dtype=np.float32)
+    rowids_arr = np.array([int(r[0]) for r in block], dtype=np.int64)
+    u8_f.write(u8_arr.tobytes())
+    scales_f.write(scales_arr.tobytes())
+    rowids_f.write(rowids_arr.tobytes())
+    for row in block:
+        if row[3]:
+            models.add(str(row[3]))
 
-        u8_tmp.write_bytes(u8_arr.tobytes())
-        scales_tmp.write_bytes(scales_arr.tobytes())
-        rowids_tmp.write_bytes(rowids_arr.tobytes())
+
+def _stream_embeddings_to_tmp(
+    rows_iter: Iterable[tuple[int, float, bytes, str]],
+    u8_tmp: Path,
+    scales_tmp: Path,
+    rowids_tmp: Path,
+) -> tuple[int, str | None]:
+    """Streams embedding rows in `_MMAP_BLOCK_ROWS` blocks into temp mmap files."""
+    n_rows = 0
+    models: set[str] = set()
+    block: list[tuple[int, float, bytes, str]] = []
+    with (
+        open(u8_tmp, "wb") as u8_f,
+        open(scales_tmp, "wb") as scales_f,
+        open(rowids_tmp, "wb") as rowids_f,
+    ):
+        for row in rows_iter:
+            block.append(row)
+            if len(block) >= _MMAP_BLOCK_ROWS:
+                _flush_mmap_block(u8_f, scales_f, rowids_f, block, models)
+                n_rows += len(block)
+                block.clear()
+        if block:
+            _flush_mmap_block(u8_f, scales_f, rowids_f, block, models)
+            n_rows += len(block)
+    uniform_model = next(iter(models)) if len(models) == 1 else None
+    return n_rows, uniform_model
+
+
+def _write_vector_mmap_files(
+    cache_dir: Path,
+    rows_iter: Iterable[tuple[int, float, bytes, str]],
+    watermark: list[Any],
+    *,
+    prev_files: set[str] | None = None,
+) -> dict[str, Any] | None:
+    """Streams generation-stamped sidecar `.mmap` files atomically and prunes older generations."""
+    meta_path, legacy_u8, legacy_scales, legacy_rowids = _mmap_paths(cache_dir)
+    gen = f"{int(time.time() * 1000)}_{os.getpid()}_{secrets.token_hex(4)}"
+    u8_name = f"vectors.{gen}.u8.mmap"
+    scales_name = f"vectors.{gen}.scales.f32.mmap"
+    rowids_name = f"vectors.{gen}.rowids.i64.mmap"
+    u8_path = cache_dir / u8_name
+    scales_path = cache_dir / scales_name
+    rowids_path = cache_dir / rowids_name
+    u8_tmp = cache_dir / f"{u8_name}.tmp"
+    scales_tmp = cache_dir / f"{scales_name}.tmp"
+    rowids_tmp = cache_dir / f"{rowids_name}.tmp"
+    meta_tmp = cache_dir / f"{_MMAP_META_FILE}.tmp.{gen}"
+    prior_keep = (
+        prev_files if prev_files is not None else _read_meta_mmap_filenames(meta_path)
+    )
+    published_meta = False
+    try:
+        n_rows, uniform_model = _stream_embeddings_to_tmp(
+            rows_iter, u8_tmp, scales_tmp, rowids_tmp
+        )
+        if n_rows == 0:
+            meta_path.unlink(missing_ok=True)
+            _prune_mmap_generations(cache_dir, set())
+            return {
+                "count": 0,
+                "uniform_model_id": None,
+                "u8_path": legacy_u8,
+                "scales_path": legacy_scales,
+                "rowids_path": legacy_rowids,
+            }
         meta_payload = {
             "watermark": watermark,
             "count": n_rows,
             "uniform_model_id": uniform_model,
+            "generation": gen,
+            "u8_file": u8_name,
+            "scales_file": scales_name,
+            "rowids_file": rowids_name,
         }
         meta_tmp.write_text(json.dumps(meta_payload), encoding="utf-8")
-
-        meta_path.unlink(missing_ok=True)
         os.replace(u8_tmp, u8_path)
         os.replace(scales_tmp, scales_path)
         os.replace(rowids_tmp, rowids_path)
         os.replace(meta_tmp, meta_path)
-    except OSError:
-        meta_path.unlink(missing_ok=True)
+        published_meta = True
+    except (OSError, ValueError):
+        return None
+    finally:
         for tmp in (u8_tmp, scales_tmp, rowids_tmp, meta_tmp):
             tmp.unlink(missing_ok=True)
-        return None
+        if not published_meta:
+            for gen_path in (u8_path, scales_path, rowids_path):
+                gen_path.unlink(missing_ok=True)
+    _prune_mmap_generations(
+        cache_dir, {u8_name, scales_name, rowids_name} | prior_keep
+    )
     return {
         "count": n_rows,
         "uniform_model_id": uniform_model,
@@ -273,24 +420,25 @@ def _ensure_vector_mmap_cache(
 
     watermark = _query_mmap_watermark(store)
     existing = _try_load_existing_mmap(resolved_dir, watermark)
-    if existing is not None or not allow_rebuild:
+    if existing is not None:
         return existing
+    if not allow_rebuild:
+        return _try_load_existing_mmap(resolved_dir, None)
 
-    rows = store.read_all_embeddings_for_mmap()
-    models = {str(r[3]) for r in rows if r[3]}
-    uniform_model = next(iter(models)) if len(models) == 1 else None
-    meta_path, u8_path, scales_path, rowids_path = _mmap_paths(resolved_dir)
-    if not rows:
-        for path in (meta_path, u8_path, scales_path, rowids_path):
-            path.unlink(missing_ok=True)
-        return {
-            "count": 0,
-            "uniform_model_id": uniform_model,
-            "u8_path": u8_path,
-            "scales_path": scales_path,
-            "rowids_path": rowids_path,
-        }
-    return _write_vector_mmap_files(resolved_dir, rows, watermark, uniform_model)
+    try:
+        with _vector_mmap_lock(resolved_dir):
+            existing = _try_load_existing_mmap(resolved_dir, watermark)
+            if existing is not None:
+                return existing
+            prev_files = _read_meta_mmap_filenames(resolved_dir / _MMAP_META_FILE)
+            return _write_vector_mmap_files(
+                resolved_dir,
+                store.iter_embeddings_for_mmap(),
+                watermark,
+                prev_files=prev_files,
+            )
+    except OSError:
+        return None
 
 
 def rebuild_vector_mmap_cache(
@@ -403,12 +551,19 @@ def _map_winning_rowids_to_chunks(
     store: PackratStore,
     winning_pairs: list[tuple[int, float]],
     limit: int,
+    *,
+    excluded_repo_ids: Collection[int] = (),
 ) -> list[tuple[str, int, float]]:
     """Resolves chunk_ids for `winning_pairs` and returns ranked (chunk_id, rank, score) tuples."""
     if not winning_pairs:
         return []
     winning_rowids = [rid for rid, _ in winning_pairs]
-    rowid_to_cid = store.get_embedding_chunk_ids_by_rowids(winning_rowids)
+    if excluded_repo_ids:
+        rowid_to_cid = store.get_embedding_chunk_ids_by_rowids(
+            winning_rowids, excluded_repo_ids=excluded_repo_ids
+        )
+    else:
+        rowid_to_cid = store.get_embedding_chunk_ids_by_rowids(winning_rowids)
     scored_hits = [
         (score_val, rowid_to_cid[rid])
         for rid, score_val in winning_pairs
@@ -416,6 +571,35 @@ def _map_winning_rowids_to_chunks(
     ]
     scored_hits.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return [(cid, rank + 1, sim) for rank, (sim, cid) in enumerate(scored_hits[:limit])]
+
+
+def _search_pending_delete_overfetch(
+    store: PackratStore,
+    u8_mmap: Any,
+    scales_mmap: Any,
+    rowids_mmap: Any,
+    q_f32: Any,
+    filters: SearchFilters,
+    limit: int,
+    model_id: str | None,
+    pending_ids: set[int],
+) -> list[tuple[str, int, float]]:
+    """Scores full mmap and post-filters `pending_ids`, falling back only when `< limit` survive."""
+    scores, target_rowids = _score_mmap_rows(
+        u8_mmap, scales_mmap, rowids_mmap, q_f32, None
+    )
+    fetch_k = min(len(scores), max(limit * 8, 400))
+    winning_pairs = _top_k_rowid_pairs(scores, target_rowids, fetch_k)
+    hits = _map_winning_rowids_to_chunks(
+        store, winning_pairs, limit, excluded_repo_ids=pending_ids
+    )
+    if len(hits) >= limit or fetch_k >= len(scores):
+        return hits
+    idx = _resolve_filtered_mmap_indices(store, rowids_mmap, filters, model_id)
+    if len(idx) == 0:
+        return []
+    fallback_pairs = _top_k_rowid_pairs(scores[idx], rowids_mmap[idx], limit)
+    return _map_winning_rowids_to_chunks(store, fallback_pairs, limit)
 
 
 def _search_vector_numpy(
@@ -459,12 +643,24 @@ def _search_vector_numpy(
             or filters.state
             or filters.as_of
         )
-        has_pending_delete = bool(store.pending_delete_repo_ids())
+        pending_ids = store.pending_delete_repo_ids()
         needs_model_filter = bool(
             model_id and model_id != cache.get("uniform_model_id")
         )
+        if not has_filters and not needs_model_filter and pending_ids:
+            return _search_pending_delete_overfetch(
+                store,
+                u8_mmap,
+                scales_mmap,
+                rowids_mmap,
+                q_f32,
+                filters,
+                limit,
+                model_id,
+                pending_ids,
+            )
         idx = None
-        if has_filters or needs_model_filter or has_pending_delete:
+        if has_filters or needs_model_filter:
             idx = _resolve_filtered_mmap_indices(store, rowids_mmap, filters, model_id)
             if len(idx) == 0:
                 return []

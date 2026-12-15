@@ -516,6 +516,7 @@ class SignalPoller:
             dirty.hot |= {leased[k.lower()] for k in changed if k.lower() in leased}
 
     def _leased_map_combined(self, personal_store: Any, now: float) -> dict[str, str]:
+        """Returns the store's and `personal_store`'s active leases, keyed by lowercase key."""
         merged = self._leased_map(now)
         for lease in personal_store.active_watches(now):
             merged.setdefault(lease.item_key.lower(), lease.item_key)
@@ -565,7 +566,9 @@ class SignalPoller:
 
     # ----- repository events ---------------------------------------------------------
 
-    def poll_repo_events(self, now: float) -> DirtySet:
+    def poll_repo_events(
+        self, now: float, personal_store: Any | None = None
+    ) -> DirtySet:
         """Polls `/events` for every `mirror` repo whose `X-Poll-Interval` has elapsed.
 
         Calls go through `transport.as_runner("signals", Priority.MIRROR)`, so
@@ -574,6 +577,9 @@ class SignalPoller:
 
         Args:
             now: Current epoch seconds.
+            personal_store: Multi-user `PersonalStore`, when the service has
+                one. Its per-user leases are merged with the store's own, so
+                an event on an item only a remote user watches is marked hot.
 
         Returns:
             Repos whose feed changed in `mirror_repos`, and leased items
@@ -581,7 +587,11 @@ class SignalPoller:
         """
         with self._collect() as dirty:
             runner = self._transport.as_runner(WORKER, Priority.MIRROR)
-            leased = self._leased_map(now)
+            leased = (
+                self._leased_map(now)
+                if personal_store is None
+                else self._leased_map_combined(personal_store, now)
+            )
             for repo in self._store.list_repos(mode="mirror"):
                 if now < self._events_due_at.get(repo.repo_id, 0.0):
                     continue

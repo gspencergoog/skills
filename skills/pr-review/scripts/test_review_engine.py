@@ -2593,6 +2593,146 @@ class TestDescriptionBudgets(unittest.TestCase):
                 reconcile_pr_description(blind_file, rec_file, out_file)
             self.assertIn("alignment, callouts", str(ctx.exception))
 
+    def test_reconcile_json_error_shows_caret_excerpt_and_escape_hints(self):
+        import argparse
+
+        from review_engine import _run_reconcile_description
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            blind_file = tdir / "blind_description.md"
+            rec_file = tdir / "intent_reconciliation.json"
+            out_file = tdir / "pr_description.md"
+            blind_file.write_text(_SAMPLE_BLIND_MD, encoding="utf-8")
+
+            # 1. Long single-line Markdown-in-JSON string with unescaped quote.
+            padding = "x" * 3200
+            tail = "y" * 120
+            bad_quote_json = (
+                '{"alignment": "MATCHES", "callouts": [], '
+                f'"prior_resolution_markdown": "{padding} Removed "update-changelog" {tail}."}}'
+            )
+            rec_file.write_text(bad_quote_json, encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                reconcile_pr_description(blind_file, rec_file, out_file)
+            err_lines = str(ctx.exception).splitlines()
+            self.assertEqual(len(err_lines), 3)
+            self.assertIn("alignment, callouts", err_lines[0])
+            self.assertIn('unescaped \'"\' quotes', err_lines[0])
+            self.assertTrue(err_lines[1].startswith("  ..."))
+            self.assertTrue(err_lines[1].endswith("..."))
+            self.assertLessEqual(len(err_lines[1]), 132)
+            caret_col = err_lines[2].index("^")
+            self.assertEqual(err_lines[1][caret_col], "u")
+
+            # 2. Invalid backslash escape (`\|`) inside long JSON string.
+            bad_escape_json = (
+                '{"alignment": "MATCHES", "callouts": [], '
+                f'"prior_resolution_markdown": "{"a" * 1200} checks a \\|\\| b here."}}'
+            )
+            rec_file.write_text(bad_escape_json, encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                reconcile_pr_description(blind_file, rec_file, out_file)
+            err_lines = str(ctx.exception).splitlines()
+            self.assertEqual(len(err_lines), 3)
+            self.assertIn("Escape literal backslashes", err_lines[0])
+            caret_col = err_lines[2].index("^")
+            self.assertEqual(err_lines[1][caret_col], "\\")
+
+            # 3. Raw newline control character inside JSON string and CLI exit 1.
+            bad_ctrl_json = (
+                '{"alignment": "MATCHES", "callouts": [], '
+                '"stack_markdown": "line1\nline2"}'
+            )
+            rec_file.write_text(bad_ctrl_json, encoding="utf-8")
+            args = argparse.Namespace(
+                context=None,
+                blind_description=str(blind_file),
+                reconciliation=str(rec_file),
+                output_description=str(out_file),
+                expected_blind_sha256=None,
+            )
+            stderr_buf = io.StringIO()
+            with redirect_stderr(stderr_buf):
+                rc = _run_reconcile_description(args)
+            self.assertEqual(rc, 1)
+            stderr_text = stderr_buf.getvalue()
+            self.assertIn("Escape literal newlines/tabs", stderr_text)
+            self.assertIn("^", stderr_text)
+            self.assertFalse(out_file.exists())
+
+    def test_read_json_object_error_excerpt_edge_cases(self):
+        from review_engine import _read_json_object
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+
+            # Empty and whitespace-only files emit no blank caret lines.
+            for name, content in (("empty.json", ""), ("ws.json", "   \n  \n")):
+                p = tdir / name
+                p.write_text(content, encoding="utf-8")
+                with self.assertRaises(ValueError) as ctx:
+                    _read_json_object(p, "PR context")
+                self.assertEqual(len(str(ctx.exception).splitlines()), 1)
+
+            # EOF on a trailing blank or whitespace-only line emits no floating caret.
+            for name, content in (
+                ("eof_blank.json", "{\n"),
+                ("eof_ws.json", "{\n   "),
+                ("eof_cr.json", "{\r\n\r"),
+            ):
+                p = tdir / name
+                p.write_bytes(content.encode("utf-8"))
+                with self.assertRaises(ValueError) as ctx:
+                    _read_json_object(p, "PR context")
+                self.assertEqual(len(str(ctx.exception).splitlines()), 1)
+                self.assertNotIn("alignment, callouts", str(ctx.exception))
+
+            # CRLF multi-line input and same-line U+2028 stay single-line and aligned.
+            crlf_file = tdir / "crlf.json"
+            crlf_file.write_bytes(
+                '{"a": "ok",\r\n"b": "x\u2028y", "c": "bad\\|"}'.encode()
+            )
+            with self.assertRaises(ValueError) as ctx:
+                _read_json_object(crlf_file, "PR metadata")
+            lines = str(ctx.exception).splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertNotIn("alignment, callouts", lines[0])
+            self.assertNotIn("\u2028", lines[1])
+            self.assertEqual(lines[1][lines[2].index("^")], "\\")
+
+            # Truncated non-empty line clamps caret cleanly to end of line.
+            eof_inline = tdir / "eof_inline.json"
+            eof_inline.write_text('{"a": 1', encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                _read_json_object(eof_inline, "PR context")
+            lines = str(ctx.exception).splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertEqual(lines[2].index("^"), len(lines[1]))
+
+            # Legal JSON U+2028 line separator before an error keeps lineno aligned.
+            ls_file = tdir / "u2028.json"
+            ls_file.write_text('{"a": "hello\u2028world",\n"b": "bad\\|"}', encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                _read_json_object(ls_file, "PR context")
+            lines = str(ctx.exception).splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertIn('"b": "bad\\|"', lines[1])
+            self.assertEqual(lines[1][lines[2].index("^")], "\\")
+
+            # Tabs, CR, and DEL (0x7f) before the error keep exact codepoint caret alignment.
+            ctrl_file = tdir / "ctrl.json"
+            ctrl_file.write_bytes(b'{\t"a": "x\x7fy",\r "b": "bad\\u123g"}')
+            with self.assertRaises(ValueError) as ctx:
+                _read_json_object(ctrl_file, "PR context")
+            lines = str(ctx.exception).splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertIn("Escape literal backslashes", lines[0])
+            self.assertNotIn("\t", lines[1])
+            self.assertNotIn("\r", lines[1])
+            self.assertNotIn("\x7f", lines[1])
+            self.assertEqual(lines[1][lines[2].index("^")], "u")
+
     def test_prune_stale_workspaces_removes_only_old_owned_pr_review_dirs(self):
         import os
 

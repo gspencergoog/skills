@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -20,10 +22,12 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import duckdb_runner
 import remote_client
 from db_store import DEFAULT_DB_PATH, PackratStore
 from embedder import DeterministicHashEmbedder, sync_repo_embeddings
 from models import (
+    API_VERSION,
     ClientConfig,
     CommitRecord,
     HttpHelperError,
@@ -31,6 +35,7 @@ from models import (
     TextChunk,
     compute_content_sha256,
 )
+from sync_runtime import BoundedCmdResult
 
 
 class _StubServerState:
@@ -756,6 +761,7 @@ class TestRoutingSearchAndSql(unittest.TestCase, _LoopbackServerMixin):
         self.assertIn(sym_cid, [h["chunk_id"] for h in fallback["hits"]])
 
     def test_multi_predicate_route_sql_mode(self) -> None:
+        self.enterContext(mock.patch("sys.stderr", io.StringIO()))
         db_path = self.tmp_path / "route.sqlite"
         store = PackratStore(db_path)
         store.register_repo("local", "mirror")
@@ -902,6 +908,168 @@ class TestRoutingSearchAndSql(unittest.TestCase, _LoopbackServerMixin):
             if r["path"] == "/api/v1/sql"
         ]
         self.assertTrue(all(req["raw"] is True for req in sql_reqs))
+
+
+class TestClientHardening(unittest.TestCase):
+    """Regression tests for config validation, exit codes, versioning, and subprocesses."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _load(self, payload: dict[str, Any]) -> ClientConfig:
+        home = self.tmp_path / "home"
+        cfg_path = home / ".config" / "packrat" / "config.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps(payload), encoding="utf-8")
+        return remote_client.load_client_config(env={"HOME": str(home)})
+
+    def test_config_rejects_unknown_keys_and_wrong_types(self) -> None:
+        with self.assertRaisesRegex(ValueError, "remote_ulr"):
+            self._load({"remote_ulr": "https://typo.invalid"})
+        with self.assertRaises(TypeError):
+            self._load({"forward_gh_token": "yes"})
+        with self.assertRaises(TypeError):
+            self._load({"forward_gh_token": 1})
+        with self.assertRaises(TypeError):
+            self._load({"github_user": 42})
+        cfg = self._load({"forward_gh_token": False, "mode": "local"})
+        self.assertFalse(cfg.forward_gh_token)
+
+    def test_exit_code_mapping(self) -> None:
+        cases = (
+            (HttpHelperError("database_locked", "busy", 503, retryable=True), 3),
+            (HttpHelperError("database_locked", "busy", 503), 3),
+            (HttpHelperError("network_timeout", "slow", 504, retryable=True), 3),
+            (HttpHelperError("auth_expired", "expired", 401), 5),
+            (HttpHelperError("forbidden_catalog", "no kb", 400), 2),
+            (HttpHelperError("private_repository", "private", 403), 2),
+            (HttpHelperError("query_timeout", "slow", 504), 1),
+            (HttpHelperError("helper_failed", "boom", 0), 1),
+        )
+        for exc, expected in cases:
+            with self.subTest(code=exc.code, status=exc.status):
+                self.assertEqual(remote_client.exit_code_for_http_error(exc), expected)
+
+    def _transport_returning(self, headers: dict[str, str]) -> Any:
+        def fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            payload = {"status": 200, "headers": headers, "body": '{"ok": true}'}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")
+
+        cfg = ClientConfig(
+            mode="remote", remote_url="https://x.invalid", http_cmd=("h",)
+        )
+        return remote_client.HttpCmdTransport(cfg, subprocess_run=fake_run)
+
+    def test_api_version_header_mismatch_is_rejected(self) -> None:
+        with self.assertRaises(HttpHelperError) as cm:
+            self._transport_returning({"X-Packrat-Api-Version": "999"}).request_json(
+                "GET", "/api/v1/health"
+            )
+        self.assertEqual(cm.exception.code, "version_mismatch")
+        self.assertEqual(remote_client.exit_code_for_http_error(cm.exception), 1)
+        for headers in ({"x-packrat-api-version": API_VERSION}, {}):
+            with self.subTest(headers=headers):
+                self.assertEqual(
+                    self._transport_returning(headers).request_json(
+                        "GET", "/api/v1/health"
+                    ),
+                    {"ok": True},
+                )
+
+    def test_unscoped_auto_sql_reports_target_and_api_calls_route_local(self) -> None:
+        db_path = self.tmp_path / "route.sqlite"
+        store = PackratStore(db_path)
+        store.register_repo("local", "mirror")
+        store.write_heartbeat(pid=1, version="1")
+        store.close()
+        cfg = ClientConfig(mode="auto", remote_url="https://remote.invalid")
+        for sql, target, note in (
+            ("SELECT * FROM v_api_calls", "local", True),
+            ("SELECT COUNT(*) FROM v_pull_requests", "remote", True),
+            (
+                "SELECT * FROM v_pull_requests WHERE repo = 'local/mirror'",
+                "local",
+                False,
+            ),
+        ):
+            with self.subTest(sql=sql), mock.patch("sys.stderr") as err:
+                self.assertEqual(
+                    remote_client.route_sql_mode(sql, cfg, db_path), target
+                )
+                written = "".join(c.args[0] for c in err.write.call_args_list)
+                expected = f"[packrat] sql target={target}\n" if note else ""
+                self.assertEqual(written, expected)
+
+    def test_gh_token_provider_uses_bounded_subprocess(self) -> None:
+        ok = BoundedCmdResult(returncode=0, stdout="ghp_tok\n", stderr="")
+        with mock.patch.object(
+            remote_client, "run_bounded_subprocess", return_value=ok
+        ) as runner:
+            self.assertEqual(remote_client._default_gh_token_provider(), "ghp_tok")
+        argv = runner.call_args.args[0]
+        self.assertEqual(argv, ["gh", "auth", "token"])
+        self.assertEqual(runner.call_args.kwargs["timeout"], 5)
+        self.assertEqual(runner.call_args.kwargs["env"]["GH_PROMPT_DISABLED"], "1")
+        hung = BoundedCmdResult(returncode=124, stdout="", stderr="", timed_out=True)
+        with mock.patch.object(
+            remote_client, "run_bounded_subprocess", return_value=hung
+        ):
+            self.assertIsNone(remote_client._default_gh_token_provider())
+
+    def test_helper_timeout_kills_whole_process_group(self) -> None:
+        pid_file = self.tmp_path / "grandchild.pid"
+        helper = self.tmp_path / "hang_helper.py"
+        helper.write_text(
+            "import pathlib, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        cfg = ClientConfig(mode="remote", remote_url="https://x.invalid")
+        transport = remote_client.HttpCmdTransport(cfg)
+        argv = [sys.executable, str(helper)]
+        deadline = time.monotonic() + 10.0
+        with self.assertRaises(subprocess.TimeoutExpired):
+            transport._invoke_subprocess(argv, input_text="{}", timeout=1.5)
+        while not pid_file.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        grandchild = int(pid_file.read_text())
+        while _pid_alive(grandchild) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(_pid_alive(grandchild), "grandchild survived the timeout")
+
+    def test_write_private_file_writes_all_bytes_with_0600(self) -> None:
+        target = self.tmp_path / "big.json"
+        text = "é" * (3 * 1024 * 1024)
+        remote_client._write_private_file(target, text)
+        self.assertEqual(target.read_text(encoding="utf-8"), text)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+
+    def test_shared_duckdb_helpers_replace_local_copies(self) -> None:
+        self.assertIs(remote_client.resolve_duckdb_bin, duckdb_runner.resolve_bin)
+        self.assertIs(remote_client.render_sql_table, duckdb_runner.render_table)
+        self.assertFalse(hasattr(remote_client, "wrap_sql_rows"))
+        self.assertTrue(
+            remote_client.references_personal_views("SELECT * FROM v_api_calls")
+        )
+
+
+def _pid_alive(pid: int) -> bool:
+    """Returns False once `pid` is gone or only a zombie awaiting its reaper."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+    except OSError:
+        return True
+    return "\nState:\tZ" not in status
 
 
 if __name__ == "__main__":

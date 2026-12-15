@@ -371,7 +371,16 @@ class ViewerSync:
         lookback_days: int = 7,
         now: float | None = None,
     ) -> list[str]:
-        """Refreshes public viewer sets across all active `PersonalStore` identities."""
+        """Refreshes public viewer sets across all active `PersonalStore` identities.
+
+        One user's `GhApiError` (a revoked token, a 5xx on that user's search)
+        is logged and skipped so the remaining users still refresh. A
+        `BudgetDeferred` still ends the round: every later user would spend
+        the same exhausted budget.
+
+        Raises:
+            BudgetDeferred: The rate budget denied a request.
+        """
         moment = self._clock() if now is None else now
         self._repo_cache = {}
         changed: set[str] = set()
@@ -381,11 +390,18 @@ class ViewerSync:
                 if transport_for_owner is not None
                 else None
             )
-            changed.update(
-                self._sync_one_user(
-                    ident, personal_store, user_tx, lookback_days, moment
+            try:
+                changed.update(
+                    self._sync_one_user(
+                        ident, personal_store, user_tx, lookback_days, moment
+                    )
                 )
-            )
+            except GhApiError as exc:
+                LOGGER.warning(
+                    "viewer sync failed for %s (%s); continuing with the next user",
+                    ident.github_login,
+                    exc,
+                )
         return sorted(changed)
 
     def _search_user_with_fallback(

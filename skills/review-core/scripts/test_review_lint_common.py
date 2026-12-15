@@ -1898,6 +1898,171 @@ class GroundingQuoteTests(StagedDiffCase):
         )
         self.assertEqual(self.quote_rules(ev_unclosed), ["evidence-quote-mismatch"])
 
+    def test_quoted_code_span_with_escaped_backticks_scans_and_checks_quotes(
+        self,
+    ) -> None:
+        self.write(
+            "docs/protocol.md",
+            "- Length matches JSON Schema `minLength` and `maxLength` (RFC 8259).\n",
+        )
+        self.write(
+            "catalog.json",
+            '{\n  "$schema": "https://json-schema.org/draft/2020-12/schema"\n}\n',
+        )
+        self.write(
+            "workflows/lint.yml",
+            "# - L6: Feature PRs do not edit package `CHANGELOG.md` files.\n",
+        )
+        # Single-backtick quoted code spans with \`-escaped backticks across adjacent citations.
+        ev_ok = (
+            "`Read`: `docs/protocol.md:1` "
+            r'(`"Length matches JSON Schema \`minLength\` and \`maxLength\` (RFC 8259)"`) '
+            'vs. `catalog.json:2` (`"$schema": "https://json-schema.org/draft/2020-12/schema"`)'
+            ' and `workflows/lint.yml:1` '
+            r'`"# - L6: Feature PRs do not edit package \`CHANGELOG.md\` files."`'
+        )
+        self.assertEqual(
+            self.rules(_item(file="docs/protocol.md", line=1, evidence=ev_ok)), []
+        )
+        # Fabricated text inside a quoted code span with escaped backticks is still caught.
+        ev_bad = ev_ok.replace("maxLength", "fabricatedLength")
+        (violation,) = self.check(
+            _item(file="docs/protocol.md", line=1, evidence=ev_bad)
+        )
+        self.assertEqual(violation.rule, "evidence-quote-mismatch")
+        self.assertIn("fabricated", violation.message)
+        self.assertNotIn("vs. `catalog.json:2`", violation.message)
+        # Unclosed `"`-leading span hitting `\` before a tick falls back to CommonMark
+        # without swallowing a later fabricated quote.
+        ev_unclosed_escaped = (
+            f"`Read`: `pkg/store.py:{ROW_LINE}` has "
+            r'`"unclosed \` and "fabricated text that should fail" '
+            "(`pkg/routes.py:8`)"
+        )
+        self.assertEqual(
+            self.quote_rules(ev_unclosed_escaped), ["evidence-quote-mismatch"]
+        )
+
+    def test_plain_quote_wrapping_single_code_span_unwraps_backticks(self) -> None:
+        self.write(
+            "pkg/transformer.ts",
+            "if (this.typeErrors === 'warning' && result.diagnostics.length > 0) {\n"
+            "  console.warn(`code span ${value}`);\n"
+            "}\n",
+        )
+        self.write(
+            "docs/spec.md",
+            "Length matches `minLength` and `maxLength` here.\n",
+        )
+        # Single-backtick wrapped plain quote with trailing punctuation trims cleanly.
+        ev_single = (
+            '`Read`: "`if (this.typeErrors === \'warning\' && '
+            'result.diagnostics.length > 0) {;`" (`pkg/transformer.ts:1`).'
+        )
+        self.assertEqual(
+            self.rules(_item(file="pkg/transformer.ts", line=1, evidence=ev_single)),
+            [],
+        )
+        # Double-backtick wrapped plain quote with symmetric spaces unwraps cleanly.
+        ev_double = (
+            '`Read`: "`` console.warn(`code span ${value}`); ``" '
+            "(`pkg/transformer.ts:2`)."
+        )
+        self.assertEqual(
+            self.rules(_item(file="pkg/transformer.ts", line=2, evidence=ev_double)),
+            [],
+        )
+        # Curly-quoted single-backtick wrapped span unwraps cleanly.
+        ev_curly = (
+            "`Read`: \u201c`if (this.typeErrors === 'warning' && "
+            "result.diagnostics.length > 0) {;`\u201d (`pkg/transformer.ts:1`)."
+        )
+        self.assertEqual(
+            self.rules(_item(file="pkg/transformer.ts", line=1, evidence=ev_curly)),
+            [],
+        )
+        # Plain quote wrapping a single-backtick span that contains \`-escaped backticks.
+        ev_escaped = (
+            "`Read`: `docs/spec.md:1` "
+            r'"`Length matches \`minLength\` and \`maxLength\` here.;`"'
+        )
+        self.assertEqual(
+            self.rules(_item(file="docs/spec.md", line=1, evidence=ev_escaped)), []
+        )
+        # Two adjacent wrapped plain quotes (first with \`-escaped ticks) and an
+        # unbackticked citation between them stay separate without merging.
+        self.write(
+            "docs/other.md",
+            "Other valid line from file two.\n"
+            r'const msg = "real `minLength` message";' + "\n"
+            r"const dir = 'path\';" + "\n",
+        )
+        ev_adjacent = (
+            "`Read`: `docs/spec.md:1` "
+            r'"`Length matches \`minLength\` and \`maxLength\` here.`" '
+            'vs docs/other.md:1 "`Other valid line from file two.`".'
+        )
+        self.assertEqual(
+            self.rules(_item(file="docs/spec.md", line=1, evidence=ev_adjacent)), []
+        )
+        # Wrapped plain quote with both inner double quotes and \`-escaped ticks
+        # passes when accurate and catches fabricated text.
+        ev_inner_quotes_ok = (
+            "`Read`: `docs/other.md:2` "
+            r'"`const msg = "real \`minLength\` message";`"'
+        )
+        self.assertEqual(
+            self.rules(_item(file="docs/other.md", line=2, evidence=ev_inner_quotes_ok)),
+            [],
+        )
+        ev_inner_quotes_bad = ev_inner_quotes_ok.replace("real", "totally fabricated")
+        self.assertEqual(
+            self.rules(
+                _item(file="docs/other.md", line=2, evidence=ev_inner_quotes_bad)
+            ),
+            ["evidence-quote-mismatch"],
+        )
+        # Two separate code spans inside one plain quote are not unwrapped.
+        quotes, _ = rlc._scan_evidence('`Read`: "`first part` and `second part`"')
+        self.assertEqual([q.text for q in quotes], ["`first part` and `second part`"])
+        # Wrapped code span ending with a literal backslash does not swallow a later quote.
+        ev_trailing_bs = (
+            "`Read`: `docs/other.md:3` "
+            r'"`path\`" and "Other valid line from file two." (`docs/other.md:1`).'
+        )
+        self.assertEqual(
+            self.rules(_item(file="docs/other.md", line=3, evidence=ev_trailing_bs)),
+            [],
+        )
+        # Unclosed leading backtick with \`-escaped ticks never merges into a later quote.
+        ev_unclosed_wrapped = (
+            "`Read`: `docs/spec.md:1` "
+            r'"`Length matches \`minLength\`" and "fabricated text`"'
+        )
+        self.assertEqual(
+            self.rules(
+                _item(file="docs/spec.md", line=1, evidence=ev_unclosed_wrapped)
+            ),
+            ["evidence-quote-mismatch"],
+        )
+        # Blank-only wrapped code span stays harmless and produces no quote segments.
+        ev_blank = '`Read`: "` `" (`pkg/transformer.ts:1`).'
+        self.assertEqual(
+            self.rules(_item(file="pkg/transformer.ts", line=1, evidence=ev_blank)),
+            [],
+        )
+        # Mismatched backtick-wrapped plain quote reports clean text without leading backtick.
+        ev_bad = (
+            '`Read`: "`if (this.typeErrors === \'fabricated\' && '
+            'result.diagnostics.length > 0) {`" (`pkg/transformer.ts:1`).'
+        )
+        (violation,) = self.check(
+            _item(file="pkg/transformer.ts", line=1, evidence=ev_bad)
+        )
+        self.assertEqual(violation.rule, "evidence-quote-mismatch")
+        self.assertNotIn('quotes "`if', violation.message)
+        self.assertIn("fabricated", violation.message)
+
 
 class WorkerPlaybookFeedbackTests(unittest.TestCase):
     """Covers Playbook Feedback handling for drafts and final reports."""

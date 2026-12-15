@@ -1099,8 +1099,12 @@ def _sync_state_keys(ctx: _ImportContext, src_id: int, dest_id: int) -> None:
 
 def _queue_reader_refresh(
     ctx: _ImportContext, dest_id: int, dest_full_name: str, now_iso: str
-) -> None:
-    """Queues refreshes and `pr` change rows for leased and viewer-set items of a replaced repo."""
+) -> list[str]:
+    """Queues refreshes and `pr` change rows for leased and viewer-set items of a replaced repo.
+
+    When `ctx.store.personal_store` is attached, returns the affected PR item keys
+    for post-commit emission instead of writing to `personal_store` before `COMMIT`.
+    """
     conn = ctx.conn
     conn.execute(
         """
@@ -1123,9 +1127,60 @@ def _queue_reader_refresh(
         """,
         (dest_id, dest_id, dest_id),
     ).fetchall()
-    for row in numbers:
-        ctx.store._append_change_in_tx(
-            f"{dest_full_name}#{int(row[0])}", "pr", _CHANGE_FIELDS, ctx.now
+    change_keys = [f"{dest_full_name}#{int(row[0])}" for row in numbers]
+    if ctx.store.personal_store is not None:
+        return change_keys
+    for item_key in change_keys:
+        ctx.store._append_change_in_tx(item_key, "pr", _CHANGE_FIELDS, ctx.now)
+    return []
+
+
+def _extract_repo_watched_numbers(
+    personal_store: Any, dest_full_name: str, now: float | None
+) -> list[int]:
+    """Returns watched PR numbers for `dest_full_name` from `personal_store`."""
+    active_watches_fn = getattr(personal_store, "active_watches", None)
+    if not callable(active_watches_fn):
+        return []
+    prefix = f"{dest_full_name.lower()}#"
+    nums: list[int] = []
+    for lease in active_watches_fn(now=now):
+        raw_key = str(getattr(lease, "item_key", ""))
+        suffix = raw_key[len(prefix) :] if raw_key.lower().startswith(prefix) else ""
+        if suffix.isdigit():
+            nums.append(int(suffix))
+    return nums
+
+
+def _emit_post_commit_reader_refresh(
+    ctx: _ImportContext,
+    dest_id: int,
+    dest_full_name: str,
+    pending_change_keys: Sequence[str],
+) -> None:
+    """Emits `personal_store` PR change notifications after `COMMIT` succeeds."""
+    personal_store = ctx.store.personal_store
+    if personal_store is None:
+        return
+    keys = set(pending_change_keys)
+    watched_nums = _extract_repo_watched_numbers(
+        personal_store, dest_full_name, ctx.now
+    )
+    if watched_nums:
+        marks = ",".join("?" for _ in watched_nums)
+        rows = ctx.conn.execute(
+            f"SELECT number FROM main.pull_requests WHERE repo_id = ? AND number IN ({marks})",
+            [dest_id, *watched_nums],
+        ).fetchall()
+        keys.update(f"{dest_full_name}#{int(row[0])}" for row in rows)
+    for item_key in sorted(keys):
+        personal_store.append_change(
+            item_key,
+            "pr",
+            list(_CHANGE_FIELDS),
+            viewer_login=None,
+            owner_id=None,
+            now=ctx.now,
         )
 
 
@@ -1232,11 +1287,18 @@ def _copy_repo_tx(
         tracker.step(f"{src.full_name}: step 5/6, indexing FTS and state")
         _rebuild_fts(conn, dest_id, preserve_git)
         _sync_state_keys(ctx, src.repo_id, dest_id)
+        pending_change_keys: list[str] = []
         if disposition != "added":
-            _queue_reader_refresh(ctx, dest_id, dest_full_name, now_iso)
+            pending_change_keys = _queue_reader_refresh(
+                ctx, dest_id, dest_full_name, now_iso
+            )
         tracker.step(f"{src.full_name}: step 6/6, checking integrity")
         _verify_before_commit(conn, dest_id)
     conn.execute("COMMIT")
+    if disposition != "added":
+        _emit_post_commit_reader_refresh(
+            ctx, dest_id, dest_full_name, pending_change_keys
+        )
     tracker.end(f"{src.full_name} {disposition}, {chunks:,} chunks")
     conn.execute("PRAGMA main.wal_checkpoint(PASSIVE)")
     return dest_id, chunks, embeddings

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, Protocol, TypedDict, runtime_checkable
 
 EMBEDDING_DIM = 384
 _PACK_FORMAT = f"<{EMBEDDING_DIM}f"
@@ -25,6 +25,22 @@ _CLOSING_UNTRUSTED_RE = re.compile(
 
 EXIT_LOCKED_RETRY = 3
 """CLI exit code signaling transient SQLite lock contention that callers may retry."""
+
+EXIT_AUTH_EXPIRED = 5
+"""CLI exit code signaling expired or missing remote authentication."""
+
+API_VERSION = "1"
+"""Wire protocol version advertised in `X-Packrat-Api-Version`."""
+
+PERSONAL_VIEWS: tuple[str, ...] = (
+    "v_watches",
+    "v_changes",
+    "v_viewer_items",
+    "v_notifications",
+    "v_service_health",
+    "v_api_calls",
+)
+"""Canonical list of per-caller views replaced by the multi-user SQL sandbox."""
 
 UNTRUSTED_PROSE_COLUMNS: frozenset[str] = frozenset(
     {
@@ -1259,13 +1275,32 @@ class SeedRepoSpec:
 class ServerConfig:
     """Configuration for a multi-user `packrat serve --server-config` instance."""
 
-    allowlisted_orgs: tuple[str, ...] = ("a2ui-project", "flutter", "dart-lang")
+    allowlisted_orgs: tuple[str, ...] = ()
     admin_users: tuple[str, ...] = ()
     default_git_source: Literal["managed", "none"] = "managed"
     allowed_git_protocols: tuple[str, ...] = ("https",)
     disk_high_water_pct: float = 85.0
     hmac_secret_env: str = "PACKRAT_EDGE_HMAC_KEYS_JSON"
     repos: tuple[SeedRepoSpec, ...] = ()
+
+
+@runtime_checkable
+class PersonalState(Protocol):
+    """Shared contract implemented by both single-user and multi-user personal state."""
+
+    def add_watch(self, *args: Any, **kwargs: Any) -> int: ...
+    def renew_watch(self, *args: Any, **kwargs: Any) -> int: ...
+    def remove_watch(self, *args: Any, **kwargs: Any) -> int: ...
+    def append_change(self, *args: Any, **kwargs: Any) -> int: ...
+    def max_change_seq(self) -> int: ...
+    def min_change_seq(self) -> int: ...
+    def request_refresh(self, *args: Any, **kwargs: Any) -> int: ...
+    def take_refresh_requests(self, *args: Any, **kwargs: Any) -> list[str]: ...
+    def active_watches(self, *args: Any, **kwargs: Any) -> list[Any]: ...
+    def expire_watches(self, *args: Any, **kwargs: Any) -> int: ...
+    def replace_viewer_set(self, *args: Any, **kwargs: Any) -> tuple[list[str], list[str]]: ...
+    def upsert_notifications(self, *args: Any, **kwargs: Any) -> list[str]: ...
+    def prune(self, *args: Any, **kwargs: Any) -> dict[str, int]: ...
 
 
 @dataclass(frozen=True)

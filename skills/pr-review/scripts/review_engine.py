@@ -1895,20 +1895,78 @@ def _parse_callouts_by_section(
     return grouped
 
 
+def _json_decode_hint(err: json.JSONDecodeError) -> str:
+    """Returns targeted remediation guidance for common Markdown-in-JSON syntax errors."""
+    msg = err.msg
+    if msg.startswith("Invalid \\"):
+        return (
+            " Escape literal backslashes as '\\\\' inside JSON strings "
+            "(or serialize with json.dumps)."
+        )
+    if msg.startswith("Invalid control character"):
+        return (
+            " Escape literal newlines/tabs as '\\n'/'\\t' inside JSON strings "
+            "(or serialize with json.dumps)."
+        )
+    if msg.startswith(("Expecting ','", "Expecting ':'", "Unterminated string")):
+        return (
+            ' Check for unescaped \'"\' quotes inside Markdown string values '
+            "(or serialize with json.dumps)."
+        )
+    return ""
+
+
+def _is_excerpt_control_char(ch: str) -> bool:
+    """Reports whether `ch` should render as a space in a single-line error excerpt."""
+    code = ord(ch)
+    return code < 0x20 or 0x7F <= code <= 0x9F or ch in ("\u2028", "\u2029")
+
+
+def _format_json_error_excerpt(
+    raw: str, err: json.JSONDecodeError, radius: int = 60
+) -> str:
+    """Formats a bounded single-line excerpt and codepoint-aligned caret for `err`."""
+    if not raw.strip():
+        return ""
+    lines = raw.split("\n")
+    line_idx = err.lineno - 1
+    if line_idx < 0 or line_idx >= len(lines):
+        return ""
+    line = lines[line_idx]
+    if not line.strip(" \t\r"):
+        return ""
+    col_idx = max(0, min(err.colno - 1, len(line)))
+    win_start = max(0, col_idx - radius)
+    win_end = min(len(line), col_idx + radius)
+    window = "".join(
+        " " if _is_excerpt_control_char(ch) else ch for ch in line[win_start:win_end]
+    )
+    prefix = "..." if win_start > 0 else ""
+    suffix = "..." if win_end < len(line) else ""
+    caret_offset = len(prefix) + (col_idx - win_start)
+    return f"  {prefix}{window}{suffix}\n  {' ' * caret_offset}^"
+
+
 def _read_json_object(path: Path, label: str) -> dict[str, Any]:
     """Reads and validates a JSON object file, raising ValueError on failure."""
     if not path.is_file():
         raise ValueError(f"{label} file not found: {path}")
+    raw = path.read_bytes().decode("utf-8")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(raw)
     except json.JSONDecodeError as e:
-        hint = (
+        schema_hint = (
             " Expected a JSON object with keys: alignment, callouts, "
             "and optional stack_markdown / prior_resolution_markdown."
             if label == "Reconciliation"
             else ""
         )
-        raise ValueError(f"Invalid JSON in {label} file '{path}': {e}.{hint}") from e
+        syntax_hint = _json_decode_hint(e)
+        excerpt = _format_json_error_excerpt(raw, e)
+        detail = f"\n{excerpt}" if excerpt else ""
+        raise ValueError(
+            f"Invalid JSON in {label} file '{path}': {e}.{schema_hint}{syntax_hint}{detail}"
+        ) from e
     if type(data) is not dict:
         raise ValueError(f"{label} JSON root must be an object.")
     return data

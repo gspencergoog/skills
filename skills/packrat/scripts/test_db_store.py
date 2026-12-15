@@ -17,7 +17,10 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
+from unittest import mock
+
 from db_migrations import LATEST_SCHEMA_VERSION
+from db_schema import PERSONAL_TABLES
 from db_store import (
     BACKFILL_COLUMNS,
     ExportIntegrityError,
@@ -46,6 +49,7 @@ from models import (
     LatestReviewRecord,
     NotificationRecord,
     OpinionatedReviewRecord,
+    PersonalState,
     PrFileRecord,
     PrLiveRecord,
     PrRecord,
@@ -4175,6 +4179,298 @@ class TestExportDatabase(unittest.TestCase):
 
         self.assertTrue(self.store.remove_repo("octo-org/managed-repo"))
         self.assertIsNone(self.store.get_state(f"git_poll:{r_mgr.repo_id}"))
+
+    def test_export_fts5_scrub_leaves_zero_excluded_term_bytes(self) -> None:
+        keep = self.store.register_repo("octo-org", "keep-repo", now=T0)
+        excl = self.store.register_repo("octo-org", "secret-repo", now=T0)
+        secret_token = "XYZZY_EXCLUDED_FTS_LEAK_TOKEN_99421"
+        keep_token = "KEEP_VISIBLE_TOKEN_11223"
+        self.store.upsert_chunks(
+            [
+                TextChunk(
+                    chunk_id="octo-org/keep-repo#issue:1",
+                    repo_id=keep.repo_id,
+                    source_kind="issue",
+                    source_ref="octo-org/keep-repo#1",
+                    title=f"Visible {keep_token}",
+                    text=f"Body with {keep_token}",
+                    content_sha256=compute_content_sha256("k", keep_token),
+                ),
+                TextChunk(
+                    chunk_id="octo-org/secret-repo#issue:1",
+                    repo_id=excl.repo_id,
+                    source_kind="issue",
+                    source_ref="octo-org/secret-repo#1",
+                    title=f"Secret {secret_token}",
+                    text=f"Confidential {secret_token} details",
+                    content_sha256=compute_content_sha256("s", secret_token),
+                ),
+            ],
+            now=T0,
+        )
+        dest = self.tmp_dir / "scrubbed_fts.sqlite"
+        self.store.export_database(dest, repo_ids=[keep.repo_id], now=T0 + 10)
+        raw_bytes = dest.read_bytes()
+        self.assertNotIn(secret_token.encode("utf-8"), raw_bytes)
+        self.assertNotIn(secret_token.lower().encode("utf-8"), raw_bytes)
+        reopened = PackratStore(dest, read_only=True)
+        try:
+            hits = reopened.query_fts_candidates(
+                f'"{keep_token.lower()}"', SearchFilters(), limit=10
+            )
+            self.assertEqual([cid for cid, _ in hits], ["octo-org/keep-repo#issue:1"])
+        finally:
+            reopened.close()
+
+    def test_unfiltered_fts_query_uses_inner_limit_subquery(self) -> None:
+        repo = self.store.register_repo("octo-org", "widgets", now=T0)
+        self.store.upsert_chunks(
+            [
+                TextChunk(
+                    chunk_id=f"octo-org/widgets#issue:{i}",
+                    repo_id=repo.repo_id,
+                    source_kind="issue",
+                    source_ref=f"octo-org/widgets#{i}",
+                    title=f"Needle {'needle ' * i}title",
+                    text="common needle body",
+                    content_sha256=compute_content_sha256(f"t{i}", f"b{i}"),
+                )
+                for i in range(1, 6)
+            ],
+            now=T0,
+        )
+        traced: list[str] = []
+        self.store.conn.set_trace_callback(traced.append)
+        try:
+            hits = self.store.query_fts_candidates('"needle"', SearchFilters(), limit=2)
+        finally:
+            self.store.conn.set_trace_callback(None)
+        self.assertEqual(len(hits), 2)
+        fts_sql = next(s for s in traced if "chunks_fts MATCH" in s)
+        self.assertIn("FROM (", fts_sql)
+        self.assertIn("LIMIT 2", fts_sql)
+        plan_rows = self.store.conn.execute(f"EXPLAIN QUERY PLAN {fts_sql}").fetchall()
+        plan = " | ".join(str(r["detail"]) for r in plan_rows)
+        self.assertIn("SEARCH c USING INTEGER PRIMARY KEY (rowid=?)", plan)
+
+    def test_iter_embeddings_and_excluded_repo_rowid_lookup(self) -> None:
+        keep = self.store.register_repo("octo-org", "keep", now=T0)
+        drop = self.store.register_repo("octo-org", "drop", now=T0)
+        unit_vec = tuple(l2_normalize([1.0] + [0.0] * (EMBEDDING_DIM - 1)))
+        chunks = [
+            TextChunk(
+                chunk_id=f"octo-org/keep#issue:{i}",
+                repo_id=keep.repo_id,
+                source_kind="issue",
+                source_ref=f"octo-org/keep#{i}",
+                title=f"Keep {i}",
+                text=f"Body {i}",
+                content_sha256=compute_content_sha256(f"k{i}", f"b{i}"),
+            )
+            for i in range(1, 410)
+        ] + [
+            TextChunk(
+                chunk_id="octo-org/drop#issue:1",
+                repo_id=drop.repo_id,
+                source_kind="issue",
+                source_ref="octo-org/drop#1",
+                title="Drop 1",
+                text="Drop body",
+                content_sha256=compute_content_sha256("d1", "db1"),
+            )
+        ]
+        self.store.upsert_chunks(chunks, now=T0)
+        self.store.upsert_embeddings(
+            [
+                StoredEmbeddingRecord(
+                    chunk_id=c.chunk_id,
+                    model_id="test-model",
+                    content_sha256=c.content_sha256,
+                    vector=unit_vec,
+                )
+                for c in chunks
+            ],
+            now=T0,
+        )
+        stream = self.store.iter_embeddings_for_mmap()
+        self.assertFalse(isinstance(stream, list))
+        streamed = list(stream)
+        self.assertEqual(streamed, self.store.read_all_embeddings_for_mmap())
+
+        all_rowids = [r[0] for r in streamed]
+        filtered = self.store.get_embedding_chunk_ids_by_rowids(
+            all_rowids, excluded_repo_ids={drop.repo_id}
+        )
+        self.assertEqual(len(filtered), 409)
+        self.assertNotIn("octo-org/drop#issue:1", filtered.values())
+
+    def test_post_commit_personal_store_emission_and_rollback_safety(self) -> None:
+        from personal_store import PersonalStore
+
+        self.assertIs(self.store._personal_adapter, self.store)
+        self.assertIsNotNone(PersonalState)
+
+        ps = PersonalStore(self.tmp_dir / "personal.sqlite")
+        store = PackratStore(self.tmp_dir / "multi.sqlite", personal_store=ps)
+        try:
+            self.assertIs(store._personal_adapter, ps)
+            repo = store.register_repo("octo-org", "widgets", now=T0)
+            store.upsert_pr_live(
+                PrLiveRecord(
+                    repo_id=repo.repo_id,
+                    number=10,
+                    state="OPEN",
+                    title="Initial title",
+                    head_sha="sha-1",
+                    updated_at=iso_at(T0),
+                ),
+                now=T0,
+            )
+
+            observed: list[tuple[bool, str]] = []
+            real_append = ps.append_change
+
+            def _spy_append(*args: Any, **kwargs: Any) -> int:
+                ro = PackratStore(store.db_path, read_only=True)
+                try:
+                    row = ro.conn.execute(
+                        "SELECT title FROM pull_requests WHERE repo_id = ? AND number = 10",
+                        (repo.repo_id,),
+                    ).fetchone()
+                    observed.append((store.conn.in_transaction, str(row["title"])))
+                finally:
+                    ro.close()
+                return real_append(*args, **kwargs)
+
+            with mock.patch.object(ps, "append_change", side_effect=_spy_append):
+                store.upsert_pull_requests(
+                    [
+                        PrRecord(
+                            repo_id=repo.repo_id,
+                            number=10,
+                            state="OPEN",
+                            title="Committed title",
+                            head_sha="sha-2",
+                            updated_at=iso_at(T0 + 10),
+                        )
+                    ]
+                )
+            self.assertEqual(observed, [(False, "Committed title")])
+
+            # Rollback on second PR must not emit any phantom personal_store change.
+            with mock.patch.object(ps, "append_change") as mock_append:
+                with self.assertRaises(sqlite3.IntegrityError):
+                    store.upsert_pull_requests(
+                        [
+                            PrRecord(
+                                repo_id=repo.repo_id,
+                                number=10,
+                                state="OPEN",
+                                title="Rolled-back title",
+                                head_sha="sha-3",
+                                updated_at=iso_at(T0 + 20),
+                            ),
+                            PrRecord(
+                                repo_id=999999,
+                                number=11,
+                                state="OPEN",
+                                title="Bad FK PR",
+                                head_sha="sha-bad",
+                                updated_at=iso_at(T0 + 20),
+                            ),
+                        ]
+                    )
+                mock_append.assert_not_called()
+
+            # upsert_notifications and replace_viewer_set emit only post-commit.
+            tx_states: list[bool] = []
+
+            def _record_tx(*args: Any, **kwargs: Any) -> int:
+                tx_states.append(store.conn.in_transaction)
+                return real_append(*args, **kwargs)
+
+            with mock.patch.object(ps, "append_change", side_effect=_record_tx):
+                store.upsert_notifications(
+                    [
+                        NotificationRecord(
+                            thread_id="t1",
+                            reason="mention",
+                            subject_type="PullRequest",
+                            item_key="octo-org/widgets#10",
+                            updated_at=iso_at(T0 + 30),
+                            unread=True,
+                        )
+                    ],
+                    now=T0 + 30,
+                )
+                store.replace_viewer_set(
+                    "authored", ["octo-org/widgets#10"], now=T0 + 30
+                )
+            self.assertEqual(tx_states, [False, False])
+        finally:
+            store.close()
+            ps.close()
+
+    def test_take_refresh_requests_rollback_guard_when_not_in_transaction(self) -> None:
+        self.store.request_refresh(["octo-org/widgets#1"], now=T0)
+        real_conn = self.store.conn
+
+        class _CommitFailsConn:
+            def __getattr__(self, name: str) -> Any:
+                return getattr(real_conn, name)
+
+            def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+                if sql == "COMMIT":
+                    real_conn.execute("ROLLBACK")
+                    raise sqlite3.OperationalError("simulated commit failure")
+                return real_conn.execute(sql, *args, **kwargs)
+
+        self.store.conn = _CommitFailsConn()  # type: ignore[assignment]
+        try:
+            with self.assertRaisesRegex(
+                sqlite3.OperationalError, "simulated commit failure"
+            ):
+                self.store.take_refresh_requests()
+        finally:
+            self.store.conn = real_conn
+
+    def test_clear_legacy_personal_tables(self) -> None:
+        self.store.register_repo("octo-org", "widgets", now=T0)
+        self.store.add_watch(
+            "monitor", "c1", ["octo-org/widgets#1"], freshness_s=30, ttl_s=600, now=T0
+        )
+        self.store.replace_viewer_set("authored", ["octo-org/widgets#1"], now=T0)
+        self.store.upsert_notifications(
+            [
+                NotificationRecord(
+                    thread_id="t1",
+                    reason="assign",
+                    subject_type="PullRequest",
+                    item_key="octo-org/widgets#1",
+                    updated_at=iso_at(T0),
+                    unread=True,
+                )
+            ],
+            now=T0,
+        )
+        self.store.request_refresh(["octo-org/widgets#1"], now=T0)
+        self.store.record_api_call(
+            worker="live", resource="graphql", cost=1, remaining=4999, reset_at=None, status=200, now=T0
+        )
+        self.store.write_heartbeat(pid=1234, version="test", now=T0)
+
+        before_total = sum(
+            int(self.store.conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+            for tbl in PERSONAL_TABLES
+        )
+        self.assertGreater(before_total, 0)
+        deleted = self.store.clear_legacy_personal_tables()
+        self.assertEqual(deleted, before_total)
+        for tbl in PERSONAL_TABLES:
+            count = int(
+                self.store.conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+            )
+            self.assertEqual(count, 0, f"expected 0 rows in {tbl}")
 
 
 if __name__ == "__main__":

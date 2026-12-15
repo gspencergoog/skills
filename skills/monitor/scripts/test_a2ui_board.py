@@ -294,6 +294,21 @@ class TestA2uiBoard(unittest.TestCase):
         approved_item = item_for(already_approved)
         self.assertEqual((approved_item["owner"], approved_item["ownerTone"]), ("", "neutral"))
         self.assertEqual(approved_item["step"], 3)
+        self.assertEqual((approved_item["state"], approved_item["tone"]), ("Ready", "success"))
+
+        stack_blocked_approved = make_snapshot(
+            merge_state="CLEAN",
+            review_decision="APPROVED",
+            approvals=["ditman"],
+            stack_parent="acme/widget#10",
+            stack_parent_state="OPEN",
+            checks=[make_check(status="COMPLETED", conclusion="SUCCESS")],
+        )
+        stack_blocked_item = item_for(stack_blocked_approved)
+        self.assertEqual(
+            (stack_blocked_item["state"], stack_blocked_item["tone"]),
+            ("Stack blocked", "warning"),
+        )
 
         # Draft, merged, or non-code-owner requests keep the pill hidden.
         for snap in (

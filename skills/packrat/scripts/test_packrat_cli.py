@@ -3309,6 +3309,37 @@ class TestRemoteAndHybridCli(unittest.TestCase):
         self.assertNotIn(f"remove `{healthy_db}`", err_text)
         self.assertNotIn("packrat auto-sync off", err_text)
 
+    def test_route_flag_works_on_search_and_repo_list_without_mode_conflict(self) -> None:
+        parser = packrat.build_parser()
+        ns_search = parser.parse_args(
+            ["search", "retry", "--mode", "fts", "--route", "remote"]
+        )
+        self.assertEqual(ns_search.mode, "fts")
+        self.assertEqual(ns_search.routing_mode, "remote")
+        ns_repo = parser.parse_args(["repo", "list", "--mode", "mirror", "--route", "auto"])
+        self.assertEqual(ns_repo.mode, "mirror")
+        self.assertEqual(ns_repo.routing_mode, "auto")
+
+    def test_main_emits_structured_json_error_on_http_helper_error(self) -> None:
+        from models import EXIT_AUTH_EXPIRED, HttpHelperError
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with (
+            mock.patch.object(
+                packrat,
+                "cmd_reader",
+                side_effect=HttpHelperError("auth_expired", "token expired", status=401),
+            ),
+            mock.patch("sys.stdout", out),
+            mock.patch("sys.stderr", err),
+        ):
+            rc = packrat.main(["reader", "--health", "--json"])
+        self.assertEqual(rc, EXIT_AUTH_EXPIRED)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["error"]["code"], "auth_expired")
+        self.assertIn("[auth_expired]", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

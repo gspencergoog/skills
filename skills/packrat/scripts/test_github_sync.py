@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import tempfile
 import time
@@ -11,12 +12,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 from db_store import PackratStore
+from gh_transport import BudgetDeferred
 from github_sync import (
     ADAPTIVE_PAGE_COOLDOWN,
     DISCUSSIONS_DELTA_QUERY,
+    FORBID_PRIVATE_ENV,
     ISSUES_DELTA_QUERY,
     OPEN_PRS_QUERY,
     PAGE_SIZE_LADDER,
+    PRIVATE_REPO_SKIP_REASON,
     PRS_DELTA_QUERY,
     GhAuthProbe,
     GhCommandResult,
@@ -2230,6 +2234,211 @@ class TestMentionQueueing(unittest.TestCase):
                 ("octo-org/widgets", 31, "mention"),
             },
         )
+
+
+class VisibilityRunner:
+    """Answers `GET /repos/{owner}/{name}` and forwards every other call to `inner`."""
+
+    def __init__(
+        self,
+        inner: PagedIssuesRunner,
+        answer: GhCommandResult | Exception,
+    ) -> None:
+        self.inner = inner
+        self.answer = answer
+        self.commands: list[str] = []
+
+    def __call__(self, args: Sequence[str], timeout: int) -> GhCommandResult:
+        cmd = " ".join(args)
+        self.commands.append(cmd)
+        if args[-1] == "repos/octo-org/widgets":
+            if isinstance(self.answer, Exception):
+                raise self.answer
+            return self.answer
+        return self.inner(args, timeout)
+
+    @property
+    def data_commands(self) -> list[str]:
+        """Calls other than the visibility lookup."""
+        return [c for c in self.commands if not c.endswith("repos/octo-org/widgets")]
+
+
+def _visibility(private: bool, *, with_headers: bool = False) -> GhCommandResult:
+    body = json.dumps({"full_name": "octo-org/widgets", "private": private})
+    stdout = f'HTTP/2.0 200 OK\r\nETag: "v1"\r\n\r\n{body}' if with_headers else body
+    return GhCommandResult(returncode=0, stdout=stdout, stderr="")
+
+
+class TestPollIntervalAndPrivateGate(unittest.TestCase):
+    """Tests the malformed `X-Poll-Interval` fallback and the `forbid_private` gate."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = PackratStore(Path(self.tmp.name) / "repos.sqlite")
+        self.addCleanup(self.store.close)
+        repo = self.store.register_repo("octo-org", "widgets")
+        self.store.update_repo_sync_state(
+            repo.repo_id,
+            issues_watermark="2026-10-20T00:00:00Z",
+            prs_watermark="2026-10-20T00:00:00Z",
+            discussions_watermark="2026-10-20T00:00:00Z",
+        )
+        _mark_backfill_complete(self.store, repo.repo_id)
+        self.store.set_state(refetch_open_prs_key(repo.repo_id), None)
+        loaded = self.store.get_repo_by_id(repo.repo_id)
+        assert loaded is not None
+        self.repo = loaded
+
+    def _poll(
+        self, header: str | None, repo: RepoConfig, status: str = "200 OK"
+    ) -> int:
+        lines = [f"HTTP/2.0 {status}", 'ETag: "e1"']
+        if header is not None:
+            lines.append(f"X-Poll-Interval: {header}")
+        stdout = "\r\n".join(lines) + "\r\n\r\n" + ("[]" if status == "200 OK" else "")
+
+        def runner(args: Sequence[str], timeout: int) -> GhCommandResult:
+            return GhCommandResult(returncode=0, stdout=stdout, stderr="")
+
+        poll = poll_repo_events(repo, runner=runner)
+        self.assertIsNone(poll.error)
+        return poll.poll_interval_sec
+
+    def test_malformed_poll_interval_header_falls_back_to_repo_interval(self) -> None:
+        slow = dataclasses.replace(self.repo, poll_interval_sec=90)
+        unset = dataclasses.replace(self.repo, poll_interval_sec=0)
+        self.assertEqual(self._poll("45", slow), 45)
+        for malformed in ("soon", "", "60s", "1.5"):
+            with self.subTest(header=malformed):
+                self.assertEqual(self._poll(malformed, slow), 90)
+                self.assertEqual(self._poll(malformed, unset), 60)
+                self.assertEqual(self._poll(malformed, slow, "304 Not Modified"), 90)
+        self.assertEqual(self._poll(None, slow), 90)
+        self.assertEqual(self._poll(None, unset), 60)
+
+    def _sync(
+        self, answer: GhCommandResult | Exception, **kwargs: object
+    ) -> tuple[SyncStats, VisibilityRunner]:
+        runner = VisibilityRunner(
+            PagedIssuesRunner({None: ([30], False, None)}), answer
+        )
+        stats = sync_github_metadata(
+            self.store,
+            self.repo,
+            runner=runner,
+            **kwargs,  # type: ignore[arg-type]
+        )
+        return stats, runner
+
+    def test_default_sync_makes_no_visibility_lookup(self) -> None:
+        with patch.dict("os.environ", {}, clear=False) as env:
+            env.pop(FORBID_PRIVATE_ENV, None)
+            stats, runner = self._sync(_visibility(private=True))
+        self.assertEqual(stats.issues_upserted, 1)
+        self.assertEqual(len(runner.commands), len(runner.data_commands))
+
+    def test_public_repository_syncs_after_the_lookup(self) -> None:
+        for with_headers in (False, True):
+            with self.subTest(with_headers=with_headers):
+                stats, runner = self._sync(
+                    _visibility(private=False, with_headers=with_headers),
+                    forbid_private=True,
+                    force=True,
+                )
+                self.assertEqual(runner.commands[0], "api -i repos/octo-org/widgets")
+                self.assertEqual(stats.issues_upserted, 1)
+                self.assertEqual((stats.errors, stats.deferred_streams), ([], []))
+                self.assertIsNone(stats.skipped_reason)
+
+    def test_private_repository_stops_before_any_data_call(self) -> None:
+        for with_headers in (False, True):
+            with self.subTest(with_headers=with_headers):
+                stats, runner = self._sync(
+                    _visibility(private=True, with_headers=with_headers),
+                    forbid_private=True,
+                )
+                self.assertEqual(runner.data_commands, [])
+                self.assertEqual(stats.issues_upserted, 0)
+                assert stats.skipped_reason is not None
+                self.assertTrue(
+                    stats.skipped_reason.startswith(f"{PRIVATE_REPO_SKIP_REASON}:")
+                )
+                # Not an error and not a deferral: the caller must not retry.
+                self.assertEqual((stats.errors, stats.deferred), ([], False))
+
+    def test_forbid_private_env_turns_the_gate_on(self) -> None:
+        with patch.dict("os.environ", {FORBID_PRIVATE_ENV: "1"}):
+            stats, runner = self._sync(_visibility(private=True))
+        self.assertEqual(runner.data_commands, [])
+        self.assertIn(PRIVATE_REPO_SKIP_REASON, stats.skipped_reason or "")
+
+    def test_inconclusive_lookup_fails_closed(self) -> None:
+        not_found = GhCommandResult(1, "", "gh: Not Found (HTTP 404)")
+        not_json = GhCommandResult(0, "<html>proxy error</html>", "")
+        no_flag = GhCommandResult(0, '{"full_name": "octo-org/widgets"}', "")
+        for label, answer in (
+            ("not_found", not_found),
+            ("not_json", not_json),
+            ("no_flag", no_flag),
+        ):
+            with self.subTest(answer=label):
+                stats, runner = self._sync(answer, forbid_private=True)
+                self.assertEqual(runner.data_commands, [])
+                self.assertEqual(len(stats.errors), 1)
+                self.assertIn("visibility check failed", stats.errors[0])
+                self.assertFalse(stats.deferred)
+
+    def test_rate_limited_lookup_defers_instead_of_failing(self) -> None:
+        budget_denied = GhCommandResult(
+            1,
+            "",
+            "packrat: deferred_rate_limit (core)",
+            error_kind="deferred_rate_limit",
+        )
+        github_limited = GhCommandResult(1, "", "API rate limit exceeded for user")
+        raised = BudgetDeferred("core", Priority.MIRROR)
+        for label, answer in (
+            ("budget_denied", budget_denied),
+            ("github_limited", github_limited),
+            ("raised", raised),
+        ):
+            with self.subTest(answer=label):
+                stats, runner = self._sync(answer, forbid_private=True)
+                self.assertEqual(runner.data_commands, [])
+                self.assertEqual(stats.errors, [])
+                self.assertEqual(stats.deferred_streams, ["visibility"])
+                self.assertIn("rate_limit", stats.skipped_reason or "")
+
+    def test_backfill_only_checks_visibility_only_when_work_is_pending(self) -> None:
+        runner = VisibilityRunner(
+            PagedIssuesRunner(THREE_ISSUE_PAGES), _visibility(private=True)
+        )
+        # Every backfill is complete: nothing to fetch, so nothing to check.
+        done = sync_backfill_only(
+            self.store, self.repo, runner=runner, forbid_private=True
+        )
+        self.assertEqual(runner.commands, [])
+        self.assertIsNone(done.skipped_reason)
+
+        self.store.set_backfill_state(
+            self.repo.repo_id, "issues", cursor="C1", done_at=None
+        )
+        pending = self.store.get_repo_by_id(self.repo.repo_id)
+        assert pending is not None
+        stats = sync_backfill_only(
+            self.store, pending, runner=runner, forbid_private=True
+        )
+        self.assertEqual(runner.data_commands, [])
+        self.assertEqual(len(runner.commands), 1)
+        self.assertIn(PRIVATE_REPO_SKIP_REASON, stats.skipped_reason or "")
+        self.assertEqual(stats.issues_upserted, 0)
+
+        # Without the gate the same pending backfill walks.
+        with patch.dict("os.environ", {}, clear=False) as env:
+            env.pop(FORBID_PRIVATE_ENV, None)
+            walked = sync_backfill_only(self.store, pending, runner=runner)
+        self.assertEqual(walked.issues_upserted, 4)
 
 
 if __name__ == "__main__":

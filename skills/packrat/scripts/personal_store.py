@@ -138,6 +138,7 @@ class ChangeNotifier:
         self.max_waiters = int(max_waiters)
         self._cond = threading.Condition()
         self._waiters = 0
+        self._epoch = 0
 
     @property
     def active_waiters(self) -> int:
@@ -145,18 +146,29 @@ class ChangeNotifier:
         with self._cond:
             return self._waiters
 
+    @property
+    def epoch(self) -> int:
+        """Monotonic counter incremented on every `notify_all()`."""
+        with self._cond:
+            return self._epoch
+
     def notify_all(self) -> None:
         """Wakes every waiting `/changes` handler after a committed mutation."""
         with self._cond:
+            self._epoch += 1
             self._cond.notify_all()
 
-    def wait_until(self, deadline_mono: float) -> bool:
+    def wait_until(
+        self, deadline_mono: float, *, since_epoch: int | None = None
+    ) -> bool:
         """Waits until notified or `deadline_mono` elapses.
 
         Raises:
             TooManyWaitersError: If `max_waiters` threads are already waiting.
         """
         with self._cond:
+            if since_epoch is not None and self._epoch != since_epoch:
+                return True
             remaining = deadline_mono - time.monotonic()
             if remaining <= 0:
                 return False
@@ -214,38 +226,76 @@ def _parse_seed_repo(
     )
 
 
+_SERVER_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "allowlisted_orgs",
+        "admin_users",
+        "default_git_source",
+        "allowed_git_protocols",
+        "disk_high_water_pct",
+        "hmac_secret_env",
+        "repos",
+    }
+)
+
+
+def _require_str_list(payload: Mapping[str, Any], key: str) -> list[str]:
+    raw = payload.get(key, [])
+    if not isinstance(raw, list) or not all(isinstance(v, str) for v in raw):
+        raise TypeError(f"{key} must be a JSON array of strings.")
+    return raw
+
+
 def load_server_config(path: Path) -> ServerConfig:
-    """Loads and validates a JSON `ServerConfig` file from `path`."""
+    """Loads and strictly validates a JSON `ServerConfig` file from `path`."""
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise TypeError("Server config root must be a JSON object.")
-    orgs_raw = payload.get("allowlisted_orgs", ("a2ui-project", "flutter", "dart-lang"))
+    unknown = sorted(set(payload) - _SERVER_CONFIG_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown server config keys: {unknown}")
+    orgs_raw = _require_str_list(payload, "allowlisted_orgs")
     allowlisted_orgs = tuple(
-        validate_slug(str(o).strip(), "org").lower() for o in orgs_raw
+        validate_slug(o.strip(), "org").lower() for o in orgs_raw
     )
-    admins_raw = payload.get("admin_users", ())
-    admin_users = tuple(str(u).strip().lower() for u in admins_raw if str(u).strip())
-    def_src_raw = str(payload.get("default_git_source", "managed")).strip()
+    admins_raw = _require_str_list(payload, "admin_users")
+    admin_users = tuple(u.strip().lower() for u in admins_raw if u.strip())
+    raw_src = payload.get("default_git_source", "managed")
+    if not isinstance(raw_src, str):
+        raise TypeError("default_git_source must be a string.")
+    def_src_raw = raw_src.strip()
     if def_src_raw not in ("managed", "none"):
         raise ValueError(f"Invalid default_git_source {def_src_raw!r}.")
     default_git_source: Literal["managed", "none"] = (
         "managed" if def_src_raw == "managed" else "none"
     )
-    protos_raw = payload.get("allowed_git_protocols", ("https",))
-    protos = tuple(
-        str(p).strip().lower()
-        for p in protos_raw
-        if str(p).strip().lower() in ("https", "ssh")
+    protos_raw = (
+        _require_str_list(payload, "allowed_git_protocols")
+        if "allowed_git_protocols" in payload
+        else ["https"]
     )
+    protos_list: list[str] = []
+    for p in protos_raw:
+        cleaned = p.strip().lower()
+        if cleaned not in ("https", "ssh"):
+            raise ValueError(f"Unsupported git protocol {p!r}.")
+        protos_list.append(cleaned)
+    protos = tuple(protos_list)
     if not protos:
         raise ValueError("allowed_git_protocols must include 'https' or 'ssh'.")
-    disk_pct = float(payload.get("disk_high_water_pct", 85.0))
-    hmac_env = str(
-        payload.get("hmac_secret_env", "PACKRAT_EDGE_HMAC_KEYS_JSON")
-    ).strip()
+    raw_disk = payload.get("disk_high_water_pct", 85.0)
+    if isinstance(raw_disk, bool) or not isinstance(raw_disk, (int, float)):
+        raise TypeError("disk_high_water_pct must be a number.")
+    disk_pct = float(raw_disk)
+    raw_hmac = payload.get("hmac_secret_env", "PACKRAT_EDGE_HMAC_KEYS_JSON")
+    if not isinstance(raw_hmac, str):
+        raise TypeError("hmac_secret_env must be a string.")
+    hmac_env = raw_hmac.strip()
+    raw_repos = payload.get("repos", [])
+    if not isinstance(raw_repos, list):
+        raise TypeError("repos must be a JSON array.")
     repos = tuple(
-        _parse_seed_repo(entry, default_git_source, protos)
-        for entry in payload.get("repos", ())
+        _parse_seed_repo(entry, default_git_source, protos) for entry in raw_repos
     )
     return ServerConfig(
         allowlisted_orgs=allowlisted_orgs,
@@ -319,7 +369,8 @@ class PersonalStore:
                         self.conn.execute(stmt)
                 self.conn.execute("COMMIT")
             except BaseException:
-                self.conn.execute("ROLLBACK")
+                if self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
                 raise
         except BaseException:
             self.conn.close()
@@ -489,22 +540,22 @@ class PersonalStore:
         now_iso = iso_at(now)
         parsed = _split_item_keys(item_keys)
         current_map = {canon: (repo_name, num) for repo_name, num, canon in parsed}
-        prev_rows = self.conn.execute(
-            """
-            SELECT repo_full_name || '#' || item_number AS item_key,
-                   repo_full_name, item_number
-            FROM user_viewer_sets
-            WHERE viewer_login = ? AND set_name = ?
-            """,
-            (login, set_name),
-        ).fetchall()
-        prev_map = {
-            str(r["item_key"]): (str(r["repo_full_name"]), int(r["item_number"]))
-            for r in prev_rows
-        }
-        added = sorted(set(current_map) - set(prev_map))
-        removed = sorted(set(prev_map) - set(current_map))
         with self._immediate_tx():
+            prev_rows = self.conn.execute(
+                """
+                SELECT repo_full_name || '#' || item_number AS item_key,
+                       repo_full_name, item_number
+                FROM user_viewer_sets
+                WHERE viewer_login = ? AND set_name = ?
+                """,
+                (login, set_name),
+            ).fetchall()
+            prev_map = {
+                str(r["item_key"]): (str(r["repo_full_name"]), int(r["item_number"]))
+                for r in prev_rows
+            }
+            added = sorted(set(current_map) - set(prev_map))
+            removed = sorted(set(prev_map) - set(current_map))
             if removed:
                 self.conn.executemany(
                     """
@@ -830,35 +881,35 @@ class PersonalStore:
         now_iso = iso_at(now)
         tids = [rec.thread_id for rec in rows]
         marks = ",".join("?" for _ in tids)
-        existing = {
-            str(r["thread_id"]): (r["updated_at"], int(r["unread"]))
-            for r in self.conn.execute(
-                f"SELECT thread_id, updated_at, unread FROM user_notifications "
-                f"WHERE owner_id = ? AND thread_id IN ({marks})",
-                [owner_id, *tids],
-            ).fetchall()
-        }
-        changed: list[str] = []
-        values: list[tuple[Any, ...]] = []
-        for rec in rows:
-            state = (rec.updated_at, int(rec.unread))
-            is_new = existing.get(rec.thread_id) != state
-            existing[rec.thread_id] = state
-            values.append(
-                (
-                    owner_id,
-                    rec.thread_id,
-                    rec.reason,
-                    rec.subject_type,
-                    rec.item_key,
-                    rec.updated_at,
-                    int(rec.unread),
-                    now_iso,
-                )
-            )
-            if is_new and rec.item_key:
-                changed.append(rec.item_key)
         with self._immediate_tx():
+            existing = {
+                str(r["thread_id"]): (r["updated_at"], int(r["unread"]))
+                for r in self.conn.execute(
+                    f"SELECT thread_id, updated_at, unread FROM user_notifications "
+                    f"WHERE owner_id = ? AND thread_id IN ({marks})",
+                    [owner_id, *tids],
+                ).fetchall()
+            }
+            changed: list[str] = []
+            values: list[tuple[Any, ...]] = []
+            for rec in rows:
+                state = (rec.updated_at, int(rec.unread))
+                is_new = existing.get(rec.thread_id) != state
+                existing[rec.thread_id] = state
+                values.append(
+                    (
+                        owner_id,
+                        rec.thread_id,
+                        rec.reason,
+                        rec.subject_type,
+                        rec.item_key,
+                        rec.updated_at,
+                        int(rec.unread),
+                        now_iso,
+                    )
+                )
+                if is_new and rec.item_key:
+                    changed.append(rec.item_key)
             self.conn.executemany(
                 """
                 INSERT OR REPLACE INTO user_notifications (
@@ -992,25 +1043,32 @@ class PersonalStore:
     ) -> tuple[int, bool, list[ChangeRecord]]:
         """Returns `(next_seq, truncated, changes)` visible to `(owner_id, viewer_login)`."""
         clean_login = viewer_login.strip().lstrip("@").lower()
-        max_seq = self.max_change_seq()
         if clean_login:
             viewer_sql = "(viewer_login IS NULL OR viewer_login = ?)"
             params: list[Any] = [int(since), clean_login, owner_id, int(limit) + 1]
         else:
             viewer_sql = "viewer_login IS NULL"
             params = [int(since), owner_id, int(limit) + 1]
-        rows = self.conn.execute(
-            f"""
-            SELECT seq, item_key, kind, fields, at
-            FROM user_changes
-            WHERE seq > ?
-              AND {viewer_sql}
-              AND (owner_id IS NULL OR owner_id = ?)
-            ORDER BY seq ASC
-            LIMIT ?
-            """,
-            params,
-        ).fetchall()
+        started_tx = not self.conn.in_transaction
+        if started_tx:
+            self.conn.execute("BEGIN DEFERRED")
+        try:
+            max_seq = self.max_change_seq()
+            rows = self.conn.execute(
+                f"""
+                SELECT seq, item_key, kind, fields, at
+                FROM user_changes
+                WHERE seq > ?
+                  AND {viewer_sql}
+                  AND (owner_id IS NULL OR owner_id = ?)
+                ORDER BY seq ASC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        finally:
+            if started_tx and self.conn.in_transaction:
+                self.conn.execute("COMMIT")
         truncated = len(rows) > limit
         visible = rows[:limit]
         changes: list[ChangeRecord] = []
@@ -1028,7 +1086,8 @@ class PersonalStore:
         if truncated and changes:
             next_seq = changes[-1].seq
         else:
-            next_seq = max(int(since), max_seq)
+            last_visible = changes[-1].seq if changes else 0
+            next_seq = max(int(since), max_seq, last_visible)
         return next_seq, truncated, changes
 
     def caller_temp_rows(

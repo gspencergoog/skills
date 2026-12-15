@@ -6,9 +6,9 @@ import json
 import tempfile
 import time
 import unittest
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import patch
 
 from db_store import PackratStore
@@ -18,6 +18,9 @@ from gh_transport import (
     GhResponse,
     GhTransport,
     RateLimited,
+    make_token_gh_runner,
+    run_gh_command,
+    strip_edge_hmac_env,
 )
 from github_sync import (
     PRS_DELTA_QUERY,
@@ -28,6 +31,7 @@ from github_sync import (
 )
 from models import IssueRecord, TimelineMode
 from rate_budget import Priority, RateBudget
+from sync_runtime import BoundedCmdResult
 from timeline_sync import sync_repo_timelines
 
 _RESET = int(time.time()) + 3600
@@ -546,6 +550,69 @@ class TestAsRunner(_TransportTestCase):
         self.assertTrue(t_stats.deferred)
         self.assertEqual(t_stats.errors, [])
         self.assertEqual((allows_calls, record_calls), (1, 0))
+
+
+class TestSubprocessEnv(unittest.TestCase):
+    """Tests that `gh` subprocesses never inherit the edge-proxy HMAC secrets."""
+
+    SECRETS: ClassVar[Mapping[str, str]] = {
+        "PACKRAT_EDGE_HMAC_KEYS_JSON": '{"k1": "c2VjcmV0"}',
+        "PACKRAT_EDGE_HMAC_KEYS_FILE": "/etc/packrat/keys.json",
+        "PACKRAT_EDGE_HMAC_": "bare prefix",
+    }
+
+    def test_strip_edge_hmac_env_drops_prefixed_and_extra_keys(self) -> None:
+        env = {
+            **self.SECRETS,
+            "PATH": "/usr/bin",
+            "PACKRAT_URL": "https://packrat.example.com",
+            "CUSTOM_EDGE_KEYS": "{}",
+        }
+        before = dict(env)
+        self.assertEqual(
+            strip_edge_hmac_env(env),
+            {
+                "PATH": "/usr/bin",
+                "PACKRAT_URL": "https://packrat.example.com",
+                "CUSTOM_EDGE_KEYS": "{}",
+            },
+        )
+        self.assertEqual(
+            strip_edge_hmac_env(env, extra_keys=("CUSTOM_EDGE_KEYS", "", "MISSING")),
+            {"PATH": "/usr/bin", "PACKRAT_URL": "https://packrat.example.com"},
+        )
+        self.assertEqual(env, before)  # the input mapping is not mutated
+
+    def _captured_env(self, run: Any) -> dict[str, str]:
+        """Runs `run` with the secrets exported and returns the env passed to gh."""
+        captured: list[dict[str, str]] = []
+
+        def fake_bounded(cmd: Sequence[str], **kwargs: Any) -> BoundedCmdResult:
+            captured.append(dict(kwargs["env"]))
+            return BoundedCmdResult(returncode=0, stdout="ok", stderr="")
+
+        with (
+            patch.dict("os.environ", {**self.SECRETS, "PACKRAT_TEST_KEEP": "1"}),
+            patch("gh_transport.run_bounded_subprocess", side_effect=fake_bounded),
+        ):
+            result = run()
+        self.assertEqual(result.stdout, "ok")
+        self.assertEqual(len(captured), 1)
+        return captured[0]
+
+    def test_run_gh_command_strips_edge_hmac_secrets(self) -> None:
+        env = self._captured_env(lambda: run_gh_command(["api", "user"], 5))
+        self.assertFalse([k for k in env if k.startswith("PACKRAT_EDGE_HMAC_")])
+        self.assertEqual(env["PACKRAT_TEST_KEEP"], "1")
+        self.assertEqual(env["GH_PROMPT_DISABLED"], "1")
+
+    def test_token_runner_strips_edge_hmac_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = make_token_gh_runner("ghp_token", Path(tmp) / "gh_empty_config")
+            env = self._captured_env(lambda: runner(["api", "user"], 5))
+        self.assertFalse([k for k in env if k.startswith("PACKRAT_EDGE_HMAC_")])
+        self.assertEqual(env["GH_TOKEN"], "ghp_token")
+        self.assertEqual(env["PACKRAT_TEST_KEEP"], "1")
 
 
 if __name__ == "__main__":

@@ -8,15 +8,15 @@ creating local SQLite databases on read-only paths.
 
 from __future__ import annotations
 
-import csv
-import io
+import contextlib
 import json
 import os
 import random
 import re
-import shutil
+import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -28,9 +28,17 @@ from typing import TYPE_CHECKING, Any, Literal
 
 try:
     from .db_store import DEFAULT_DB_PATH, PackratStore, render_init_sql
+    from .duckdb_runner import (
+        parse_duckdb_json,
+        render_table,
+        resolve_bin,
+        wrap_untrusted_rows,
+    )
     from .models import (
+        API_VERSION,
+        EXIT_AUTH_EXPIRED,
         EXIT_LOCKED_RETRY,
-        UNTRUSTED_PROSE_COLUMNS,
+        PERSONAL_VIEWS,
         ClientConfig,
         HttpHelperError,
         SearchFilters,
@@ -38,13 +46,21 @@ try:
         SqlColumnMeta,
         SqlResponseEnvelope,
         normalize_utc_iso,
-        wrap_untrusted_text,
     )
+    from .sync_runtime import run_bounded_subprocess
 except ImportError:
     from db_store import DEFAULT_DB_PATH, PackratStore, render_init_sql  # type: ignore[no-redef]
+    from duckdb_runner import (  # type: ignore[no-redef]
+        parse_duckdb_json,
+        render_table,
+        resolve_bin,
+        wrap_untrusted_rows,
+    )
     from models import (  # type: ignore[no-redef]
+        API_VERSION,
+        EXIT_AUTH_EXPIRED,
         EXIT_LOCKED_RETRY,
-        UNTRUSTED_PROSE_COLUMNS,
+        PERSONAL_VIEWS,
         ClientConfig,
         HttpHelperError,
         SearchFilters,
@@ -52,8 +68,8 @@ except ImportError:
         SqlColumnMeta,
         SqlResponseEnvelope,
         normalize_utc_iso,
-        wrap_untrusted_text,
     )
+    from sync_runtime import run_bounded_subprocess  # type: ignore[no-redef]
 
 if TYPE_CHECKING:
     from search_engine import SearchMode
@@ -98,9 +114,13 @@ _FORBIDDEN_TYPE_WORDS: frozenset[str] = frozenset(
     }
 )
 _PERSONAL_VIEW_RE = re.compile(
-    r"\b(v_viewer_items|v_watches|v_notifications|v_changes|v_service_health)\b",
+    rf"\b(?:{'|'.join(PERSONAL_VIEWS)})\b",
     re.IGNORECASE,
 )
+_CLIENT_CONFIG_KEYS: frozenset[str] = frozenset(
+    {"mode", "remote_url", "http_cmd", "forward_gh_token", "github_user"}
+)
+_GH_TOKEN_TIMEOUT_S = 5
 _COL_EXPR_TPL = (
     r"(?:LOWER\s*\(\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\.)?"
     r"(?:{cols})(?:\s*\))?"
@@ -160,7 +180,30 @@ def _read_config_dict(cfg_path: Path) -> dict[str, Any]:
     loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
     if not isinstance(loaded, dict):
         raise TypeError(f"Client config {cfg_path} must be a JSON object.")
+    _validate_config_dict(cfg_path, loaded)
     return loaded
+
+
+def _validate_config_dict(cfg_path: Path, data: Mapping[str, Any]) -> None:
+    """Rejects unknown keys and mistyped values so config typos fail loudly.
+
+    Raises:
+        ValueError: If `data` contains a key outside `_CLIENT_CONFIG_KEYS`.
+        TypeError: If a known key holds a value of the wrong JSON type.
+    """
+    unknown = sorted(set(data) - _CLIENT_CONFIG_KEYS)
+    if unknown:
+        raise ValueError(
+            f"Unknown key(s) {unknown} in client config {cfg_path}; "
+            f"expected a subset of {sorted(_CLIENT_CONFIG_KEYS)}."
+        )
+    if "forward_gh_token" in data and not isinstance(data["forward_gh_token"], bool):
+        raise TypeError(
+            f"Client config {cfg_path} `forward_gh_token` must be true or false."
+        )
+    for key in ("mode", "remote_url", "github_user"):
+        if data.get(key) is not None and not isinstance(data[key], str):
+            raise TypeError(f"Client config {cfg_path} `{key}` must be a string.")
 
 
 def _parse_http_cmd(raw: Any) -> tuple[str, ...]:
@@ -265,14 +308,25 @@ def load_client_config(
         mode=mode,
         remote_url=remote_url,
         http_cmd=_parse_http_cmd(data.get("http_cmd")),
-        forward_gh_token=bool(data.get("forward_gh_token", False)),
+        forward_gh_token=data.get("forward_gh_token", False) is True,
         github_user=str(data.get("github_user") or "").strip(),
     )
 
 
 def exit_code_for_http_error(exc: HttpHelperError) -> int:
-    """Maps `HttpHelperError` to the CLI exit code (`3` for retryable lock contention)."""
-    return EXIT_LOCKED_RETRY if exc.code == "database_locked" else 1
+    """Maps `HttpHelperError` to a CLI exit code.
+
+    Returns `EXIT_LOCKED_RETRY` (3) for retryable errors and lock contention,
+    `EXIT_AUTH_EXPIRED` (5) for expired authentication, 2 for other 4xx
+    request errors, and 1 for everything else.
+    """
+    if exc.retryable or exc.code == "database_locked":
+        return EXIT_LOCKED_RETRY
+    if exc.code == "auth_expired":
+        return EXIT_AUTH_EXPIRED
+    if 400 <= exc.status < 500:
+        return 2
+    return 1
 
 
 def _is_token_eligible_url(url: str) -> bool:
@@ -290,19 +344,46 @@ def _default_gh_token_provider() -> str | None:
         "GH_PROMPT_DISABLED": "1",
         "GIT_TERMINAL_PROMPT": "0",
     }
-    try:
-        proc = subprocess.run(
-            ["gh", "auth", "token"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-            env=env,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    token = proc.stdout.strip()
-    return token if proc.returncode == 0 and token else None
+    res = run_bounded_subprocess(
+        ["gh", "auth", "token"], env=env, timeout=_GH_TOKEN_TIMEOUT_S
+    )
+    token = res.stdout.strip()
+    return token if res.returncode == 0 and not res.timed_out and token else None
+
+
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=2.0)
+
+
+def _run_helper_in_session(
+    argv: Sequence[str], input_text: str, timeout: float
+) -> subprocess.CompletedProcess[str]:
+    """Runs `http_cmd` in its own session and kills the whole group on timeout.
+
+    Helpers commonly spawn credential or proxy children; killing only the
+    direct child would leave those holding the output pipes open.
+
+    Raises:
+        OSError: If the helper cannot be started.
+        subprocess.TimeoutExpired: If the helper outlives `timeout`.
+    """
+    with subprocess.Popen(
+        list(argv),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as proc:
+        try:
+            stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+        except BaseException:
+            _kill_process_group(proc)
+            raise
+    return subprocess.CompletedProcess(list(argv), proc.returncode, stdout, stderr)
 
 
 def _header_ci(headers: Mapping[str, Any], name: str) -> str | None:
@@ -387,6 +468,30 @@ def _map_http_error(status: int, resp: Mapping[str, Any]) -> HttpHelperError:
     )
 
 
+def _check_api_version(resp: Mapping[str, Any], url: str) -> None:
+    """Rejects responses advertising a different `X-Packrat-Api-Version`.
+
+    Responses without the header (helpers that drop headers, older proxies)
+    are accepted.
+
+    Raises:
+        HttpHelperError: `version_mismatch` when the header differs from `API_VERSION`.
+    """
+    headers = resp.get("headers")
+    if not isinstance(headers, Mapping):
+        return
+    advertised = _header_ci(headers, "x-packrat-api-version")
+    if advertised is None or advertised.strip() == API_VERSION:
+        return
+    raise HttpHelperError(
+        "version_mismatch",
+        f"Server at {url} speaks packrat API v{advertised.strip()}, "
+        f"but this client speaks v{API_VERSION}; upgrade the older side.",
+        int(resp.get("status") or 0),
+        retryable=False,
+    )
+
+
 class HttpCmdTransport:
     """HTTP v1 client transport using `http_cmd` stdin/stdout JSON or lazy `urllib.request`."""
 
@@ -457,8 +562,9 @@ class HttpCmdTransport:
     def _invoke_subprocess(
         self, argv: Sequence[str], *, input_text: str, timeout: float
     ) -> subprocess.CompletedProcess[str]:
-        runner = self._subprocess_run or subprocess.run
-        return runner(
+        if self._subprocess_run is None:
+            return _run_helper_in_session(argv, input_text, timeout)
+        return self._subprocess_run(
             list(argv),
             input=input_text,
             text=True,
@@ -629,6 +735,7 @@ class HttpCmdTransport:
             resp = self._send_once(
                 method, url, req_headers, encoded_body, timeout_s, output_path
             )
+            _check_api_version(resp, url)
             status = int(resp.get("status") or 0)
             if status in (200, 201, 202, 204, 304):
                 return resp
@@ -1287,11 +1394,12 @@ def route_sql_mode(
             store.close()
         return "local" if refs.issubset(mirror_names) else "remote"
 
+    target: Literal["local", "remote"] = "remote"
     if references_personal_views(sql):
         active_resolver = resolver or SessionTargetResolver(config, resolved_db)
-        return active_resolver.resolve()
-
-    return "remote"
+        target = active_resolver.resolve()
+    sys.stderr.write(f"[packrat] sql target={target}\n")
+    return target
 
 
 def parse_with_remote_specs(specs: Sequence[str]) -> list[tuple[str, str]]:
@@ -1317,50 +1425,8 @@ def parse_with_remote_specs(specs: Sequence[str]) -> list[tuple[str, str]]:
     return parsed
 
 
-def _real_user_home() -> Path | None:
-    try:
-        import pwd
-
-        return Path(pwd.getpwuid(os.getuid()).pw_dir)
-    except (ImportError, KeyError, OSError):
-        return None
-
-
-def _candidate_duckdb_bases(which_bin: str | None) -> list[Path]:
-    bases: list[Path] = [Path.home()]
-    real_home = _real_user_home()
-    if real_home is not None and real_home not in bases:
-        bases.append(real_home)
-    if which_bin:
-        which_parent = Path(which_bin).resolve().parent.parent
-        if which_parent not in bases:
-            bases.append(which_parent)
-    return bases
-
-
-def resolve_duckdb_bin() -> str:
-    """Resolves the DuckDB v2.0 CLI binary before relying on `$HOME`."""
-    env_bin = os.environ.get("DUCKDB_BIN", "").strip()
-    if env_bin:
-        return env_bin
-
-    which_bin = shutil.which("duckdb")
-    rel_candidates = (
-        Path(".local/share/mise/installs/github-duckdb-duckdb/2/duckdb"),
-        Path(".local/share/mise/installs/duckdb/2/duckdb"),
-        Path(".local/share/mise/installs/duckdb/latest/duckdb"),
-        Path(".local/bin/duckdb"),
-    )
-    for base in _candidate_duckdb_bases(which_bin):
-        for rel in rel_candidates:
-            candidate = base / rel
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate)
-
-    homebrew = Path("/opt/homebrew/bin/duckdb")
-    if homebrew.is_file() and os.access(homebrew, os.X_OK):
-        return str(homebrew)
-    return which_bin or str(Path.home() / ".local" / "bin" / "duckdb")
+resolve_duckdb_bin = resolve_bin
+"""Alias of `duckdb_runner.resolve_bin`, kept for existing `remote_client` callers."""
 
 
 def _validate_duckdb_type(raw_type: str) -> str | None:
@@ -1378,10 +1444,10 @@ def _validate_duckdb_type(raw_type: str) -> str | None:
 
 def _write_private_file(path: Path, text: str) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, text.encode("utf-8"))
-    finally:
-        os.close(fd)
+    # A single os.write may write fewer bytes than requested; the buffered
+    # file object loops until the whole payload is written.
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
 
 
 def _stage_remote_view_sql(alias: str, env: SqlResponseEnvelope, tmp_dir: Path) -> str:
@@ -1446,96 +1512,11 @@ def _strip_json_preamble(stdout: str) -> str:
 
 def _parse_duckdb_json(stdout: str) -> list[dict[str, Any]]:
     text = _strip_json_preamble(stdout)
-    if not text:
-        return []
-    rows: list[dict[str, Any]] = []
-    decoder = json.JSONDecoder()
-    idx = 0
-    while idx < len(text):
-        parsed, end = decoder.raw_decode(text, idx)
-        if isinstance(parsed, list):
-            rows = [r for r in parsed if isinstance(r, dict)]
-        idx = end
-        while idx < len(text) and text[idx].isspace():
-            idx += 1
-    return rows
+    return parse_duckdb_json(text) if text else []
 
 
-def _sql_source_ref(row: Mapping[str, Any], col: str) -> str:
-    for key in ("item_key", "source_ref", "full_name"):
-        val = row.get(key)
-        if isinstance(val, str) and val:
-            return val
-    return f"packrat:sql:{col}"
-
-
-def wrap_sql_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Wraps `UNTRUSTED_PROSE_COLUMNS` values in `<untrusted_repo_content>` tags."""
-    wrapped: list[dict[str, Any]] = []
-    for row in rows:
-        out = dict(row)
-        for col, val in row.items():
-            if isinstance(val, str) and col.lower() in UNTRUSTED_PROSE_COLUMNS:
-                out[col] = wrap_untrusted_text(_sql_source_ref(row, col), val)
-        wrapped.append(out)
-    return wrapped
-
-
-def _cell_text(val: Any) -> str:
-    if val is None:
-        return ""
-    if isinstance(val, (dict, list)):
-        return json.dumps(val, ensure_ascii=False)
-    return str(val)
-
-
-def _render_csv(cols: list[str], rows: list[dict[str, Any]]) -> str:
-    buf = io.StringIO()
-    writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow(cols)
-    for row in rows:
-        writer.writerow([_cell_text(row.get(c)) for c in cols])
-    return buf.getvalue()
-
-
-def _render_markdown(cols: list[str], cells: list[list[str]]) -> str:
-    esc = [[c.replace("|", "\\|") for c in r] for r in cells]
-    lines = [
-        "| " + " | ".join(cols) + " |",
-        "|" + "|".join("---" for _ in cols) + "|",
-    ]
-    lines.extend("| " + " | ".join(r) + " |" for r in esc)
-    return "\n".join(lines) + "\n"
-
-
-def _render_box(cols: list[str], cells: list[list[str]]) -> str:
-    widths = [max(len(c), *(len(r[i]) for r in cells)) for i, c in enumerate(cols)]
-    border = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
-    header = "|" + "|".join(f" {c.ljust(w)} " for c, w in zip(cols, widths)) + "|"
-    lines = [border, header, border]
-    lines.extend(
-        "|" + "|".join(f" {v.ljust(w)} " for v, w in zip(r, widths)) + "|"
-        for r in cells
-    )
-    lines.append(border)
-    return "\n".join(lines) + "\n"
-
-
-def render_sql_table(rows: list[dict[str, Any]], fmt: str) -> str:
-    """Renders SQL rows as `json`, `csv`, `markdown`, or `box` text."""
-    if fmt == "json":
-        return json.dumps(rows, ensure_ascii=False, indent=2) + "\n"
-    if not rows:
-        return ""
-    cols = list(rows[0].keys())
-    if fmt == "csv":
-        return _render_csv(cols, rows)
-    cells = [
-        [_cell_text(row.get(c)).replace("\n", "\\n") for c in cols] for row in rows
-    ]
-    if fmt == "markdown":
-        return _render_markdown(cols, cells)
-    return _render_box(cols, cells)
+render_sql_table = render_table
+"""Alias of `duckdb_runner.render_table`, kept for existing `remote_client` callers."""
 
 
 def _strip_init_banner(stdout: str, fmt: str) -> str:
@@ -1582,8 +1563,8 @@ def _format_duckdb_output(
         rows = _parse_duckdb_json(proc.stdout)
     except json.JSONDecodeError:
         return LocalDuckDbResult(0, proc.stdout, proc.stderr, [])
-    wrapped = wrap_sql_rows(rows)
-    return LocalDuckDbResult(0, render_sql_table(wrapped, fmt), proc.stderr, wrapped)
+    wrapped = wrap_untrusted_rows(rows)
+    return LocalDuckDbResult(0, render_table(wrapped, fmt), proc.stderr, wrapped)
 
 
 def run_sql_with_remote(

@@ -1873,140 +1873,42 @@ def _run_local_search(args: argparse.Namespace, filters: Any) -> int:
         store.close()
 
 
+def _duckdb_runner() -> Any:
+    """Lazily imports the shared `duckdb_runner` module."""
+    try:
+        from . import duckdb_runner as mod
+    except ImportError:
+        import duckdb_runner as mod  # type: ignore[no-redef]
+    return mod
+
+
 def _resolve_duckdb_bin() -> str:
-    """Returns the DuckDB CLI binary (`DUCKDB_BIN`, `PATH`, or `~/.local/bin/duckdb`)."""
-    return (
-        os.environ.get("DUCKDB_BIN")
-        or shutil.which("duckdb")
-        or str(Path.home() / ".local" / "bin" / "duckdb")
-    )
+    """Returns the DuckDB CLI binary via shared `duckdb_runner.resolve_bin`."""
+    return str(_duckdb_runner().resolve_bin())
 
 
 def _run_duckdb(
     init_sql_path: Path, fmt_flag: str, query: str
 ) -> subprocess.CompletedProcess[str] | None:
-    """Runs one read-only DuckDB query, writing a stderr line and returning None on launch failure."""
-    try:
-        return subprocess.run(
-            [
-                _resolve_duckdb_bin(),
-                "-batch",
-                "-dark-mode",
-                "-no-stdin",
-                "-init",
-                str(init_sql_path),
-                fmt_flag,
-                ":memory:",
-                query,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        sys.stderr.write(f"Error executing duckdb: {exc}\n")
-        return None
-
-
-def _sql_source_ref(row: dict[str, Any], col: str) -> str:
-    """Picks the most specific identifier of `row` to label wrapped prose with."""
-    for key in ("item_key", "source_ref", "full_name"):
-        val = row.get(key)
-        if isinstance(val, str) and val:
-            return val
-    return f"packrat:sql:{col}"
+    """Runs one read-only DuckDB query via shared `duckdb_runner.run_duckdb`."""
+    return _duckdb_runner().run_duckdb(
+        init_sql_path, fmt_flag, query, duckdb_bin=_resolve_duckdb_bin()
+    )
 
 
 def _wrap_sql_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Wraps string values of untrusted prose columns in `<untrusted_repo_content>`."""
-    prose_cols = _lazy("UNTRUSTED_PROSE_COLUMNS")
-    wrap = _lazy("wrap_untrusted_text")
-    wrapped: list[dict[str, Any]] = []
-    for row in rows:
-        out = dict(row)
-        for col, val in row.items():
-            if isinstance(val, str) and col.lower() in prose_cols:
-                out[col] = wrap(_sql_source_ref(row, col), val)
-        wrapped.append(out)
-    return wrapped
-
-
-def _cell_text(val: Any) -> str:
-    """Renders one SQL cell for text table output."""
-    if val is None:
-        return ""
-    if isinstance(val, (dict, list)):
-        return json.dumps(val, ensure_ascii=False)
-    return str(val)
-
-
-def _render_csv(cols: list[str], rows: list[dict[str, Any]]) -> str:
-    """Renders rows as CSV with a header line."""
-    buf = io.StringIO()
-    writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow(cols)
-    for row in rows:
-        writer.writerow([_cell_text(row.get(c)) for c in cols])
-    return buf.getvalue()
-
-
-def _render_markdown(cols: list[str], cells: list[list[str]]) -> str:
-    """Renders single-line cells as a GitHub-flavored Markdown table."""
-    esc = [[c.replace("|", "\\|") for c in r] for r in cells]
-    lines = [
-        "| " + " | ".join(cols) + " |",
-        "|" + "|".join("---" for _ in cols) + "|",
-    ]
-    lines.extend("| " + " | ".join(r) + " |" for r in esc)
-    return "\n".join(lines) + "\n"
-
-
-def _render_box(cols: list[str], cells: list[list[str]]) -> str:
-    """Renders single-line cells as a fixed-width box table."""
-    widths = [max(len(c), *(len(r[i]) for r in cells)) for i, c in enumerate(cols)]
-    border = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
-    header = "|" + "|".join(f" {c.ljust(w)} " for c, w in zip(cols, widths)) + "|"
-    lines = [border, header, border]
-    lines.extend(
-        "|" + "|".join(f" {v.ljust(w)} " for v, w in zip(r, widths)) + "|"
-        for r in cells
-    )
-    lines.append(border)
-    return "\n".join(lines) + "\n"
+    return list(_duckdb_runner().wrap_untrusted_rows(rows))
 
 
 def _render_sql_table(rows: list[dict[str, Any]], fmt: str) -> str:
-    """Renders wrapped rows as `json`, `csv`, `markdown`, or `box` text without truncating cells."""
-    if fmt == "json":
-        return json.dumps(rows, ensure_ascii=False, indent=2) + "\n"
-    if not rows:
-        return ""
-    cols = list(rows[0].keys())
-    if fmt == "csv":
-        return _render_csv(cols, rows)
-    cells = [
-        [_cell_text(row.get(c)).replace("\n", "\\n") for c in cols] for row in rows
-    ]
-    if fmt == "markdown":
-        return _render_markdown(cols, cells)
-    return _render_box(cols, cells)
+    """Renders wrapped rows as `json`, `csv`, `markdown`, or `box` text."""
+    return str(_duckdb_runner().render_table(rows, fmt))
 
 
 def _parse_duckdb_json(stdout: str) -> list[dict[str, Any]]:
-    """Parses `duckdb -json` output (one JSON array per statement) into the last result set."""
-    rows: list[dict[str, Any]] = []
-    decoder = json.JSONDecoder()
-    idx = 0
-    text = stdout.strip()
-    while idx < len(text):
-        parsed, end = decoder.raw_decode(text, idx)
-        if isinstance(parsed, list):
-            rows = [r for r in parsed if isinstance(r, dict)]
-        idx = end
-        while idx < len(text) and text[idx].isspace():
-            idx += 1
-    return rows
+    """Parses `duckdb -json` output into the last result set."""
+    return list(_duckdb_runner().parse_duckdb_json(stdout))
 
 
 def _run_duckdb_as_of(
@@ -3066,6 +2968,11 @@ def cmd_reader(args: argparse.Namespace) -> int:
     for k, v in merged.items():
         if k not in ordered:
             ordered[k] = v
+    ordered["target"] = (
+        "hybrid"
+        if (local_ops and remote_ops)
+        else ("remote" if remote_ops else "local")
+    )
     print(json.dumps(ordered) if args.json else json.dumps(ordered, indent=2))
     return 0
 
@@ -3114,9 +3021,9 @@ def cmd_live(args: argparse.Namespace) -> int:
     func_name = getattr(args.store_func, "__name__", "")
     if func_name == "cmd_changes" and not db_path.is_file():
         payload: dict[str, Any] = (
-            {"reset": True, "seq": 0}
+            {"reset": True, "seq": 0, "target": "local"}
             if int(args.since) > 0
-            else {"seq": 0, "changes": []}
+            else {"seq": 0, "changes": [], "target": "local"}
         )
         print(json.dumps(payload) if args.json else json.dumps(payload, indent=2))
         return 0
@@ -3133,17 +3040,17 @@ def _add_routing_args(
     is_root: bool = False,
     include_mode: bool = True,
 ) -> None:
-    """Registers `--mode`, `--remote-url`, `--remote`, and `--local` routing flags."""
+    """Registers `--route` (and `--mode` alias where unambiguous), `--remote-url`, `--remote`, and `--local`."""
     str_default: Any = None if is_root else argparse.SUPPRESS
     bool_default: Any = False if is_root else argparse.SUPPRESS
-    if include_mode:
-        parser.add_argument(
-            "--mode",
-            choices=("local", "remote", "auto"),
-            dest="routing_mode",
-            default=str_default,
-            help="Client routing mode (local, remote, or auto).",
-        )
+    route_flags = ("--route", "--mode") if include_mode else ("--route",)
+    parser.add_argument(
+        *route_flags,
+        choices=("local", "remote", "auto"),
+        dest="routing_mode",
+        default=str_default,
+        help="Client routing mode (local, remote, or auto).",
+    )
     parser.add_argument(
         "--remote-url",
         dest="remote_url",
@@ -3734,6 +3641,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     except _lazy("HttpHelperError") as exc:
         sys.stderr.write(f"Error [{exc.code}]: {exc.message}\n")
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "error": {
+                            "code": exc.code,
+                            "message": exc.message,
+                            "status": exc.status,
+                            "retryable": exc.retryable,
+                        }
+                    }
+                )
+            )
         return int(_lazy("exit_code_for_http_error")(exc))
     except sqlite3.OperationalError as exc:
         text = str(exc)

@@ -6,6 +6,7 @@ import json
 import os
 import queue
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -38,6 +39,8 @@ DRAIN_TIMEOUT_SEC = 5.0
 TERM_GRACE_SEC = 2.0
 MAX_WORKER_RSS_BYTES = 2 * 1024 * 1024 * 1024
 _STDERR_RING_BYTES = 4096
+_SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
+"""`SIGKILL`, or `SIGTERM` on platforms (Windows) that do not define it."""
 
 _VALID_KINDS = frozenset(SYMBOL_KINDS)
 _VALID_VISIBILITIES = frozenset(
@@ -351,6 +354,7 @@ class _NdjsonWorker:
         self.spec = spec
         self._stderr_buf: deque[bytes] = deque()
         self._stderr_len = 0
+        self._stderr_lock = threading.Lock()
         self._stdout_queue: queue.Queue[bytes | BaseException | None] = queue.Queue()
         self._proc = self._spawn_process(spec.command, spawn)
         self._stdout_thread = threading.Thread(target=self._pump_stdout, daemon=True)
@@ -365,12 +369,20 @@ class _NdjsonWorker:
         spawn: Callable[..., subprocess.Popen[bytes]] | None,
     ) -> subprocess.Popen[bytes]:
         factory = spawn if spawn is not None else subprocess.Popen
+        # The default spawn gives the worker its own session and process group,
+        # so `_signal_proc` can also reach processes the worker starts (the
+        # tree-sitter worker runs a `ProcessPoolExecutor`). An injected `spawn`
+        # keeps control of how its process is created.
+        session: dict[str, Any] = (
+            {"start_new_session": True} if spawn is None and os.name == "posix" else {}
+        )
         try:
             return factory(
                 list(cmd),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                **session,
             )
         except OSError as exc:
             raise _WorkerUnavailableError("exec-error", str(exc)) from exc
@@ -404,17 +416,20 @@ class _NdjsonWorker:
                 chunk = stream.read(1024)
                 if not chunk:
                     return
-                self._stderr_buf.append(chunk)
-                self._stderr_len += len(chunk)
-                while self._stderr_len > _STDERR_RING_BYTES and self._stderr_buf:
-                    dropped = self._stderr_buf.popleft()
-                    self._stderr_len -= len(dropped)
+                with self._stderr_lock:
+                    self._stderr_buf.append(chunk)
+                    self._stderr_len += len(chunk)
+                    while self._stderr_len > _STDERR_RING_BYTES and self._stderr_buf:
+                        dropped = self._stderr_buf.popleft()
+                        self._stderr_len -= len(dropped)
         except OSError:
             return
 
     def stderr_tail(self) -> str:
         """Returns up to the last 4 KiB of decoded worker stderr."""
-        return b"".join(self._stderr_buf).decode("utf-8", errors="replace").strip()
+        with self._stderr_lock:
+            raw = b"".join(self._stderr_buf)
+        return raw.decode("utf-8", errors="replace").strip()
 
     def _read_json_line(
         self, timeout_sec: float, *, on_timeout_reason: str
@@ -543,11 +558,37 @@ class _NdjsonWorker:
             except OSError:
                 pass
 
+    def _signal_proc(self, sig: int, fallback: Callable[[], Any]) -> None:
+        """Sends `sig` to the worker's whole process group when the worker leads one.
+
+        Killing only the worker would orphan the processes it started, and
+        those keep the stdout and stderr pipes open, so closing the pipes
+        afterwards can block on a reader thread that never sees EOF. When the
+        worker does not lead a group (an injected `spawn`, or a platform
+        without process groups), or the group cannot be signalled, `fallback`
+        signals the worker alone.
+        """
+        pid = self._proc.pid
+        if os.name == "posix":
+            try:
+                if os.getpgid(pid) == pid:
+                    os.killpg(pid, sig)
+                    return
+            except OSError:
+                pass
+        fallback()
+
     def _escalate_wait(self) -> None:
         steps: tuple[tuple[Callable[[], Any], float], ...] = (
             (lambda: None, DRAIN_TIMEOUT_SEC),
-            (self._proc.terminate, TERM_GRACE_SEC),
-            (self._proc.kill, TERM_GRACE_SEC),
+            (
+                lambda: self._signal_proc(signal.SIGTERM, self._proc.terminate),
+                TERM_GRACE_SEC,
+            ),
+            (
+                lambda: self._signal_proc(_SIGKILL, self._proc.kill),
+                TERM_GRACE_SEC,
+            ),
         )
         for action, limit in steps:
             if self._proc.poll() is not None:
@@ -560,10 +601,16 @@ class _NdjsonWorker:
                 continue
 
     def kill(self) -> None:
-        """Force-terminates the child process immediately and closes pipes."""
+        """Force-terminates the child process group immediately and closes pipes.
+
+        The group is signalled while the worker is still unreaped (`returncode`
+        is None), which covers a worker that already crashed but left pool
+        processes holding its pipes. After the worker is reaped its PID may be
+        reused, so the group is never signalled then.
+        """
         try:
-            if self._proc.poll() is None:
-                self._proc.kill()
+            if self._proc.returncode is None:
+                self._signal_proc(_SIGKILL, self._proc.kill)
                 self._proc.wait(timeout=TERM_GRACE_SEC)
         except (OSError, subprocess.TimeoutExpired):
             pass

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -341,6 +342,310 @@ class TestSearchEngine(unittest.TestCase):
             if isinstance(node, ast.Attribute) and node.attr in ("conn", "execute")
         ]
         self.assertEqual(forbidden, [])
+
+    def _seed_chunk(
+        self,
+        store: PackratStore,
+        repo_id: int,
+        chunk_id: str,
+        title: str,
+        text: str,
+    ) -> None:
+        store.upsert_chunks(
+            [
+                TextChunk(
+                    chunk_id=chunk_id,
+                    repo_id=repo_id,
+                    source_kind="issue",
+                    source_ref=chunk_id,
+                    title=title,
+                    text=text,
+                    content_sha256=compute_content_sha256(title, text),
+                    updated_at=utc_now_iso(),
+                )
+            ]
+        )
+
+    def test_stale_vector_cache_readonly_fallback_and_legacy_meta(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            store = PackratStore(cache_dir / "repos.sqlite")
+            try:
+                repo = store.register_repo("octo-org", "widgets")
+                self._seed_chunk(
+                    store,
+                    repo.repo_id,
+                    "octo-org/widgets#issue:1",
+                    "OAuth token refresh",
+                    "OAuth bearer token refresh flow",
+                )
+                embedder = DeterministicHashEmbedder()
+                sync_repo_embeddings(store, None, embedder=embedder)
+                q_vec = embedder.embed_query("OAuth token refresh")
+
+                # Build fresh generation-stamped mmap cache.
+                fresh = search_vector_cosine(
+                    store,
+                    q_vec,
+                    SearchFilters(),
+                    limit=5,
+                    model_id=embedder.model_id,
+                    allow_cache_rebuild=True,
+                )
+                self.assertEqual([cid for cid, _, _ in fresh], ["octo-org/widgets#issue:1"])
+                meta_before = (cache_dir / "vectors.meta.json").read_text(encoding="utf-8")
+
+                # Advance SQLite state so watermark is now stale.
+                self._seed_chunk(
+                    store,
+                    repo.repo_id,
+                    "octo-org/widgets#issue:2",
+                    "Second issue",
+                    "Unrelated content",
+                )
+                sync_repo_embeddings(store, None, embedder=embedder)
+                current_wm = store.vector_cache_watermark()
+                self.assertIsNone(se_mod._try_load_existing_mmap(cache_dir, current_wm))
+                self.assertIsNotNone(se_mod._try_load_existing_mmap(cache_dir, None))
+
+                # Read-only search uses the stale mmap cache instead of stdlib fallback.
+                with mock.patch(
+                    "search_engine._search_vector_stdlib",
+                    side_effect=AssertionError("stdlib fallback must not run"),
+                ):
+                    stale_hits = search_vector_cosine(
+                        store,
+                        q_vec,
+                        SearchFilters(),
+                        limit=5,
+                        model_id=embedder.model_id,
+                        allow_cache_rebuild=False,
+                    )
+                self.assertEqual(
+                    [cid for cid, _, _ in stale_hits], ["octo-org/widgets#issue:1"]
+                )
+                self.assertEqual(
+                    (cache_dir / "vectors.meta.json").read_text(encoding="utf-8"),
+                    meta_before,
+                )
+
+                # Legacy meta without u8_file/scales_file/rowids_file still loads.
+                legacy_dir = cache_dir / "legacy"
+                legacy_dir.mkdir()
+                meta_obj = json.loads(meta_before)
+                (legacy_dir / se_mod._MMAP_U8_FILE).write_bytes(
+                    (cache_dir / meta_obj["u8_file"]).read_bytes()
+                )
+                (legacy_dir / se_mod._MMAP_SCALES_FILE).write_bytes(
+                    (cache_dir / meta_obj["scales_file"]).read_bytes()
+                )
+                (legacy_dir / se_mod._MMAP_ROWIDS_FILE).write_bytes(
+                    (cache_dir / meta_obj["rowids_file"]).read_bytes()
+                )
+                (legacy_dir / se_mod._MMAP_META_FILE).write_text(
+                    json.dumps(
+                        {
+                            "watermark": meta_obj["watermark"],
+                            "count": meta_obj["count"],
+                            "uniform_model_id": meta_obj["uniform_model_id"],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                loaded_legacy = se_mod._try_load_existing_mmap(
+                    legacy_dir, meta_obj["watermark"]
+                )
+                self.assertIsNotNone(loaded_legacy)
+                assert loaded_legacy is not None
+                self.assertEqual(
+                    loaded_legacy["u8_path"], legacy_dir / se_mod._MMAP_U8_FILE
+                )
+            finally:
+                store.close()
+
+    def test_generation_stamped_streaming_mmap_pruning_and_failure_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            store = PackratStore(cache_dir / "repos.sqlite")
+            try:
+                repo = store.register_repo("octo-org", "widgets")
+                embedder = DeterministicHashEmbedder()
+                for i in range(1, 6):
+                    self._seed_chunk(
+                        store,
+                        repo.repo_id,
+                        f"octo-org/widgets#issue:{i}",
+                        f"Auth issue topic_{i}",
+                        f"{'OAuth2 token refresh ' * i}detail variant_{i}",
+                    )
+                sync_repo_embeddings(store, None, embedder=embedder)
+
+                # Rebuild 1: stream across multiple blocks using iter_embeddings_for_mmap.
+                with (
+                    mock.patch.object(se_mod, "_MMAP_BLOCK_ROWS", 2),
+                    mock.patch.object(
+                        store,
+                        "read_all_embeddings_for_mmap",
+                        side_effect=AssertionError("must stream via iter_embeddings_for_mmap"),
+                    ),
+                ):
+                    gen1 = se_mod.rebuild_vector_mmap_cache(store)
+                assert gen1 is not None
+                self.assertEqual(gen1["count"], 5)
+                self.assertTrue((cache_dir / se_mod._MMAP_LOCK_FILE).exists())
+                meta1 = json.loads(
+                    (cache_dir / se_mod._MMAP_META_FILE).read_text(encoding="utf-8")
+                )
+                self.assertIn("u8_file", meta1)
+                self.assertEqual(list(cache_dir.glob("*.tmp*")), [])
+
+                # Verify mmap vs stdlib score parity across streamed blocks.
+                q_vec = embedder.embed_query("OAuth2 token refresh")
+                mmap_hits = search_vector_cosine(
+                    store, q_vec, SearchFilters(), limit=5, model_id=embedder.model_id
+                )
+                with mock.patch("search_engine._ensure_numpy", return_value=False):
+                    stdlib_hits = search_vector_cosine(
+                        store, q_vec, SearchFilters(), limit=5, model_id=embedder.model_id
+                    )
+                self.assertEqual(
+                    [c for c, _, _ in mmap_hits], [c for c, _, _ in stdlib_hits]
+                )
+
+                # Rebuild 2 (gen2): keeps gen1 + gen2.
+                self._seed_chunk(
+                    store, repo.repo_id, "octo-org/widgets#issue:6", "Issue 6", "Sixth text"
+                )
+                sync_repo_embeddings(store, None, embedder=embedder)
+                gen2 = se_mod.rebuild_vector_mmap_cache(store)
+                assert gen2 is not None
+                self.assertTrue(gen1["u8_path"].exists())
+                self.assertTrue(gen2["u8_path"].exists())
+
+                # Rebuild 3 (gen3): prunes gen1, retains gen2 (previous) + gen3 (current).
+                self._seed_chunk(
+                    store, repo.repo_id, "octo-org/widgets#issue:7", "Issue 7", "Seventh text"
+                )
+                sync_repo_embeddings(store, None, embedder=embedder)
+                gen3 = se_mod.rebuild_vector_mmap_cache(store)
+                assert gen3 is not None
+                self.assertFalse(gen1["u8_path"].exists())
+                self.assertTrue(gen2["u8_path"].exists())
+                self.assertTrue(gen3["u8_path"].exists())
+
+                # Mid-stream failure cleans all temp/partial files and preserves gen3 intact.
+                def _failing_stream():
+                    rows = list(store.iter_embeddings_for_mmap())
+                    yield rows[0]
+                    raise OSError("disk full mid-stream")
+
+                failed = se_mod._write_vector_mmap_files(
+                    cache_dir, _failing_stream(), ["bad-wm"]
+                )
+                self.assertIsNone(failed)
+                self.assertEqual(list(cache_dir.glob("*.tmp*")), [])
+                self.assertTrue(gen3["u8_path"].exists())
+                meta_after = json.loads(
+                    (cache_dir / se_mod._MMAP_META_FILE).read_text(encoding="utf-8")
+                )
+                self.assertEqual(meta_after["u8_file"], gen3["u8_path"].name)
+            finally:
+                store.close()
+
+    def test_pending_delete_overfetch_fast_path_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PackratStore(Path(tmp) / "repos.sqlite")
+            try:
+                keep = store.register_repo("octo-org", "keep")
+                drop = store.register_repo("octo-org", "drop")
+                embedder = DeterministicHashEmbedder()
+
+                # Fast path: enough keep hits survive over-fetch without SQLite scan.
+                chunks = [
+                    TextChunk(
+                        chunk_id=f"octo-org/keep#issue:{i}",
+                        repo_id=keep.repo_id,
+                        source_kind="issue",
+                        source_ref=f"octo-org/keep#{i}",
+                        title=f"Keep token {i}",
+                        text=f"Keep vector query target {i}",
+                        content_sha256=compute_content_sha256(
+                            f"Keep token {i}", f"Keep vector query target {i}"
+                        ),
+                        updated_at=utc_now_iso(),
+                    )
+                    for i in range(1, 6)
+                ] + [
+                    TextChunk(
+                        chunk_id=f"octo-org/drop#issue:{i}",
+                        repo_id=drop.repo_id,
+                        source_kind="issue",
+                        source_ref=f"octo-org/drop#{i}",
+                        title="Keep vector query target",
+                        text="Keep vector query target",
+                        content_sha256=compute_content_sha256(
+                            "Keep vector query target", f"drop-{i}"
+                        ),
+                        updated_at=utc_now_iso(),
+                    )
+                    for i in range(1, 4)
+                ]
+                store.upsert_chunks(chunks)
+                sync_repo_embeddings(store, None, embedder=embedder)
+                se_mod.rebuild_vector_mmap_cache(store)
+                store.set_state(f"pending_delete:{drop.repo_id}", "1")
+
+                q_vec = embedder.embed_query("Keep vector query target")
+                with mock.patch(
+                    "search_engine._resolve_filtered_mmap_indices",
+                    wraps=se_mod._resolve_filtered_mmap_indices,
+                ) as spy_resolve:
+                    fast_hits = search_vector_cosine(
+                        store, q_vec, SearchFilters(), limit=3, model_id=embedder.model_id
+                    )
+                    self.assertEqual(len(fast_hits), 3)
+                    self.assertTrue(
+                        all(cid.startswith("octo-org/keep#") for cid, _, _ in fast_hits)
+                    )
+                    spy_resolve.assert_not_called()
+
+                # Fallback path: >400 pending-delete rows dominate top-400 so <limit survive.
+                flood = [
+                    TextChunk(
+                        chunk_id=f"octo-org/drop#issue:{i}",
+                        repo_id=drop.repo_id,
+                        source_kind="issue",
+                        source_ref=f"octo-org/drop#{i}",
+                        title="Keep vector query target",
+                        text="Keep vector query target",
+                        content_sha256=compute_content_sha256(
+                            "Keep vector query target", f"flood-{i}"
+                        ),
+                        updated_at=utc_now_iso(),
+                    )
+                    for i in range(10, 420)
+                ]
+                store.upsert_chunks(flood)
+                sync_repo_embeddings(store, None, embedder=embedder)
+                se_mod.rebuild_vector_mmap_cache(store)
+
+                with mock.patch(
+                    "search_engine._resolve_filtered_mmap_indices",
+                    wraps=se_mod._resolve_filtered_mmap_indices,
+                ) as spy_resolve:
+                    fallback_hits = search_vector_cosine(
+                        store, q_vec, SearchFilters(), limit=3, model_id=embedder.model_id
+                    )
+                    self.assertEqual(len(fallback_hits), 3)
+                    self.assertTrue(
+                        all(
+                            cid.startswith("octo-org/keep#")
+                            for cid, _, _ in fallback_hits
+                        )
+                    )
+                    self.assertEqual(spy_resolve.call_count, 1)
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

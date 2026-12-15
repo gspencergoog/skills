@@ -297,7 +297,7 @@ python3 <skill-dir>/scripts/packrat.py install-cli
       --repo octo-org/widgets --allow-older
     ```
 
-    Full syntax: `packrat [--db <dest-sqlite-path>] import <src-sqlite-path> [--repo <owner>/<name> ...] [--path <local-checkout-dir>] [--allow-older] [--dry-run] [--progress {auto,plain,off}] [-q|--quiet] [--json]`. By default, `import` merges every `mirror` repository in `<src-sqlite-path>`. Repeatable or comma-separated `--repo` flags match `owner/name`, a source alias, or an unambiguous short name. Naming an `items` or unknown repository exits `2`, as do source schemas outside versions `11` through `14`.
+    Full syntax: `packrat [--db <dest-sqlite-path>] import <src-sqlite-path> [--repo <owner>/<name> ...] [--path <local-checkout-dir>] [--allow-older] [--dry-run] [--progress {auto,plain,off}] [-q|--quiet] [--json]`. By default, `import` merges every `mirror` repository in `<src-sqlite-path>`. Repeatable or comma-separated `--repo` flags match `owner/name`, a source alias, or an unambiguous short name. Naming an `items` or unknown repository exits `2`, as do source schemas outside versions `11` through `18`.
 
     Dispositions are `added` (new `mirror` row), `promoted` (in-place `items` promotion keeping `repo_id`, leases, and viewer sets), `replaced`, and `skipped_older` (exit `0`). Aborted batches also report `failed` and `not_attempted`. Mirrors compare `FreshnessKey(done_backfills, sync_watermark, has_git_index)`: completed issue, PR, and discussion backfills, newest server-side item watermark (never the local poll clock), then `has_git_index`. Pass `--allow-older` to replace older or equal targets, including the local git index.
 
@@ -336,7 +336,7 @@ python3 <skill-dir>/scripts/packrat.py install-cli
 
 ## Remote & Hybrid Routing (`local | remote | auto`)
 
-Client commands (`status`, `search`, `sql`, `reader`, `repo list|add|remove`, `watch`, `changes`, `refresh`, `export`, and `auth link`) accept `--mode {local,remote,auto}`, `--remote`, `--local`, and `--remote-url <url>` either before or after the subcommand name. Configuration loads from `~/.config/packrat/config.json`, overridden by `PACKRAT_MODE`, `PACKRAT_URL`, and CLI flags (passing a non-default `--db <path>` forces `local` unless `--remote` or `--remote-url` is also passed):
+Client commands (`status`, `search`, `sql`, `reader`, `repo list|add|remove`, `watch`, `changes`, `refresh`, `export`, and `auth link`) accept `--route {local,remote,auto}`, `--remote`, `--local`, and `--remote-url <url>` either before or after the subcommand name (`--mode` remains accepted as a routing alias on commands where `--mode` is not already used for retrieval or repository kind). Configuration loads strictly from `~/.config/packrat/config.json` (unknown keys and wrong JSON types exit `2`), overridden by `PACKRAT_MODE`, `PACKRAT_URL`, and CLI flags (passing a non-default `--db <path>` forces `local` unless `--remote` or `--remote-url` is also passed):
 
 ```json
 {
@@ -350,7 +350,7 @@ Client commands (`status`, `search`, `sql`, `reader`, `repo list|add|remove`, `w
 
 - `local` queries only `repos.sqlite` (opening read-only via `?mode=ro` without creating files when absent).
 - `remote` sends requests to `remote_url` (`/api/v1/*`).
-- `auto` (the default when `remote_url` is set) fans out `search` across local and remote mirrors (picking one winner per `(repo, tier)` watermark), routes `sql` locally when every referenced repository is mirrored locally and remotely otherwise, and pins one live target (`local` when `beat_age_s <= 180`, else `remote`) per session for `reader`, `watch`, `changes`, and `refresh`.
+- `auto` (the default when `remote_url` is set) fans out `search` across local and remote mirrors (picking one winner per `(repo, tier)` watermark), routes `sql` locally when every referenced repository is mirrored locally and remotely otherwise (including unscoped queries with no repository literal, printing `[packrat] sql target=remote` on `stderr`), and resolves the live target (`local` when `beat_age_s <= 180`, else `remote`) per invocation for `reader`, `watch`, `changes`, and `refresh` (multi-call readers should inspect `"target"` and pass `--local` or `--remote` on subsequent calls). See [references/http_api_v1.md](references/http_api_v1.md) for the HTTP v1 wire contract.
 - When `http_cmd` is configured, `packrat` writes `{"method", "url", "headers", "body"?, "timeout_s", "output_path"?}` as JSON to the helper's `stdin` (keeping bearer tokens out of process arguments) and reads `{"status", "headers", "body" | "bytes_written"}` from `stdout`. When `http_cmd` is omitted, `packrat` falls back to stdlib HTTPS/HTTP.
 
 ## Repository modes

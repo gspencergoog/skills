@@ -23,7 +23,7 @@ Tools that support zero-local-DB remote mode (`/monitor`, `code-review`, `plan`,
 - `context`: `{"repo": "owner/name", "files": [...], "exclude_pr": 42, "exclude_head_sha": "..."}` returns `probe`, `hotspots`, `prior_review_threads`, and `related_items` with `<untrusted_repo_content>` wrapping.
 - `review_signals`: `{"repo": "owner/name", "target_pr": 42, "files": [...]}` returns historical review events, thread events, `target_pr_files`, and commit-to-login maps.
 
-When remote authentication expires, `packrat reader`, `watch`, `changes`, and `refresh` exit non-zero with `[auth_expired]` on `stderr`; readers fall back to direct `gh` polling or cached state.
+When remote authentication expires, `packrat reader`, `watch`, `changes`, and `refresh` exit `5` (`EXIT_AUTH_EXPIRED`) with `[auth_expired]` on `stderr` (and structured JSON on `stdout` when `--json` is passed); retryable server/lock errors exit `3`, and `4xx` validation errors (including `unknown_op` for unrecognized reader op keys) exit `2`. `packrat reader` includes `"target": "local" | "remote" | "hybrid"` so multi-call readers can pin subsequent `watch`, `changes`, and `refresh` calls with `--local` or `--remote`. Readers fall back to direct `gh` polling or cached state when remote auth expires.
 
 ## Database location and read-only access
 

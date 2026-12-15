@@ -16,7 +16,7 @@ import dataclasses
 import json
 import os
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -59,11 +59,36 @@ class GhCommandResult:
 
 GhRunner = Callable[[Sequence[str], int], GhCommandResult]
 
+EDGE_HMAC_ENV_PREFIX = "PACKRAT_EDGE_HMAC_"
+"""Prefix of the environment variables that hold edge-proxy HMAC secrets."""
+
+
+def strip_edge_hmac_env(
+    env: Mapping[str, str], extra_keys: Iterable[str] = ()
+) -> dict[str, str]:
+    """Returns a copy of `env` without the edge-proxy HMAC secrets.
+
+    Only the HTTP server verifies `X-Packrat-Edge-Sig`, so child processes
+    (`gh`, `git`, and `packrat sync`) must not inherit the signing keys.
+
+    Args:
+        env: Environment to copy, usually `os.environ`.
+        extra_keys: More variable names to drop, such as a custom
+            `ServerConfig.hmac_secret_env` that does not start with
+            `PACKRAT_EDGE_HMAC_`.
+    """
+    drop = {key for key in extra_keys if key}
+    return {
+        key: value
+        for key, value in env.items()
+        if key not in drop and not key.startswith(EDGE_HMAC_ENV_PREFIX)
+    }
+
 
 def run_gh_command(args: Sequence[str], timeout: int = 20) -> GhCommandResult:
     """Executes gh with non-interactive environment variables and a strict timeout."""
     env = {
-        **os.environ,
+        **strip_edge_hmac_env(os.environ),
         "GH_PROMPT_DISABLED": "1",
         "GIT_TERMINAL_PROMPT": "0",
         "PAGER": "cat",
@@ -98,7 +123,7 @@ def make_token_gh_runner(token: str, empty_config_dir: Path) -> GhRunner:
 
     def _run(args: Sequence[str], timeout: int = 20) -> GhCommandResult:
         env = {
-            **os.environ,
+            **strip_edge_hmac_env(os.environ),
             "GH_TOKEN": clean_token,
             "GITHUB_TOKEN": clean_token,
             "GH_CONFIG_DIR": str(cfg_dir),

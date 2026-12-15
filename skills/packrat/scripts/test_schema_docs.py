@@ -201,6 +201,31 @@ class TestSchemaDocs(unittest.TestCase):
         expected = set(range(MIN_IMPORT_SCHEMA_VERSION + 1, LATEST_SCHEMA_VERSION + 1))
         self.assertEqual(set(IMPORT_ROW_FIXUPS), expected)
 
+    def test_docs_match_import_schema_version_range(self) -> None:
+        """Checks that SKILL.md and schema_and_recipes.md match code schema bounds."""
+        want = f"`{MIN_IMPORT_SCHEMA_VERSION}` through `{LATEST_SCHEMA_VERSION}`"
+        for name, text in (
+            ("schema_and_recipes.md", self.schema_text),
+            ("SKILL.md", (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")),
+        ):
+            self.assertIn(want, text, f"{name} missing schema range {want}")
+
+    def test_http_api_v1_doc_covers_all_server_routes(self) -> None:
+        """Checks that references/http_api_v1.md documents every /api/v1/* route in http_server.py."""
+        api_doc = (SKILL_DIR / "references" / "http_api_v1.md").read_text(
+            encoding="utf-8"
+        )
+        server_src = (SKILL_DIR / "scripts" / "http_server.py").read_text(
+            encoding="utf-8"
+        )
+        code_routes = {
+            r.rstrip("/")
+            for r in re.findall(r'"(/api/v1/[a-z0-9_/-]+)"', server_src)
+        }
+        self.assertTrue(code_routes)
+        for route in sorted(code_routes):
+            self.assertIn(route, api_doc, f"http_api_v1.md missing route {route}")
+
 
 if __name__ == "__main__":
     unittest.main()

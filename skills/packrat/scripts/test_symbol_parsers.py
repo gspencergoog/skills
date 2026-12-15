@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
+import signal
 import stat
 import subprocess
 import tempfile
 import textwrap
+import threading
+import time
+import types
 import unittest
+from collections import deque
+from collections.abc import Callable
 from pathlib import Path
+from typing import Self
 from unittest import mock
 
 import symbol_parsers
@@ -396,6 +405,234 @@ class TestNdjsonWorkerLifecycle(unittest.TestCase):
             self.assertEqual(by_name["dart-analyzer"].status, "passed")
             self.assertEqual(by_name["swift-syntax"].status, "skipped")
             self.assertEqual(by_name["swift-syntax"].detail, "missing-binary")
+
+
+_GRANDCHILD_WORKER = """
+import json, subprocess, sys, time
+# A long-lived grandchild that inherits the worker's stdout and stderr pipes,
+# as a `ProcessPoolExecutor` process of the tree-sitter worker does.
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+with open({pid_file!r}, "w", encoding="utf-8") as handle:
+    handle.write(str(child.pid))
+print(json.dumps({{"ready": True, "protocol": 1, "parser_ids": {{".dart": "dart-analyzer@1"}}}}), flush=True)
+for line in sys.stdin:
+    pass
+# Ignore EOF so shutdown has to escalate past the drain step.
+time.sleep(120)
+"""
+
+
+def _process_gone(pid: int) -> bool:
+    """Returns True when `pid` has exited (a not yet reaped zombie counts as exited)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    state = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    return not state or state.startswith("Z")
+
+
+def _wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return predicate()
+
+
+@unittest.skipUnless(os.name == "posix", "process groups are POSIX only")
+class TestWorkerProcessGroup(unittest.TestCase):
+    """Tests that shutdown signals the worker's whole process group."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        self.pid_file = root / "grandchild.pid"
+        scripts = _setup_fake_dart_worker(
+            root / "scripts", _GRANDCHILD_WORKER.format(pid_file=str(self.pid_file))
+        )
+        self.spec = symbol_parsers._discover_parsers(scripts, host_platform())[
+            "dart-analyzer"
+        ]
+
+    def _start(self) -> tuple[symbol_parsers._NdjsonWorker, int]:
+        worker = symbol_parsers._NdjsonWorker(self.spec)
+        self.addCleanup(self._reap, worker)
+        self.assertTrue(_wait_until(self.pid_file.exists))
+        self.assertTrue(_wait_until(lambda: bool(self.pid_file.read_text().strip())))
+        grandchild = int(self.pid_file.read_text().strip())
+        self.addCleanup(self._kill_pid, grandchild)
+        return worker, grandchild
+
+    @staticmethod
+    def _kill_pid(pid: int) -> None:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+
+    @staticmethod
+    def _reap(worker: symbol_parsers._NdjsonWorker) -> None:
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            worker._proc.kill()
+            worker._proc.wait(timeout=2)
+
+    def _run_bounded(self, action: Callable[[], None], timeout: float = 10.0) -> None:
+        """Runs `action` on a thread so a pipe that never closes fails the test, not hangs it."""
+        thread = threading.Thread(target=action, daemon=True)
+        thread.start()
+        thread.join(timeout)
+        self.assertFalse(thread.is_alive(), "shutdown blocked on an inherited pipe")
+
+    def test_default_spawn_makes_the_worker_a_group_leader(self) -> None:
+        worker, _grandchild = self._start()
+        pid = worker._proc.pid
+        self.assertEqual(os.getpgid(pid), pid)
+        self.assertNotEqual(os.getpgid(pid), os.getpgid(0))
+        self._run_bounded(worker.kill)
+
+    def test_kill_reaches_descendants_holding_the_pipes(self) -> None:
+        worker, grandchild = self._start()
+        self._run_bounded(worker.kill)
+        self.assertTrue(_wait_until(lambda: _process_gone(grandchild)))
+        # With every writer gone the pump threads see EOF and finish.
+        worker._stdout_thread.join(timeout=2)
+        worker._stderr_thread.join(timeout=2)
+        self.assertFalse(worker._stdout_thread.is_alive())
+        self.assertFalse(worker._stderr_thread.is_alive())
+        self.assertIsNotNone(worker._proc.returncode)
+
+    def test_kill_reaches_descendants_of_a_worker_that_already_crashed(self) -> None:
+        worker, grandchild = self._start()
+        # The worker dies on its own; its grandchild keeps the pipes open.
+        os.kill(worker._proc.pid, signal.SIGKILL)
+        self.assertTrue(_wait_until(lambda: _process_gone(worker._proc.pid)))
+        self.assertFalse(_process_gone(grandchild))
+        self._run_bounded(worker.kill)
+        self.assertTrue(_wait_until(lambda: _process_gone(grandchild)))
+
+    def test_close_escalation_terminates_the_whole_group(self) -> None:
+        worker, grandchild = self._start()
+        with (
+            mock.patch.object(symbol_parsers, "DRAIN_TIMEOUT_SEC", 0.05),
+            mock.patch.object(symbol_parsers, "TERM_GRACE_SEC", 1.0),
+        ):
+            self._run_bounded(worker.close)
+        self.assertTrue(_wait_until(lambda: _process_gone(grandchild)))
+        self.assertEqual(worker._proc.returncode, -signal.SIGTERM)
+
+    def test_signal_proc_falls_back_when_worker_is_not_a_group_leader(self) -> None:
+        spawn_kwargs: list[dict[str, object]] = []
+
+        def spawn(cmd: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+            spawn_kwargs.append(kwargs)
+            return subprocess.Popen(cmd, **kwargs)  # type: ignore[call-overload]
+
+        worker = symbol_parsers._NdjsonWorker(self.spec, spawn=spawn)
+        self.addCleanup(self._reap, worker)
+        self.assertTrue(_wait_until(self.pid_file.exists))
+        self.assertTrue(_wait_until(lambda: bool(self.pid_file.read_text().strip())))
+        self.addCleanup(self._kill_pid, int(self.pid_file.read_text().strip()))
+        # An injected spawn keeps the worker in this test's own process group.
+        self.assertNotIn("start_new_session", spawn_kwargs[0])
+        self.assertEqual(os.getpgid(worker._proc.pid), os.getpgid(0))
+
+        fallbacks: list[str] = []
+        with mock.patch.object(symbol_parsers.os, "killpg") as killpg:
+            worker._signal_proc(signal.SIGTERM, lambda: fallbacks.append("terminate"))
+        killpg.assert_not_called()
+        self.assertEqual(fallbacks, ["terminate"])
+        # Outside a group of its own, `kill()` cannot reach the grandchild.
+        self._kill_pid(int(self.pid_file.read_text().strip()))
+        self._run_bounded(worker.kill)
+
+    def test_signal_proc_falls_back_when_the_group_cannot_be_signalled(self) -> None:
+        worker, _grandchild = self._start()
+        fallbacks: list[str] = []
+        with mock.patch.object(
+            symbol_parsers.os, "killpg", side_effect=PermissionError("denied")
+        ):
+            worker._signal_proc(signal.SIGTERM, lambda: fallbacks.append("terminate"))
+        self.assertEqual(fallbacks, ["terminate"])
+        self._run_bounded(worker.kill)
+
+
+class _CountingLock:
+    """Context manager that counts how often it is entered."""
+
+    def __init__(self) -> None:
+        self.entered = 0
+        self.held = False
+
+    def __enter__(self) -> Self:
+        self.entered += 1
+        self.held = True
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.held = False
+
+
+class TestWorkerStderrRing(unittest.TestCase):
+    """Tests that the stderr ring buffer is only touched under its lock."""
+
+    def test_pump_and_tail_hold_the_stderr_lock(self) -> None:
+        worker = symbol_parsers._NdjsonWorker.__new__(symbol_parsers._NdjsonWorker)
+        lock = _CountingLock()
+        held_during_append: list[bool] = []
+
+        class WatchedDeque(deque):  # type: ignore[type-arg]
+            def append(self, item: bytes) -> None:
+                held_during_append.append(lock.held)
+                super().append(item)
+
+        worker._stderr_buf = WatchedDeque()
+        worker._stderr_len = 0
+        worker._stderr_lock = lock  # type: ignore[assignment]
+        worker._proc = types.SimpleNamespace(  # type: ignore[assignment]
+            stderr=io.BytesIO(b"A" * 6000 + b"tail-marker")
+        )
+        worker._pump_stderr()
+        chunks = len(held_during_append)
+        self.assertEqual(chunks, 6)  # 6011 bytes in 1024-byte reads
+        self.assertTrue(all(held_during_append))
+        self.assertEqual(lock.entered, chunks)
+        self.assertLessEqual(worker._stderr_len, symbol_parsers._STDERR_RING_BYTES)
+        self.assertEqual(worker._stderr_len, sum(len(c) for c in worker._stderr_buf))
+
+        tail = worker.stderr_tail()
+        self.assertEqual(lock.entered, chunks + 1)
+        self.assertTrue(tail.endswith("tail-marker"))
+
+    def test_real_worker_has_a_threading_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts = _setup_fake_dart_worker(
+                Path(tmp),
+                """
+                import json, sys
+                # The pump reads 1024-byte blocks, so write more than one block.
+                sys.stderr.write("boom " * 400)
+                sys.stderr.flush()
+                print(json.dumps({"ready": True, "protocol": 1, "parser_ids": {".dart": "dart-analyzer@1"}}), flush=True)
+                sys.stdin.read()
+                """,
+            )
+            spec = symbol_parsers._discover_parsers(scripts, host_platform())[
+                "dart-analyzer"
+            ]
+            worker = symbol_parsers._NdjsonWorker(spec)
+            try:
+                self.assertIsInstance(worker._stderr_lock, type(threading.Lock()))
+                self.assertTrue(_wait_until(lambda: "boom" in worker.stderr_tail()))
+            finally:
+                worker.close()
 
 
 if __name__ == "__main__":

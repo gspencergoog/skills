@@ -527,6 +527,26 @@ class LiveStoreMixin:
 
     # ----- change feed ---------------------------------------------------------------
 
+    def _emit_personal_changes(
+        self,
+        keys: Sequence[str],
+        kind: str,
+        fields: list[str],
+        now: float | None,
+    ) -> None:
+        """Emits change-feed rows to `self.personal_store` after a `repos.sqlite` commit."""
+        if self.personal_store is None:
+            return
+        for key in keys:
+            self.personal_store.append_change(
+                key,
+                kind,
+                fields,
+                viewer_login=None,
+                owner_id=None,
+                now=now,
+            )
+
     def _append_change_in_tx(
         self, item_key: str, kind: str, fields: Sequence[str], now: float | None
     ) -> int:
@@ -750,13 +770,17 @@ class LiveStoreMixin:
                 ),
             )
 
-    def _note_mirror_pr_change_in_tx(self, pr: Any) -> sqlite3.Row | None:
-        """Appends a "pr" change row when a mirror upsert changes a live PR's fields.
+    def _note_mirror_pr_change_in_tx(
+        self, pr: Any
+    ) -> tuple[sqlite3.Row | None, tuple[str, list[str]] | None]:
+        """Records a "pr" change when a mirror upsert updates a live PR's fields.
 
         Called by `PackratStore._upsert_single_pr` before it writes `pr` (a
         `PrRecord`). Only PRs that live refreshes track (`live_fetched_at` set)
         get change rows, so readers learn about changes the mirror saw first
-        (M2). Fields the mirror leaves unset (None) are not compared.
+        (M2). Fields the mirror leaves unset (None) are not compared. When
+        `self.personal_store` is attached, returns `(old, (key, changed))` so
+        the caller emits to `personal_store` only after `self.conn` commits.
         """
         cols = ", ".join(MIRROR_LIVE_FIELDS)
         old = self.conn.execute(
@@ -764,18 +788,21 @@ class LiveStoreMixin:
             (pr.repo_id, pr.number),
         ).fetchone()
         if old is None or old["live_fetched_at"] is None:
-            return old
+            return old, None
         if str(old["updated_at"] or "") > pr.updated_at:
-            return old
+            return old, None
         changed = [
             f
             for f in MIRROR_LIVE_FIELDS
             if getattr(pr, f) is not None and old[f] != _db_value(getattr(pr, f))
         ]
-        if changed:
-            key = self._item_key_for(pr.repo_id, pr.number)
-            self._append_change_in_tx(key, "pr", changed, None)
-        return old
+        if not changed:
+            return old, None
+        key = self._item_key_for(pr.repo_id, pr.number)
+        if self.personal_store is not None:
+            return old, (key, changed)
+        self._append_change_in_tx(key, "pr", changed, None)
+        return old, None
 
     def upsert_pr_live(
         self, record: PrLiveRecord, now: float | None = None
@@ -1128,8 +1155,10 @@ class LiveStoreMixin:
                 """,
                 rows,
             )
-            for key in changed:
-                self._append_change_in_tx(key, "notification", ["reason"], now)
+            if self.personal_store is None:
+                for key in changed:
+                    self._append_change_in_tx(key, "notification", ["reason"], now)
+        self._emit_personal_changes(changed, "notification", ["reason"], now)
         return changed
 
     def replace_viewer_set(
@@ -1185,8 +1214,10 @@ class LiveStoreMixin:
             self._set_state_in_tx(
                 f"{VIEWER_SET_STATE_PREFIX}{set_name}", now_iso, now_iso
             )
-            for key in [*added, *removed]:
-                self._append_change_in_tx(key, "viewer", [set_name], now)
+            if self.personal_store is None:
+                for key in [*added, *removed]:
+                    self._append_change_in_tx(key, "viewer", [set_name], now)
+        self._emit_personal_changes([*added, *removed], "viewer", [set_name], now)
         return added, removed
 
     def viewer_set_sync_times(self) -> dict[str, str]:
@@ -1374,7 +1405,8 @@ class LiveStoreMixin:
             self.conn.execute("COMMIT")
             return [str(r["item_key"]) for r in rows]
         except BaseException:
-            self.conn.execute("ROLLBACK")
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
             raise
 
     # ----- api calls, heartbeat, service state ---------------------------------------

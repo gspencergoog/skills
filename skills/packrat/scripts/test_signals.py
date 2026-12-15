@@ -455,6 +455,75 @@ class TestPollRepoEvents(_SignalsTestCase):
             "101",
         )
 
+    def _pr5_event_runner(self) -> RoutingRunner:
+        events = [
+            {
+                "id": "100",
+                "type": "PullRequestEvent",
+                "payload": {"number": 5, "pull_request": {"number": 5}},
+            }
+        ]
+        return RoutingRunner(
+            {
+                "/events": lambda _argv: _ok(
+                    _http(
+                        "200 OK",
+                        json.dumps(events),
+                        headers=['ETag: "sig-1"', "X-Poll-Interval: 60"],
+                    )
+                )
+            }
+        )
+
+    def test_personal_store_leases_mark_event_items_hot(self) -> None:
+        from personal_store import PersonalStore
+
+        personal = PersonalStore(Path(self._tmp.name) / "personal.sqlite")
+        self.addCleanup(personal.close)
+        # Only a remote user leases the PR; the store's own `watches` is empty.
+        personal.add_watch(
+            "alice@example.com",
+            "monitor",
+            "c1",
+            ["Octo-Org/Widgets#5"],
+            120,
+            900,
+            now=NOW,
+        )
+        self.assertEqual(self.store.active_watches(NOW), [])
+
+        without = self.poller(self._pr5_event_runner()).poll_repo_events(NOW)
+        self.assertEqual(without.mirror_repos, {self.repo.repo_id})
+        self.assertEqual(without.hot, set())
+
+        self.store.set_state(f"{EVENTS_LAST_ID_KEY_PREFIX}{self.repo.repo_id}", None)
+        self.store.set_state(f"{EVENTS_STATE_KEY_PREFIX}{self.repo.repo_id}", None)
+        combined = self.poller(self._pr5_event_runner()).poll_repo_events(
+            NOW, personal_store=personal
+        )
+        self.assertEqual(combined.hot, {"Octo-Org/Widgets#5"})
+
+    def test_personal_store_leases_merge_with_store_leases(self) -> None:
+        from personal_store import PersonalStore
+
+        personal = PersonalStore(Path(self._tmp.name) / "personal.sqlite")
+        self.addCleanup(personal.close)
+        (leased5,) = self.lease("octo-org/widgets#5")
+        personal.add_watch(
+            "alice@example.com",
+            "monitor",
+            "c1",
+            ["OCTO-ORG/widgets#5"],
+            120,
+            900,
+            now=NOW,
+        )
+        dirty = self.poller(self._pr5_event_runner()).poll_repo_events(
+            NOW, personal_store=personal
+        )
+        # The store's own lease wins the key's letter case; the item is reported once.
+        self.assertEqual(dirty.hot, {leased5})
+
     def test_push_event_on_default_branch_populates_git_repos(self) -> None:
         feature_push = [
             {

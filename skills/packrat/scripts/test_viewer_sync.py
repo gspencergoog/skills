@@ -670,6 +670,47 @@ class TestViewerSync(unittest.TestCase):
         finally:
             personal.close()
 
+    def _two_user_personal_store(self) -> PersonalStore:
+        personal = PersonalStore(self.tmp_dir / "personal.sqlite")
+        self.addCleanup(personal.close)
+        # `active_identities` orders by owner_id, so alice syncs before bob.
+        personal.link_identity("alice@example.com", "alice", verified=True, now=T0)
+        personal.link_identity("bob@example.com", "bob", verified=True, now=T0)
+        return personal
+
+    def test_multi_user_sync_skips_a_failing_user_and_continues(self) -> None:
+        personal = self._two_user_personal_store()
+        sync, transport = self._sync(
+            GhApiError(403, "alice's search is forbidden"),
+            _page(authored=[_pr("me/app", 4)]),
+        )
+        with self.assertLogs("viewer_sync", level="WARNING") as logs:
+            changed = sync.sync_all_users(personal, now=T0)
+        self.assertEqual(changed, ["me/app#4"])
+        self.assertEqual(len(transport.calls), 2)
+        self.assertEqual(personal.viewer_items_for_login("alice"), [])
+        bob_items = personal.viewer_items_for_login("bob", sets=["authored"])
+        self.assertEqual([r["item_key"] for r in bob_items], ["me/app#4"])
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("alice", logs.output[0])
+        self.assertIn("continuing with the next user", logs.output[0])
+
+    def test_multi_user_sync_budget_deferral_still_aborts_the_round(self) -> None:
+        personal = self._two_user_personal_store()
+        for deferral in (
+            BudgetDeferred("graphql", Priority.VIEWER),
+            RateLimited("graphql", Priority.VIEWER, "secondary rate limit"),
+        ):
+            with self.subTest(deferral=type(deferral).__name__):
+                sync, transport = self._sync(
+                    deferral, _page(authored=[_pr("me/app", 4)])
+                )
+                with self.assertRaises(BudgetDeferred):
+                    sync.sync_all_users(personal, now=T0)
+                # Bob's search never ran: the budget is shared by every user.
+                self.assertEqual(len(transport.calls), 1)
+                self.assertEqual(personal.viewer_items_for_login("bob"), [])
+
 
 if __name__ == "__main__":
     unittest.main()
