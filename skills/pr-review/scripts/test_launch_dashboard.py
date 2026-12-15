@@ -1745,6 +1745,54 @@ class TestDashboardDetailsRendering(unittest.TestCase):
         self.assertNotIn("<img", rendered)
         self.assertEqual(rendered.count(" open>"), 1)
 
+    def test_render_description_prior_resolution_nested_deferred_and_addressed_details(
+        self,
+    ):
+        md = "\n".join(
+            [
+                "## Prior Review Resolution",
+                "",
+                "Compared Round 1 against Round 2: 1 addressed, 1 unaddressed, 1 deferred, 1 declined.",
+                "",
+                "| Prior Item | Location | Status | Notes |",
+                "| :--- | :--- | :--- | :--- |",
+                "| M1. Stale doc | `src/a.dart:10` | Unaddressed | Still present |",
+                "",
+                "<details>",
+                "<summary>Deferred and declined items (2, omitted from findings)</summary>",
+                "",
+                "- [Deferred] Recursive `$ref` (`src/b.dart:783`): Author tracked for follow-up.",
+                "- [Declined] Top-level scope (`src/b.dart:1250`): Intentional cross-SDK scope.",
+                "",
+                "</details>",
+                "",
+                "<details>",
+                "<summary>Addressed items (1)</summary>",
+                "",
+                "- **H1. Null guard** (`src/c.dart:12`): Fixed.",
+                "",
+                "</details>",
+            ]
+        )
+        rendered = self._run_js(
+            "console.log(JSON.stringify(renderDescriptionHtml(INPUTS)));", md
+        )
+        self.assertIn(
+            '<details class="md-details desc-section"><summary>Prior Review Resolution</summary>',
+            rendered,
+        )
+        self.assertIn('<td style="text-align:left">Unaddressed</td>', rendered)
+        self.assertIn(
+            '<details class="md-details"><summary>Deferred and declined items (2, omitted from findings)</summary>',
+            rendered,
+        )
+        self.assertIn(
+            '<details class="md-details"><summary>Addressed items (1)</summary>',
+            rendered,
+        )
+        self.assertNotIn("&lt;details&gt;", rendered)
+        self.assertEqual(rendered.count("<details "), 3)
+
     def test_render_pr_description_uses_collapsed_sections(self):
         body = """
 function el() {

@@ -25,7 +25,7 @@ Then, for every `critical` and `high` finding (and **all** findings from any rev
 
 1. Open the cited `File:Line` or `Target` (±10 lines) on disk in the target workspace/checkout with `read_file`.
 2. If a quoted line, symbol, signature, or diagram claim does not match the file on disk, drop the finding or downgrade it to a Question (`Q1…`), and escalate the rest of that reviewer's findings to a full audit regardless of severity.
-3. Record `Citation audit: N checked, M dropped (…)` in `## Summary` (plus any working-tree guard note if applicable).
+3. Record `- **Citation audit**: N checked, M dropped (…)` in `## Review Metadata` in `code-review` (or `Citation audit: N checked, M dropped (…)` in `## Summary` in `design-review`), plus any working-tree guard note if applicable.
 
 ## 4. Reviewer Challenge (`--challenge` only)
 
@@ -34,7 +34,7 @@ When `--challenge` is active and Citation Audit (or a direct read check) refutes
 1. Challenge that reviewer, naming the finding ID and quoting the refuting evidence. Ask it to `"withdraw, or reply with evidence at a tier that supports the severity"`.
 2. Delivery channel: `post_message` + `swarm_wait{since: <last_seq>}` on Tier 1, `resume: "<agentId>"` on Tier 2a, or `send_message` on Tier 2b.
 3. Allow **at most one round trip** per disputed reviewer. A reply that pivots to a different argument without supplying `Executed`, `Read`, `Fetched`, or line-cited `Deduction` evidence for the original claim counts as withdrawn.
-4. Record `N disputed (M withdrawn, K upheld)` in `## Summary`.
+4. Record `- **Challenge**: N disputed (M withdrawn, K upheld)` in `## Review Metadata` in `code-review` (or `N disputed (M withdrawn, K upheld)` in `## Summary` in `design-review`).
 
 ## 5. Multi-Reviewer Merge
 
@@ -55,9 +55,7 @@ When more than one reviewer ran:
 - Bundle recurring patterns first, with one reviewer or many: when 3 or more surviving findings report the same defect pattern, keep one primary finding at the highest surviving severity, anchored to its strongest site, and list the other sites in its `- **Details**:` field as `Other occurrences: path:line, path:line`.
 - Sort findings by severity and number sequentially within each class: `### C1.`, `### H1.`, `### M1.`, `### L1.`. (In `code-review`, `wording` findings sort last within `low`.)
 - Keep at most **3** Questions (`### Q1.` through `### Q3.`), choosing the ones with the highest stated stakes in `Why`. Questions never block the verdict.
-- End `## Summary` with the unified verdict line:
-
-  `Verdict: <Ready | Minor Revisions Needed | Critical Blockers>`
+- Record the unified verdict in `## Review Metadata` (`- **Verdict**: <Ready | Minor Revisions Needed | Critical Blockers>`) in `code-review`, or at the end of `## Summary` (`Verdict: <Ready | Minor Revisions Needed | Critical Blockers>`) in `design-review`:
 
   - `Ready`: zero `critical` or `high` findings.
   - `Minor Revisions Needed`: `medium`/`low` refinements (or `high` items that are bounded revisions rather than fundamental blockers).

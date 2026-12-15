@@ -89,7 +89,7 @@ Tier 2 runs code from the change. It runs only when the change is trusted **and*
 
   Do not use `gh`'s `{owner}/{repo}` placeholders here: `gh api` fills them from the repository of the current directory (or `GH_REPO`), not from the PR under review, so a session running from another checkout would query the wrong repo's PR with the same number. (`gh pr view --json` does not expose this field.) `OWNER`, `MEMBER`, or `COLLABORATOR` means trusted. `CONTRIBUTOR`, `FIRST_TIME_CONTRIBUTOR`, `FIRST_TIMER`, `NONE`, or a failed lookup means untrusted.
 
-Untrusted PRs get Tier 1a (and Tier 1b only if `SAFE_FOR_LOCAL_EXECUTION`), never Tier 2, even with `--verify` or `--max`. No flag overrides this. The review Summary says: "`--verify` limited to Tier 1: PR author is not a repo collaborator" (or "author lookup failed").
+Untrusted PRs get Tier 1a (and Tier 1b only if `SAFE_FOR_LOCAL_EXECUTION`), never Tier 2, even with `--verify` or `--max`. No flag overrides this. Record in `## Review Metadata` (`- **Local checks**:`): "`--verify` limited to Tier 1: PR author is not a repo collaborator" (or "author lookup failed").
 
 ## Throwaway Checkout
 
@@ -184,7 +184,7 @@ git -C "$dir" -c core.hooksPath=/dev/null -c core.fsmonitor=false restore .
 git -C "$dir" -c core.hooksPath=/dev/null -c core.fsmonitor=false clean -fd -e 'review_scratch_*'
 ```
 
-Note the leftover edit in the review Summary, and run Step 5's citation audit across **all** findings from that reviewer (not only `critical` and `high`).
+Note the leftover edit in `## Review Metadata` (`- **Local checks**:`), and run Step 5's citation audit across **all** findings from that reviewer (not only `critical` and `high`).
 
 ## Evidence Format
 

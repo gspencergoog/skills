@@ -20,6 +20,7 @@ from diff_parser import normalize_findings_payload
 from review_engine import (
     ALIGNMENT_HEADINGS,
     DESCRIPTION_BUDGETS,
+    PR_CONTEXT_GRAPHQL_QUERY,
     SectionBudget,
     _apply_hardened_git_env,
     _normalize_origin_base_ref,
@@ -225,6 +226,149 @@ class TestReviewEngine(unittest.TestCase):
         repo_idx = called_cmd.index("repo=67890")
         self.assertEqual(called_cmd[owner_idx - 1], "-f")
         self.assertEqual(called_cmd[repo_idx - 1], "-f")
+
+    @patch("review_engine.run_command")
+    def test_fetch_pr_context_preserves_resolved_by_original_line_and_reply_chain(
+        self, mock_run
+    ):
+        self.assertIn("originalLine", PR_CONTEXT_GRAPHQL_QUERY)
+        self.assertIn("resolvedBy { login }", PR_CONTEXT_GRAPHQL_QUERY)
+
+        long_rationale = "Deferred rationale: " + ("keeps PR focused; " * 45) + "END."
+        graphql_response = {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "number": 4114,
+                        "title": "feat: url security policy",
+                        "body": "Adds policy.",
+                        "state": "OPEN",
+                        "url": "https://github.com/octocat/repo/pull/4114",
+                        "baseRefName": "main",
+                        "headRefName": "feat/url",
+                        "headRefOid": "abc123",
+                        "author": {"login": "pr-author"},
+                        "comments": {"nodes": []},
+                        "reviews": {"nodes": []},
+                        "reviewThreads": {
+                            "totalCount": 3,
+                            "nodes": [
+                                {
+                                    "path": "src/client.py",
+                                    "line": 18,
+                                    "originalLine": 18,
+                                    "isResolved": False,
+                                    "isOutdated": False,
+                                    "resolvedBy": None,
+                                    "comments": {
+                                        "totalCount": 1,
+                                        "nodes": [
+                                            {
+                                                "author": {"login": "reviewer1"},
+                                                "body": "Open thread.",
+                                                "createdAt": "2026-12-11T10:00:00Z",
+                                                "url": "https://github.com/octocat/repo/pull/4114#r1",
+                                            }
+                                        ],
+                                    },
+                                },
+                                {
+                                    "path": "src/binder.py",
+                                    "line": None,
+                                    "originalLine": 783,
+                                    "isResolved": True,
+                                    "isOutdated": True,
+                                    "resolvedBy": {"login": "pr-author"},
+                                    "comments": {
+                                        "totalCount": 3,
+                                        "nodes": [
+                                            {
+                                                "author": {"login": "reviewer1"},
+                                                "body": "Recursive $ref cutoff.",
+                                                "createdAt": "2026-12-11T10:00:00Z",
+                                                "url": "https://github.com/octocat/repo/pull/4114#r2",
+                                            },
+                                            {
+                                                "author": {"login": "pr-author"},
+                                                "body": long_rationale,
+                                                "createdAt": "2026-12-11T12:00:00Z",
+                                                "url": "https://github.com/octocat/repo/pull/4114#r3",
+                                            },
+                                            {
+                                                "author": {"login": "reviewer1"},
+                                                "body": "Please track in issue #99.",
+                                                "createdAt": "2026-12-11T13:00:00Z",
+                                                "url": "https://github.com/octocat/repo/pull/4114#r4",
+                                            },
+                                        ],
+                                    },
+                                },
+                                {
+                                    "path": "src/policy.py",
+                                    "line": 42,
+                                    "originalLine": 42,
+                                    "isResolved": True,
+                                    "isOutdated": False,
+                                    "resolvedBy": None,
+                                    "comments": {
+                                        "totalCount": 1,
+                                        "nodes": [
+                                            {
+                                                "author": {"login": "reviewer1"},
+                                                "body": "Resolved by deleted account.",
+                                                "createdAt": "2026-12-11T10:00:00Z",
+                                                "url": "https://github.com/octocat/repo/pull/4114#r5",
+                                            }
+                                        ],
+                                    },
+                                },
+                            ],
+                        },
+                    }
+                }
+            }
+        }
+        mock_run.return_value = (0, json.dumps(graphql_response), "")
+
+        _, ctx = fetch_pr_context("octocat", "repo", 4114)
+        self.assertTrue(ctx["threads_complete"])
+        self.assertEqual(len(ctx["threads"]), 3)
+
+        open_thread, deferred_thread, deleted_resolver = ctx["threads"]
+        self.assertIsNone(open_thread["resolved_by"])
+        self.assertEqual(open_thread["original_line"], 18)
+
+        self.assertTrue(deferred_thread["is_resolved"])
+        self.assertTrue(deferred_thread["is_outdated"])
+        self.assertIsNone(deferred_thread["line"])
+        self.assertEqual(deferred_thread["original_line"], 783)
+        self.assertEqual(deferred_thread["resolved_by"], "pr-author")
+        self.assertEqual(
+            [c["author"] for c in deferred_thread["comments"]],
+            ["reviewer1", "pr-author", "reviewer1"],
+        )
+        self.assertEqual(deferred_thread["comments"][1]["body"], long_rationale)
+
+        self.assertTrue(deleted_resolver["is_resolved"])
+        self.assertIsNone(deleted_resolver["resolved_by"])
+
+        framed = build_framed_pr_prose(ctx, "deadbeef")
+        framed_deferred = framed["threads"][1]
+        self.assertEqual(framed_deferred["resolved_by"], "pr-author")
+        self.assertIsNone(framed_deferred["line"])
+        self.assertEqual(framed_deferred["original_line"], 783)
+        self.assertEqual(
+            [e["author"] for e in framed_deferred["framed_excerpts"]],
+            ["reviewer1", "pr-author", "reviewer1"],
+        )
+        # Outdated threads fall back to original_line in the fence source tag.
+        self.assertTrue(
+            framed_deferred["framed_excerpts"][0]["framed_body"].startswith(
+                '<untrusted_repo_content_deadbeef source="review_thread:src/binder.py:783">'
+            )
+        )
+        # Longer author rationales (700-1000 chars) are preserved without premature truncation.
+        self.assertIn("END.", framed_deferred["framed_excerpts"][1]["framed_body"])
 
     @patch("review_engine.run_command")
     def test_fetch_pr_context_marks_truncated_threads_incomplete(self, mock_run):
@@ -1416,7 +1560,7 @@ _SAMPLE_BLIND_MD = (
 _CLEAN_REPORT_MD = """# Code Review Report
 
 ## Summary
-Adds retry backoff to the HTTP client. Ring Classification: Ring 1. Review Level: standard. Flags: `--json`. Citation audit: 1 checked, 0 dropped. Verdict: Minor Revisions Needed.
+Adds retry backoff to the HTTP client.
 
 ## Structural Assessment
 - **Implementer**: Clean retry loop structure.
@@ -1448,6 +1592,12 @@ for attempt in range(max(1, max_retries)):
 
 ## Checked and Found Clean
 - Timeout propagation in `src/client.py`: Read - timeout passed to transport call
+
+## Review Metadata
+- **Verdict**: Minor Revisions Needed
+- **Ring**: Ring 1 -> Standard
+- **Flags**: `--json`
+- **Citation audit**: 1 checked, 0 dropped.
 """
 
 
@@ -2128,6 +2278,52 @@ class TestPrepareCodeReview(unittest.TestCase):
         empty_framed = build_framed_pr_prose({"title": "T", "body": ""}, "1234abcd")
         self.assertEqual(empty_framed["failed_ci_log_tails"], [])
 
+    def test_reconcile_preserves_deferred_and_addressed_details_in_prior_resolution(
+        self,
+    ):
+        blind = self.tmp / "blind.md"
+        rec = self.tmp / "rec.json"
+        out = self.tmp / "pr_desc.md"
+        blind.write_text("## Summary\nUpdates policy.\n", encoding="utf-8")
+        prior_md = (
+            "Compared Round 1 against Round 2: 1 addressed, 1 unaddressed, "
+            "1 deferred, 1 declined.\n\n"
+            "| Prior Item | Location | Status | Notes |\n"
+            "| :--- | :--- | :--- | :--- |\n"
+            "| M1. Stale doc | `src/a.dart:10` | Unaddressed | Still present |\n\n"
+            "<details>\n"
+            "<summary>Deferred and declined items (2, omitted from findings)</summary>\n\n"
+            "- [Deferred] Recursive `$ref` (`src/b.dart:783`): Author tracked for follow-up.\n"
+            "- [Declined] Top-level scope (`src/b.dart:1250`): Intentional cross-SDK scope.\n\n"
+            "</details>\n\n"
+            "<details>\n"
+            "<summary>Addressed items (1)</summary>\n\n"
+            "- **H1. Null guard** (`src/c.dart:12`): Fixed in `abc123`.\n\n"
+            "</details>"
+        )
+        rec.write_text(
+            json.dumps(
+                {
+                    "alignment": "MATCHES",
+                    "callouts": [],
+                    "prior_resolution_markdown": prior_md,
+                }
+            ),
+            encoding="utf-8",
+        )
+        reconcile_pr_description(blind, rec, out)
+        rendered = out.read_text(encoding="utf-8")
+        self.assertIn("## Prior Review Resolution", rendered)
+        self.assertIn(
+            "<summary>Deferred and declined items (2, omitted from findings)</summary>",
+            rendered,
+        )
+        self.assertIn("<summary>Addressed items (1)</summary>", rendered)
+        self.assertLess(
+            rendered.index("Deferred and declined items"),
+            rendered.index("Addressed items"),
+        )
+
     def test_stage_failure_cleans_up_temp_diff_dir(self):
         created_dirs: list[Path] = []
         real_mkdtemp = tempfile.mkdtemp
@@ -2534,11 +2730,11 @@ class TestDescriptionBudgets(unittest.TestCase):
                 report_md = tdir / "review_results.md"
                 report_md.write_text(
                     "## Summary\nReview summary.\n\n"
-                    f"Verdict: {verdict_line}\n\n"
                     "## Review Comments\n"
                     f"{finding_md}\n"
                     "## Checked and Found Clean\nNone.\n\n"
-                    "## Recommendations\n- Address comments.\n",
+                    "## Recommendations\n- Address comments.\n\n"
+                    f"## Review Metadata\n- **Verdict**: {verdict_line}\n",
                     encoding="utf-8",
                 )
                 diff_file = tdir / "pr.diff"
@@ -2552,6 +2748,9 @@ class TestDescriptionBudgets(unittest.TestCase):
                 )
                 self.assertEqual(rc, 0)
                 findings_payload = json.loads(out_find.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    findings_payload["review_summary"]["overview"], "Review summary."
+                )
                 self.assertEqual(
                     findings_payload["review_summary"]["verdict"], expected_verdict
                 )

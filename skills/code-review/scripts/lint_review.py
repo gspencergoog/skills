@@ -179,6 +179,10 @@ class Report:
     questions: list[Finding] = field(default_factory=list)
     clean_lines: list[CleanLine] = field(default_factory=list)
     summary_text: str = ""
+    summary_lines: list[tuple[int, str]] = field(default_factory=list)
+    metadata_text: str = ""
+    metadata_fields: dict[str, str] = field(default_factory=dict)
+    metadata_line: int = 0
     structural_text: str = ""
     review_comments_text: str = ""
     review_comments_line: int = 1
@@ -237,6 +241,11 @@ _FIX_HINTS: dict[str, str] = {
     "playbook-feedback-leaked": (
         "Remove the '## Playbook Feedback' section from review_results.md before linting."
     ),
+    "summary-internal-metadata": (
+        "Move internal review metadata (Verdict, Ring, Flags, Citation audit, "
+        "Security gate, Packrat context, Focus Priority, worker names, and Tier 1/2 "
+        "checkout notes) out of '## Summary' and into '## Review Metadata'."
+    ),
     "suggestion-single-fence": (
         "Keep only one fenced replacement block under '- **Suggestion**:' and move any test "
         "block to '- **Repro test**:'."
@@ -262,6 +271,8 @@ def _classify_section(title: str) -> str:
     lowered = title.lower()
     if lowered.startswith("summary"):
         return "summary"
+    if lowered.startswith("review metadata"):
+        return "metadata"
     if lowered.startswith("structural assessment"):
         return "structural"
     if lowered.startswith("review comments"):
@@ -290,6 +301,10 @@ def _record_section_line(
         report.recommendations.append(stripped[2:].strip())
     elif section == "summary":
         report.summary_text += stripped + "\n"
+        if stripped:
+            report.summary_lines.append((lineno, stripped))
+    elif section == "metadata" and stripped:
+        report.metadata_text += stripped + "\n"
     elif section == "structural" and stripped:
         report.structural_text += stripped + "\n"
     elif section == "comments" and current is None and stripped:
@@ -355,6 +370,8 @@ def _enter_section(state: _ParserState, title: str, lineno: int) -> None:
     state.section = _classify_section(title)
     if state.section == "comments":
         state.report.review_comments_line = lineno
+    elif state.section == "metadata":
+        state.report.metadata_line = state.report.metadata_line or lineno
     elif state.section == "playbook_feedback":
         state.report.playbook_feedback_line = (
             state.report.playbook_feedback_line or lineno
@@ -393,6 +410,13 @@ def _handle_unquoted_line(state: _ParserState, stripped: str, lineno: int) -> No
         target.append(finding)
         state.current = finding
         state.current_field = None
+        return
+
+    if field_match and state.section == "metadata" and state.current is None:
+        key = field_match.group(1).strip().lower()
+        val = field_match.group(2).strip()
+        state.report.metadata_fields[key] = val
+        state.report.metadata_text += stripped + "\n"
         return
 
     if field_match and state.current is not None:
@@ -605,7 +629,47 @@ def _check_comment_prose(report: Report, caps: CommentCaps) -> list[Violation]:
     )
 
 
+_SUMMARY_INTERNAL_LABEL_RE = re.compile(
+    r"(?:^|(?<=[.!?;]))[ \t]*(?:-\s+)?(?:🛡️\s*)?(?:\*\*)?"
+    r"(?:ring classification|review level|citation audit|packrat context|"
+    r"pre-execution security gate|security gate|(?:active\s+)?flags(?:\s+in\s+effect)?|"
+    r"(?:overall\s+)?verdict|local checks)(?:\*\*)?\s*:",
+    re.IGNORECASE,
+)
+_SUMMARY_INTERNAL_JARGON_RE = re.compile(
+    r"\bFocus Priority\b|\bPre-Execution Security Gate\b|\bephemeral checkout\b"
+    r"|\bTier\s+[12][ab]?\b|`rev-[abf](?:-\d+)?`"
+)
+
+
+def _check_summary_no_internal_metadata(report: Report) -> list[Violation]:
+    """Rejects internal review process metadata or Verdict lines inside ## Summary."""
+    lines = report.summary_lines or [
+        (i, ln.strip())
+        for i, ln in enumerate(report.summary_text.splitlines(), start=1)
+        if ln.strip()
+    ]
+    violations: list[Violation] = []
+    for lineno, line in lines:
+        match = _SUMMARY_INTERNAL_LABEL_RE.search(
+            line
+        ) or _SUMMARY_INTERNAL_JARGON_RE.search(line)
+        if match:
+            snippet = match.group(0).strip()
+            violations.append(
+                Violation(
+                    "summary-internal-metadata",
+                    f"Internal review metadata ({snippet!r}) found in '## Summary'. "
+                    "Keep '## Summary' strictly peer-facing and move process metadata "
+                    "and Verdict into '## Review Metadata'.",
+                    lineno,
+                )
+            )
+    return violations
+
+
 RULES: list[Callable[[Report], list[Violation]]] = [
+    _check_summary_no_internal_metadata,
     _check_unparsed_comments,
     _check_ids_sequential,
     _check_severity_matches_id,
@@ -724,55 +788,6 @@ def _parse_line_range(line_val: str) -> tuple[int, int]:
     return start, end
 
 
-# Process sentences that code-review's Summary carries for the orchestrator
-# (ring classification banner, Pre-Execution Security Gate status, citation
-# audit tally, Packrat context status, flags in effect, trust/tier limit,
-# clean check, challenge tally, and the closing Verdict label). They are parsed
-# into structured fields and removed from the public overview. Each alternative
-# is anchored to a sentence start and bounded at a sentence end, so prose such
-# as "New Flags: `--dry-run` are wired" or text after the trust-limit sentence
-# is left alone.
-_NESTED_PARENS = r"\((?:[^()\n]|\([^()\n]*\))*\)"
-_FLAG_TOKEN = (
-    r"(?:`[^`\n]*`|--[\w-]+|\*\(none\)\*|\(none\)"
-    r"|\b(?i:none|default|standard|fast|panel|max|verify|claude|challenge|api)\b)"
-)
-_FLAG_ITEM = _FLAG_TOKEN + r"(?:\s*" + _NESTED_PARENS + r")?"
-_SENTENCE_END = r"(?:\.(?=\s|$)|[ \t]*$)"
-INTERNAL_SUMMARY_RE = re.compile(
-    r"(?:^|(?<=[.!?;]))[ \t]*(?:"
-    r"(?:🛡️\s*)?(?:\*\*)?(?i:ring classification|review level)(?:\*\*)?:[^\n]*?"
-    + _SENTENCE_END
-    + r"|(?i:citation audit):[^\n.]*?(?:dropped|verified|none required)(?:\s*"
-    + _NESTED_PARENS
-    + r")?\.?"
-    + r"|(?i:packrat context):[^\n().]*(?:\s*"
-    + _NESTED_PARENS
-    + r")?"
-    + _SENTENCE_END
-    + r"|(?:\*\*)?(?i:(?:active\s+)?flags(?:\s+in\s+effect)?)(?:\*\*)?:\s*"
-    + _FLAG_ITEM
-    + r"(?:(?:\s*[,;]\s*|\s+)(?:and\s+)?"
-    + _FLAG_ITEM
-    + r")*(?:\*\*)?"
-    + _SENTENCE_END
-    + r"|Pre-Execution Security Gate:[^\n.]*?"
-    + _SENTENCE_END
-    + r"|Local execution blocked by Pre-Execution Security Gate[^\n.]*?"
-    + _SENTENCE_END
-    + r"|`--verify`(?: and (?i:tier) 1b)? (?:limited to|skipped)[^\n]*?"
-    + _SENTENCE_END
-    + r"|(?:Both reviewer checkouts|Reviewer checkout) passed the post-verification working-tree clean check(?:\s*"
-    + _NESTED_PARENS
-    + r")?\.?"
-    + r"|\d+ disputed \([^)\n]*\)\.?"
-    + r"|(?:\*\*)?(?i:(?:overall\s+)?verdict)(?:\*\*)?\s*:\s*(?:\*\*)?(?i:critical blockers?|minor revisions? needed|ready|approved?)(?:\*\*)?(?:\s*"
-    + _NESTED_PARENS
-    + r")?(?:\*\*)?\.?"
-    + r")",
-    re.MULTILINE,
-)
-
 FILE_LINK_RE = re.compile(r"\[([^\]]+)\]\(file://[^)\s]+\)")
 MARKDOWN_LINK_EXACT_RE = re.compile(r"^\[([^\]]+)\]\(([^)\s]+)\)$")
 TEMP_REVIEW_CHECKOUT_RE = re.compile(r"^.*/pr-review-[^/]+/(.+)$")
@@ -846,15 +861,14 @@ def _verdict_from_label(
 
 
 def _parse_verdict(
-    summary_text: str,
+    metadata_text: str,
     findings: list[Finding],
     *,
     approve_minor_without_blockers: bool = False,
 ) -> str:
-    """Read the closing `Verdict:` label; fall back to finding severities.
+    """Read the `Verdict` label from `## Review Metadata`; fall back to finding severities.
 
-    The last match wins, so a Summary that mentions an earlier pass's label
-    in prose still exports the label on its closing line. When
+    The last match wins if multiple lines mention a verdict. When
     `approve_minor_without_blockers` is True (`pr` profile), reports with zero
     critical or high findings default to APPROVE while any critical finding
     always exports REQUEST_CHANGES.
@@ -862,7 +876,7 @@ def _parse_verdict(
     severities = {f.severity for f in findings}
     if approve_minor_without_blockers and "critical" in severities:
         return "REQUEST_CHANGES"
-    labels = VERDICT_LINE_RE.findall(summary_text)
+    labels = VERDICT_LINE_RE.findall(metadata_text)
     if labels:
         return _verdict_from_label(
             labels[-1].lower(), severities, approve_minor_without_blockers
@@ -874,25 +888,29 @@ def _parse_verdict(
     return "APPROVE"
 
 
-def _parse_citation_audit(summary_text: str) -> dict[str, int]:
+def _parse_citation_audit(metadata_text: str) -> dict[str, int]:
     m = re.search(
-        r"[Cc]itation audit:\s*(\d+)\s+checked,\s*(\d+)\s+dropped", summary_text
+        r"(?:\*\*)?[Cc]itation audit(?:\*\*)?:\s*(\d+)\s+checked,\s*(\d+)\s+dropped",
+        metadata_text,
     )
     if m:
         return {"checked": int(m.group(1)), "dropped": int(m.group(2))}
     return {"checked": 0, "dropped": 0}
 
 
-def _parse_flags(summary_text: str) -> list[str]:
-    m = re.search(r"[Ff]lags:\s*([^\n\.]+)", summary_text)
+def _parse_flags(metadata_text: str) -> list[str]:
+    m = re.search(
+        r"(?:\*\*)?(?:[Aa]ctive\s+)?[Ff]lags(?:\s+in\s+effect)?(?:\*\*)?:\s*([^\n]+)",
+        metadata_text,
+    )
     if m:
         raw_flags = m.group(1)
         return list(dict.fromkeys(re.findall(r"--[a-z-]+", raw_flags)))
     return []
 
 
-def _parse_focus_themes(summary_text: str) -> list[str]:
-    matches = re.findall(r"`--focus\s+([a-z0-9][a-z0-9:-]*)[^`\n]*`", summary_text)
+def _parse_focus_themes(metadata_text: str) -> list[str]:
+    matches = re.findall(r"`--focus\s+([a-z0-9][a-z0-9:-]*)[^`\n]*`", metadata_text)
     return list(dict.fromkeys(matches))
 
 
@@ -906,11 +924,9 @@ def _parse_structural_assessment(structural_text: str) -> dict[str, str]:
 
 
 def _clean_overview(summary_text: str) -> str:
-    """Strip process sentences and local file:// links paragraph by paragraph."""
+    """Strip local file:// links paragraph by paragraph without altering prose."""
     paragraphs = re.split(r"\n[ \t]*\n", summary_text)
-    cleaned = (
-        _strip_file_links(INTERNAL_SUMMARY_RE.sub("", p)).strip() for p in paragraphs
-    )
+    cleaned = (_strip_file_links(p).strip() for p in paragraphs)
     return "\n\n".join(p for p in cleaned if p)
 
 
@@ -1116,13 +1132,13 @@ def export_report_to_json(
         "review_summary": {
             "overview": cleaned_overview,
             "verdict": _parse_verdict(
-                report.summary_text,
+                report.metadata_text,
                 report.findings,
                 approve_minor_without_blockers=(profile == "pr"),
             ),
-            "citation_audit": _parse_citation_audit(report.summary_text),
-            "flags": _parse_flags(report.summary_text),
-            "focus_themes": _parse_focus_themes(report.summary_text),
+            "citation_audit": _parse_citation_audit(report.metadata_text),
+            "flags": _parse_flags(report.metadata_text),
+            "focus_themes": _parse_focus_themes(report.metadata_text),
             "checked_clean": [_strip_file_links(cl.text) for cl in report.clean_lines],
         },
         "findings": findings_list,

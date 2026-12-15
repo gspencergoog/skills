@@ -41,7 +41,7 @@ In the Structural Assessment, fill in only your own lenses.
 | `riskEscalationMinLines` | 350 substantive lines | Ring 1 and Ring 2 run `--panel` when the diff also has a static risk signal (`concurrency-or-locks`, `auth-or-trust-boundary`, `schema-or-sql`, `subprocess-or-ci-permissions`, or `retry-or-state-machine`); without a signal they stay Standard | Ring 1 and Ring 2 run Standard |
 | `focusMinLines` | 400 substantive lines | Step 2d may give strong themes a dedicated `rev-f*` (`focus_dedicated_allowed`) | Every theme folds into `rev-a` (or `rev-b`) as Focus Priority |
 
-An escalated ring records the matched signals in `ring.risk_signals` and the reason in `ring.gate_reason`, so the Summary can say why a panel ran.
+An escalated ring records the matched signals in `ring.risk_signals` and the reason in `ring.gate_reason`, so `## Review Metadata` can record why a panel ran.
 
 Substantive lines:
 

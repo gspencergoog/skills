@@ -172,13 +172,13 @@ Deliver your completed report once at the end of your pass using the channel for
 - **Tier 2 (Subagent via `invoke_subagent` or Claude Code `Agent` / `Task`)**: Write the report to `rev_<your-name>.md` in your artifact directory or a temporary directory, never in the workspace. Pass the lint gate below, then return the report via `send_message` (or your final subagent return message).
 - **Tier 3 (In-session review)**: Proceed directly to Step 5 synthesis using the drafted sections.
 
-Lint gate (Tiers 1 and 2): run the `lint_review.py --worker` command from your brief's `### Report Format` on your report file. Fix every violation and rerun until it exits 0. If a violation still looks wrong after you check the cited file, keep your text and name the rule in your summary.
+Lint gate (Tiers 1 and 2): run the `lint_review.py --worker` command from your brief's `### Report Format` on your report file. Fix every violation and rerun until it exits 0. If a violation still looks wrong after you check the cited file, keep your text and name the rule in `## Review Metadata`.
 
 Format your report using these exact sections and field labels:
 
 ```markdown
 ## Summary
-<1-2 paragraphs summarizing the changes and architecture. End with a line of the form `Verdict: <Ready | Minor Revisions Needed | Critical Blockers>`.>
+<1-2 peer-facing paragraphs summarizing the changes and architecture. Keep Verdict and all review-process metadata out of this section.>
 
 ## Structural Assessment
 <Include only when the prompt has a Document Review Mandate. Each lens verdict names what you checked and what you found; a bare "no issues" is not a verdict. Downstream impact lists files outside the diff:>
@@ -223,6 +223,9 @@ Format your report using these exact sections and field labels:
 
 ## Recommendations
 - <Key actionable feedback 1>
+
+## Review Metadata
+- **Verdict**: <Ready | Minor Revisions Needed | Critical Blockers>
 - <Key actionable feedback 2>
 
 ## Playbook Feedback

@@ -234,47 +234,6 @@ def extract_source_lines(
     return "".join(extracted).rstrip("\r\n")
 
 
-_NESTED_PARENS = r"\((?:[^()\n]|\([^()\n]*\))*\)"
-_FLAG_TOKEN = (
-    r"(?:`[^`\n]*`|--[\w-]+|\*\(none\)\*|\(none\)"
-    r"|\b(?i:none|default|standard|fast|panel|max|verify|claude|challenge|api)\b)"
-)
-_FLAG_ITEM = _FLAG_TOKEN + r"(?:\s*" + _NESTED_PARENS + r")?"
-_SENTENCE_END = r"(?:\.(?=\s|$)|[ \t]*$)"
-INTERNAL_SUMMARY_RE = re.compile(
-    r"(?:^|(?<=[.!?;]))[ \t]*(?:"
-    r"(?:🛡️\s*)?(?:\*\*)?(?i:ring classification|review level)(?:\*\*)?:[^\n]*?"
-    + _SENTENCE_END
-    + r"|(?i:citation audit):[^\n.]*?(?:dropped|verified|none required)(?:\s*"
-    + _NESTED_PARENS
-    + r")?\.?"
-    + r"|(?i:packrat context):[^\n().]*(?:\s*"
-    + _NESTED_PARENS
-    + r")?"
-    + _SENTENCE_END
-    + r"|(?:\*\*)?(?i:(?:active\s+)?flags(?:\s+in\s+effect)?)(?:\*\*)?:\s*"
-    + _FLAG_ITEM
-    + r"(?:(?:\s*[,;]\s*|\s+)(?:and\s+)?"
-    + _FLAG_ITEM
-    + r")*(?:\*\*)?"
-    + _SENTENCE_END
-    + r"|Pre-Execution Security Gate:[^\n.]*?"
-    + _SENTENCE_END
-    + r"|Local execution blocked by Pre-Execution Security Gate[^\n.]*?"
-    + _SENTENCE_END
-    + r"|`--verify`(?: and (?i:tier) 1b)? (?:limited to|skipped)[^\n]*?"
-    + _SENTENCE_END
-    + r"|(?:Both reviewer checkouts|Reviewer checkout) passed the post-verification working-tree clean check(?:\s*"
-    + _NESTED_PARENS
-    + r")?\.?"
-    + r"|\d+ disputed \([^)\n]*\)\.?"
-    + r"|(?:\*\*)?(?i:(?:overall\s+)?verdict)(?:\*\*)?\s*:\s*(?:\*\*)?(?i:critical blockers?|minor revisions? needed|ready|approved?)(?:\*\*)?(?:\s*"
-    + _NESTED_PARENS
-    + r")?(?:\*\*)?\.?"
-    + r")",
-    re.MULTILINE,
-)
-
 FILE_LINK_RE = re.compile(r"\[([^\]]+)\]\(file://[^)\s]+\)")
 MARKDOWN_LINK_EXACT_RE = re.compile(r"^\[([^\]]+)\]\(([^)\s]+)\)$")
 TEMP_REVIEW_CHECKOUT_RE = re.compile(r"^.*/pr-review-[^/]+/(.+)$")
@@ -350,11 +309,9 @@ def _strip_file_links(text: str) -> str:
 
 
 def _clean_overview_text(summary_text: str) -> str:
-    """Strips internal process sentences and local file:// links paragraph by paragraph."""
+    """Strips local file:// links paragraph by paragraph without altering prose."""
     paragraphs = re.split(r"\n[ \t]*\n", summary_text)
-    cleaned = (
-        _strip_file_links(INTERNAL_SUMMARY_RE.sub("", p)).strip() for p in paragraphs
-    )
+    cleaned = (_strip_file_links(p).strip() for p in paragraphs)
     return "\n\n".join(p for p in cleaned if p)
 
 

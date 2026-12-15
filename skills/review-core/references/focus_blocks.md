@@ -51,7 +51,7 @@ A focus reviewer covers <theme-id>; still report critical or high issues in it, 
 Before running the Step 5 citation audit on a focus reviewer's report, inspect its `## Playbook Feedback`:
 
 - The first line must be `Failure modes checked:` followed by numbers that exist in the assigned playbook (or the inline ad hoc block).
-- A missing line, or numbers the playbook does not have, means the playbook was likely skipped. Audit every finding from that reviewer regardless of severity (just as for a reviewer that failed a clean check), and note it in `## Summary` (for example, `rev-f did not confirm its playbook read; all 4 findings audited`).
+- A missing line, or numbers the playbook does not have, means the playbook was likely skipped. Audit every finding from that reviewer regardless of severity (just as for a reviewer that failed a clean check), and note it in `## Review Metadata` in `code-review` (or `## Summary` in `design-review`, for example, `rev-f did not confirm its playbook read; all 4 findings audited`).
 
 ## Playbook Feedback and Step 5b Proposals
 

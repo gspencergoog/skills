@@ -41,6 +41,7 @@ These review guidelines ensure feedback is actionable, objective, and respectful
 6. **Keep the Review Summary Short**:
    - Write 1-2 short paragraphs: what the PR does, the overall assessment, and the reason for the verdict.
    - Don't list the individual findings. The inline comments already carry them, and approved outside-diff findings are appended under "Broader Context" automatically.
+   - Keep `## Summary` strictly peer-facing in `review_results.md`. Place `Verdict`, ring classification, active flags, citation audit, security gate, `packrat` notes, worker names, and Tier 1/2 local verification notes in `## Review Metadata` instead so internal orchestration details never appear in the GitHub review body.
 
 ---
 
@@ -136,7 +137,7 @@ Stage 2 runs the unanchored `code-review` pass (Step 3.2, reading `code_review_p
    - `UNSTATED` gives `Unstated Scope`: the PR description is empty or minimal, or the diff includes significant additional changes not described by the author.
 2. **`callouts[]`** places each callout as `> [!<kind>]` directly under the named `section`, which must be an existing `##` heading in `blind_description.md` (for example `Summary`, `Quality Assessment`, `Security & Execution Gate`, `Changes`, or `Reviewer Focus & Risks`):
    - `WARNING`: **Conflict / Unstated Behavior**. The PR description or comments claim X, but the diff does Y; or a file change introduces a behavioral side effect not mentioned in the PR description.
-   - `IMPORTANT`: **Unaddressed Review Feedback or Missing Claim**. The PR description claims a fix or test that is absent from the diff, or an open review thread raises a concern that remains unresolved at `HEAD`.
+   - `IMPORTANT`: **Unaddressed Review Feedback or Missing Claim**. The PR description claims a fix or test that is absent from the diff, or an `Unaddressed` or `Partially Addressed` review thread remains active at `HEAD` (do not emit `IMPORTANT` solely for resolved `Deferred` or `Declined` threads).
    - `NOTE`: **Helpful Context from PR Body or Discussion**. Background rationale, linked issue context, or design constraints that explain *why* a non-obvious approach was chosen (or note if `threads_complete` is `false` or `latest_head_sha` moved after Stage 1).
 3. **`stack_markdown`** and **`prior_resolution_markdown`** are optional. The splice places them after `## Intent Alignment`, in that order.
 4. **Put a `## Stack Context` table in `stack_markdown` when `pr_context.json` has a non-null `stack`**. List the members bottom-first (closest to the trunk first), mark the PR under review, and use `gh stack view`'s icons (`✓` merged, `◎` queued, `○` open, `⚠` needs rebase):
@@ -161,17 +162,39 @@ Stage 2 runs the unanchored `code-review` pass (Step 3.2, reading `code_review_p
    - When the PR body says a later PR in the stack handles something, confirm it with `gh pr diff <n>` before accepting the claim; if it is not there, use a `> [!IMPORTANT]` callout.
    - A predecessor that is a draft, closed, or `needs_rebase` is a `> [!NOTE]`. A predecessor whose state is `CLOSED` (not merged) means this PR's base will not land; say so in `## Stack Context`.
    - Do not repeat findings that were already raised and resolved on a predecessor PR.
-5. **Put a `## Prior Review Resolution` section in `prior_resolution_markdown` when re-reviewing (`review_round > 1`) or when `pr_context.json.threads` is non-empty**. Perform this prior-thread audit and three-way merge in Step 3.3 *after* the Step 3.2 full-diff review (`rev-a-2` or in-session Steps 1 through 4) has already generated its unanchored findings. Audit every prior review thread in `pr_context.json.threads` and any archived finding in `prev_review_results.json` against `pr_incremental.diff` and the current checkout (`HEAD`). Start with a count line, include table rows only for items that are not `Addressed` (`Partially Addressed` or `Unaddressed`), and place `Addressed` items inside a nested `<details>` list:
+5. **Put a `## Prior Review Resolution` section in `prior_resolution_markdown` when re-reviewing (`review_round > 1`) or when `pr_context.json.threads` is non-empty**. Perform this prior-thread audit and three-way merge in Step 3.3 *after* the Step 3.2 full-diff review (`rev-a-2` or in-session Steps 1 through 4) has already generated its unanchored findings. Audit every prior review thread in `pr_context.json.threads` (reading `is_resolved`, `resolved_by`, `original_line`, and the full `comments` reply chain) and any archived finding in `prev_review_results.json` against `pr_incremental.diff` and the current checkout (`HEAD`).
+
+   Classify each prior item into one of five statuses:
+
+   - `Addressed`: The code or documentation at `HEAD` fixes the prior issue.
+   - `Partially Addressed`: Part of the prior issue was fixed at `HEAD`, or the fix left a related flaw in the same area (including when the author replied "Fixed" while part of the defect remains).
+   - `Deferred`: The PR author explicitly deferred the item to follow-up work or declared it out of scope for this PR (for example, "Noted, tracked for follow-up..." or linking a follow-up issue) and resolved the thread (`is_resolved: true`), with no subsequent pushback from a reviewer. Also use `Deferred` when a reviewer accepted a deferral and resolved the thread (`resolved_by` is the reviewer).
+   - `Declined` (Won't Fix): The PR author gave a design rationale explaining why the behavior is intentional (for example, cross-SDK consistency or explicit scope) or refuted a false positive, and resolved the thread (`is_resolved: true`), with no subsequent pushback from a reviewer. Also use `Declined` when the reviewer who opened the thread (or another human reviewer, `resolved_by != author`) dismissed it directly without an unresolved follow-up question.
+   - `Unaddressed`: The defect still exists at `HEAD` and any of these hold:
+     - The thread is still open (`is_resolved: false`), even if the author proposed deferring or declining it without resolving.
+     - The thread was resolved silently by the PR author (`is_resolved: true`, `resolved_by` is the PR author or unknown) with no reply explaining a deferral or design rationale.
+     - A reviewer pushed back after the author's deferral or rationale (the latest reply disputes the deferral, whether the thread stays open or was re-resolved without addressing the pushback).
+     - The author replied "Fixed" (or similar) and resolved the thread, yet inspecting `HEAD` shows the defect is still unchanged.
+
+   Start `## Prior Review Resolution` with a count line. Include table rows **only** for active items (`Partially Addressed` or `Unaddressed`; omit the table if none exist). Place resolved `Deferred` and `Declined` items in their own collapsed `<details>` block (separate from `Addressed` items and from the active table) so the human reviewer retains full visibility in the dashboard without generating duplicate findings, and place `Addressed` items in a separate `<details>` block (omit either `<details>` block when its count is zero):
 
    ```markdown
    ## Prior Review Resolution
 
-   Compared Round 1 (`4bd4b791`) against Round 2 (`312a49ba`): 1 addressed, 1 partially addressed, 1 unaddressed.
+   Compared Round 1 (`4bd4b791`) against Round 2 (`312a49ba`): 1 addressed, 1 partially addressed, 1 unaddressed, 1 deferred, 1 declined.
 
    | Prior Item | Location | Status | Notes |
    | :--- | :--- | :--- | :--- |
    | M1. Race in `dispose()` | `src/client.ts:88` | Partially Addressed | Lock added, but error path skips release |
    | M2. Unused export `LegacyConfig` | `src/index.ts:14` | Unaddressed | Still exported at `HEAD` (open thread) |
+
+   <details>
+   <summary>Deferred and declined items (2, omitted from findings)</summary>
+
+   - [Deferred] Recursive `$ref` cycle cutoff (`src/binder.ts:783`): Author tracked for follow-up hardening (`resolved_by: author`).
+   - [Declined] Top-level `UrlPropertyMap` scope (`src/binder.ts:1250`): Author explained intentional cross-SDK scope (`resolved_by: author`).
+
+   </details>
 
    <details>
    <summary>Addressed items (1)</summary>
@@ -181,9 +204,15 @@ Stage 2 runs the unanchored `code-review` pass (Step 3.2, reading `code_review_p
    </details>
    ```
 
-   When synthesizing `review_results.md` in Step 3.3 (`code-review` Step 5), reconcile this table with the unanchored Step 3.2 full-diff review (`rev-a-2` or in-session Steps 1 through 4) using the three-way merge rules:
-   - **Both Fresh Review and Prior Audit flag the same defect**: Merge into a single finding in `review_results.md` at the higher severity, keeping the fresh review's `HEAD` line anchor and `Evidence` tier. Prefix its heading with `[Unaddressed]`, `[Partially Addressed]`, or `[Unaddressed (open thread)]` and adapt `Body` and `Suggestion` to state what remains broken at `HEAD`.
-   - **Only Prior Audit flags an unaddressed or partially addressed item**: Verify it at `HEAD` with `Read` evidence and carry it forward into `review_results.md` as a single finding so reviewer variance never drops an unfixed defect.
-   - **Addressed items**: Record in `## Prior Review Resolution` (in `pr_description.md`) and `## Checked and Found Clean` (in `review_results.md`), never as findings.
+   When synthesizing `review_results.md` in Step 3.3 (`code-review` Step 5), reconcile this audit with the unanchored Step 3.2 full-diff review (`rev-a-2` or in-session Steps 1 through 4) using the three-way merge rules:
+   - **Fresh Review matches an `Unaddressed` or `Partially Addressed` prior thread**: Merge into a single finding in `review_results.md` at the higher severity, keeping the fresh review's `HEAD` line anchor and `Evidence` tier. Prefix its heading with `[Unaddressed]`, `[Partially Addressed]`, or `[Unaddressed (open thread)]` and adapt `Body` and `Suggestion` to state what remains broken at `HEAD`.
+   - **Fresh Review matches a resolved `Deferred` or `Declined` prior thread**: Omit the already-deferred or declined defect from `review_results.md` rather than re-nagging the author; keep it visible in the `Deferred and declined items` `<details>` block in `pr_description.md`. When a fresh finding bundles a genuinely new defect alongside a deferred or declined one (for example, `Catalog._checkUrlAnnotations` skipping top-level `theme` alongside a deferred `inlineLocalRefs` ordering change), split the finding and keep only the new defect with its own `HEAD` line anchor, `Body`, `Why`, and `Suggestion`. Re-raise a resolved `Deferred` or `Declined` thread only under two narrow exceptions:
+     1. A verified `Critical` security vulnerability, data-corruption bug, or crash where the author's deferral or decline rationale relied on a factually wrong premise at `HEAD` (`Read` or `Executed` evidence).
+     2. A subsequent commit expanded or worsened the deferred or declined defect beyond the scope the author addressed in their prior reply.
+     When an exception applies, cite the specific factual discrepancy or new regression instead of repeating the original thread verbatim. (Unresolved threads where a reviewer pushed back, silent author resolutions, and unfixed "Fixed" claims are already classified as `Unaddressed` or `Partially Addressed` and handled by the active merge rules.)
+   - **Only Prior Audit flags an item (missed by the fresh reviewer)**:
+     - Carry `Unaddressed` and `Partially Addressed` items forward into `review_results.md` as a single finding after verifying the defect still exists at `HEAD` with `Read` evidence, so reviewer variance never drops an unfixed defect.
+     - Never auto-carry-forward resolved `Deferred` or `Declined` threads into `review_results.md` (unless a narrow exception above applies). Keep them only in the `Deferred and declined items` `<details>` block in `pr_description.md`, and do not list them under `## Checked and Found Clean`.
+   - **Addressed items**: Record in `## Prior Review Resolution` (`Addressed items` `<details>` block in `pr_description.md`) and `## Checked and Found Clean` (in `review_results.md`), never as findings.
 
 

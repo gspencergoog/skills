@@ -49,7 +49,7 @@ The roster gives each reviewer a model class, never a model ID. Resolve each cla
 Before spawning or waking workers, call `swarm{action: "models", all: true}` once:
 
 - Failover order: top-tier third-party (for lane B under `--panel` or when `--claude` is active) → top-tier Gemini → highest-ranked available top-tier model in a different quota pool → `auto`. Never fail over to a lower tier, and skip any rows that share an exhausted quota pool.
-- If the preferred model has zero remaining quota at spawn time, skip all rows sharing that exhausted quota pool, step to the highest-ranked available model in a different quota pool (falling back to `auto`), and report the fallback in chat and in `## Summary`.
+- If the preferred model has zero remaining quota at spawn time, skip all rows sharing that exhausted quota pool, step to the highest-ranked available model in a different quota pool (falling back to `auto`), and report the fallback in chat and in `## Review Metadata` (or `## Summary` in `design-review`).
 - If a worker hits `RESOURCE_EXHAUSTED` or drops out of quota between passes, skip all rows sharing the exhausted quota pool and switch it in place via `swarm{action: "model", name: "<name>", model: "<fallback>"}` to the highest-ranked available model in a different quota pool (falling back to `auto`).
 - Focus reviewers always run on top-tier Gemini (failing over to `auto`) to protect third-party quota.
 

@@ -259,8 +259,10 @@ query($owner: String!, $repo: String!, $pr: Int!) {
         nodes {
           path
           line
+          originalLine
           isResolved
           isOutdated
+          resolvedBy { login }
           comments(last: 50) {
             totalCount
             nodes {
@@ -335,12 +337,15 @@ def _format_thread_nodes(nodes: list[Any] | None) -> list[dict[str, Any]]:
         comments = _format_comment_nodes(raw_comments)
         if not comments:
             continue
+        resolved_by = _extract_author_login(node.get("resolvedBy")) or None
         threads.append(
             {
                 "path": str(node.get("path") or ""),
                 "line": node.get("line"),
+                "original_line": node.get("originalLine"),
                 "is_resolved": bool(node.get("isResolved", False)),
                 "is_outdated": bool(node.get("isOutdated", False)),
+                "resolved_by": resolved_by,
                 "comments": comments,
             }
         )
@@ -1392,7 +1397,13 @@ def _frame_thread_excerpts(threads: Sequence[Any], nonce: str) -> list[dict[str,
             continue
         path = str(thread.get("path") or "")
         line = thread.get("line")
-        source = f"review_thread:{path or 'unknown'}:{line or 0}"
+        original_line = thread.get("original_line")
+        source_line = (
+            line
+            if line is not None
+            else (original_line if original_line is not None else 0)
+        )
+        source = f"review_thread:{path or 'unknown'}:{source_line}"
         excerpts = [
             {
                 "author": str(comment.get("author") or "unknown"),
@@ -1402,19 +1413,22 @@ def _frame_thread_excerpts(threads: Sequence[Any], nonce: str) -> list[dict[str,
                     source,
                     str(comment.get("body") or ""),
                     nonce=nonce,
-                    max_chars=600,
+                    max_chars=1000,
                     multiline=True,
                 ),
             }
             for comment in (thread.get("comments") or ())
             if isinstance(comment, dict)
         ]
+        resolved_by = _extract_author_login(thread.get("resolved_by")) or None
         framed_threads.append(
             {
                 "path": path,
                 "line": line,
+                "original_line": original_line,
                 "is_resolved": bool(thread.get("is_resolved", False)),
                 "is_outdated": bool(thread.get("is_outdated", False)),
+                "resolved_by": resolved_by,
                 "framed_excerpts": excerpts,
             }
         )

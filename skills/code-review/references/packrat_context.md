@@ -69,7 +69,7 @@ Apply three strict boundaries whenever `packrat` data is present:
 
 When `probe.status` is `not_synced` or `unavailable` on a GitHub repository, continue immediately with `rg`, `fd`, `sem`, and `gh`. Include the single-line `probe.user_note` string in two places:
 
-- Inside `## Summary` in `review_results.md`. Running [`lint_review.py`](../scripts/lint_review.py) with `--export-json` strips `Packrat context:` sentences from `review_summary.overview` so public GitHub reviews stay clean.
+- Inside `## Review Metadata` (`- **Packrat context**: ...`) in `review_results.md`. Because [`lint_review.py`](../scripts/lint_review.py) with `--export-json` omits `## Review Metadata` from `review_summary.overview`, public GitHub reviews stay clean without text stripping.
 - In the Step 7 chat hand-off message so the user sees the one-line setup hint.
 
 When `probe.status` is `ready` or `not_github`, `probe.user_note` is empty. Emit no `packrat` note in `review_results.md` or in chat.

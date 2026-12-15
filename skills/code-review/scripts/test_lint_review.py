@@ -22,7 +22,7 @@ from lint_review import _FIX_HINTS, check_report, main, parse_report
 
 CLEAN_REPORT = """\
 ## Summary
-Reviewed 2 files. Citation audit: 1 checked, 0 dropped. Flags: `--verify`.
+Reviewed 2 files.
 
 ## Changed Files Summary
 - `split_diff.py`: Updated `_fits_limits` to measure UTF-8 bytes.
@@ -65,6 +65,11 @@ return _byte_len(text) <= max_bytes and _line_count(text) <= max_lines
 
 ## Recommendations
 - Restore `_byte_len(text)` in `_fits_limits`.
+
+## Review Metadata
+- **Verdict**: Critical Blockers
+- **Citation audit**: 1 checked, 0 dropped.
+- **Flags**: `--verify`
 """
 
 
@@ -305,7 +310,7 @@ None.
     def test_export_json_preserves_indentation(self):
         report_text = """\
 ## Summary
-Verdict: Minor revisions needed.
+One minor indentation fix needed.
 
 ## Review Comments (Ordered by Severity)
 
@@ -321,6 +326,9 @@ Verdict: Minor revisions needed.
         if not items:
             return []
 ```
+
+## Review Metadata
+- **Verdict**: Minor Revisions Needed
 """
         with tempfile.TemporaryDirectory() as tmp:
             doc_path = pathlib.Path(tmp) / "report.md"
@@ -334,13 +342,10 @@ Verdict: Minor revisions needed.
                 "```suggestion\n        if not items:\n            return []\n```", sugg
             )
 
-    def test_export_json_overview_strips_internal_process_lines(self):
+    def test_export_json_reads_review_metadata_and_keeps_overview_clean(self):
         report_text = """\
 ## Summary
 Changes look solid.
-Citation audit: 4 checked, 0 dropped. Flags: `--max --claude`.
-`--verify` limited to tier 1: PR author is not a repo collaborator.
-1 disputed (1 withdrawn, 0 upheld).
 
 ## Review Comments (Ordered by Severity)
 
@@ -352,6 +357,16 @@ Citation audit: 4 checked, 0 dropped. Flags: `--max --claude`.
 - **Body**: Fix typo.
 - **Why**: Better readability.
 - **Suggestion**: Fix word.
+
+## Review Metadata
+- **Verdict**: Minor Revisions Needed
+- **Ring**: Ring 2 (Application / Service Logic) -> Standard (469.5 substantive lines)
+- **Citation audit**: 4 checked, 0 dropped.
+- **Flags**: Standard (Ring 2, 469.5 substantive lines), `--max`, `--claude`, `--focus trust-boundary-change (auto)`
+- **Local checks**: `--verify` limited to tier 1: PR author is not a repo collaborator.
+- **Challenge**: 1 disputed (1 withdrawn, 0 upheld).
+- **Security gate**: `SAFE_FOR_LOCAL_EXECUTION`
+- **Packrat context**: skipped (octo-org/widgets is not synced)
 """
         with tempfile.TemporaryDirectory() as tmp:
             doc_path = pathlib.Path(tmp) / "report.md"
@@ -361,8 +376,14 @@ Citation audit: 4 checked, 0 dropped. Flags: `--max --claude`.
             self.assertEqual(exit_code, 0)
             data = json.loads(json_path.read_text(encoding="utf-8"))
             self.assertEqual(data["review_summary"]["overview"], "Changes look solid.")
+            self.assertEqual(data["review_summary"]["verdict"], "COMMENT")
             self.assertEqual(data["review_summary"]["citation_audit"]["checked"], 4)
-            self.assertEqual(data["review_summary"]["flags"], ["--max", "--claude"])
+            self.assertEqual(
+                data["review_summary"]["flags"], ["--max", "--claude", "--focus"]
+            )
+            self.assertEqual(
+                data["review_summary"]["focus_themes"], ["trust-boundary-change"]
+            )
 
     def test_parse_verdict_word_boundaries(self):
         from lint_review import Finding, _parse_verdict
@@ -383,7 +404,7 @@ Citation audit: 4 checked, 0 dropped. Flags: `--max --claude`.
     def test_export_json_preserves_lead_in_text_before_fence(self):
         report_text = """\
 ## Summary
-Verdict: Ready.
+Clean helper extraction.
 
 ## Review Comments (Ordered by Severity)
 
@@ -399,6 +420,9 @@ Verdict: Ready.
 def helper():
     return 42
 ```
+
+## Review Metadata
+- **Verdict**: Ready
 """
         data = self._export(report_text)
         comment = data["findings"][0]["draft_comment"]
@@ -421,7 +445,7 @@ def helper():
     def _finding_report(suggestion_block: str) -> str:
         return f"""\
 ## Summary
-Verdict: Minor revisions needed.
+One minor finding.
 
 ## Review Comments (Ordered by Severity)
 
@@ -433,6 +457,9 @@ Verdict: Minor revisions needed.
 - **Body**: Something is off.
 - **Why**: It breaks.
 - **Suggestion**:{suggestion_block}
+
+## Review Metadata
+- **Verdict**: Minor Revisions Needed
 """
 
     def test_export_json_indented_fence_keeps_relative_indentation(self):
@@ -496,71 +523,60 @@ Verdict: Minor revisions needed.
         self.assertNotIn("```suggestion", comment)
         self.assertIn("Return the error to the caller instead of logging it.", comment)
 
-    def test_clean_overview_keeps_prose_and_strips_process_sentences(self):
+    def test_clean_overview_strips_file_links_and_preserves_prose(self):
         from lint_review import _clean_overview
 
-        cases = {
-            # "Flags:" inside prose is not a process sentence; the closing
-            # Verdict label is a process label and is stripped.
-            "Adds CLI parsing. New Flags: `--dry-run` and `--json` are wired into argparse. "
-            "Verdict: Minor Revisions Needed.": "Adds CLI parsing. New Flags: `--dry-run` and `--json` are wired into argparse.",
-            # Nested parentheses inside the citation audit parenthetical.
-            "Refactors the parser. Citation audit: 3 checked, 1 dropped (H2 cited `parse()` "
-            "which does not exist). Flags: `--max`.": "Refactors the parser.",
-            # Prose after the flags sentence survives; Verdict is stripped.
-            "Verdict: Ready. Flags: `--claude`. The remaining risk is the untested retry path.": "The remaining risk is the untested retry path.",
-            # "none required" variant is stripped.
-            "Looks good. Citation audit: none required (no critical or high findings).": "Looks good.",
-            # Two paragraphs are preserved as two paragraphs.
-            "First paragraph.\n\nSecond paragraph. Flags: `--fast`.": "First paragraph.\n\nSecond paragraph.",
-            # One backtick span per flag, comma separated.
-            "Refactors X. Flags: `--json`, `--verify`.": "Refactors X.",
-            # One backtick span per flag, space separated.
-            "Refactors X. Flags: `--json` `--verify`.": "Refactors X.",
-            # Trailing parenthetical after the flag list.
-            "Refactors X. Flags: `--fast` (`--claude` ignored).": "Refactors X.",
-            # Prose after the trust-limit sentence survives.
-            "Refactors X. `--verify` limited to tier 1: PR author is not a repo collaborator. "
-            "The retry path remains untested.": "Refactors X. The retry path remains untested.",
-            # A paragraph that starts with a process sentence keeps its prose
-            # as its own paragraph.
-            "First paragraph.\n\nCitation audit: 3 checked, 0 dropped. Second paragraph prose.": "First paragraph.\n\nSecond paragraph prose.",
-            # A paragraph that is only process text disappears entirely.
-            "First paragraph.\n\nFlags: `--max`.\n\nThird paragraph.": "First paragraph.\n\nThird paragraph.",
-            # Ring Classification and Review Level banners are stripped.
-            "🛡️ Ring Classification: Ring 3 (Shared Libraries & Public Contracts) -> Review Level: Panel (`--panel`)\n\n"
-            "Updates the generator.\n\n"
-            "Pre-Execution Security Gate: `SAFE_FOR_LOCAL_EXECUTION`.": "Updates the generator.",
-            "🛡️ Review Level: Fast (`--fast` specified, ring evaluation skipped)\n\n"
-            "Minor doc fix.": "Minor doc fix.",
-            # Exact user repro with Ring 3, file:// links, Citation audit, Flags, and Pre-Execution Security Gate.
-            "🛡️ Ring Classification: Ring 3 (Shared Libraries & Public Contracts) -> Review Level: Panel (`--panel`)\n\n"
+        raw = (
             "This change fixes [#3485](https://github.com/octo-org/widgets/issues/3485) by updating "
             "[`prepareRef`](file:///tmp/pr-review-bfp9czs1/typescript/core/web_core/scripts/zod-generator-core.mjs#L245-L295) "
             "in [zod-generator-core.mjs](file:///tmp/pr-review-bfp9czs1/typescript/core/web_core/scripts/zod-generator-core.mjs#L185-L234).\n\n"
-            "Citation audit: 2 checked, 0 dropped (`M2` from Lane A was filtered out). "
-            "Flags: `--panel` (Ring 3 auto-scaled). Pre-Execution Security Gate: `SAFE_FOR_LOCAL_EXECUTION`.\n\n"
-            "Verdict: Ready": "This change fixes [#3485](https://github.com/octo-org/widgets/issues/3485) by updating "
-            "`prepareRef` in `zod-generator-core.mjs`.",
-            # Tier 1a/1b limit, skipped security gate, clean check, and Flags: none / *(none)* / Flags in effect.
-            "Refactors X. `--verify` limited to tier 1a/1b: PR author is not a repo collaborator. "
-            "`--verify` and tier 1b skipped: blocked by Pre-Execution Security Gate. "
-            "Both reviewer checkouts passed the post-verification working-tree clean check (`0` tracked modifications). "
-            "Flags: none (one Gemini reviewer, tier 1 verification).": "Refactors X.",
-            "Refactors Y. Flags in effect: `(none)` (baseline 1-reviewer standard mode). "
-            "Overall verdict: **Ready**.": "Refactors Y.",
-            # PR #4396 repro: capitalized Standard, semicolon-separated Focus with parentheticals, Active flags, and lowercase review level.
-            "Refactors Z.\n\n"
-            "Citation audit: 0 checked, 0 dropped.\n"
-            "Flags: Standard (Ring 2: Application / Service Logic); "
-            "`Focus: resource-lifecycle` (folded into `rev-a`).\n"
-            "Verdict: Minor Revisions Needed": "Refactors Z.",
-            "Refactors W. Active flags: `--panel` (Ring 3), `--focus api-surface` (folded into `rev-a`). "
-            "Review level: standard. Verdict: Ready.": "Refactors W.",
-        }
-        for raw, expected in cases.items():
-            with self.subTest(raw=raw):
-                self.assertEqual(_clean_overview(raw), expected)
+            "Adds CLI parsing. New Flags: `--dry-run` and `--json` are wired into argparse."
+        )
+        expected = (
+            "This change fixes [#3485](https://github.com/octo-org/widgets/issues/3485) by updating "
+            "`prepareRef` in `zod-generator-core.mjs`.\n\n"
+            "Adds CLI parsing. New Flags: `--dry-run` and `--json` are wired into argparse."
+        )
+        self.assertEqual(_clean_overview(raw), expected)
+
+    def test_summary_rejects_internal_review_metadata_and_allows_peer_prose(self):
+        # Peer prose mentioning CLI flags or code terms passes cleanly.
+        clean = """\
+## Summary
+Adds CLI parsing. New Flags: `--dry-run` and `--json` are wired into argparse.
+
+## Review Comments (Ordered by Severity)
+None.
+
+## Review Metadata
+- **Verdict**: Ready
+"""
+        self.assertEqual(check_report(parse_report(clean)), [])
+
+        # All real-world internal metadata leak patterns fail with summary-internal-metadata.
+        leaked_lines = [
+            "Flags: Ring 2 (Standard), `--api`, `--focus trust-boundary-change (auto)`.",
+            "Active flags: `--panel` (Ring 3), Focus Priority `resource-lifecycle` (folded into `rev-a-2`).",
+            "Flags in effect: `--focus schema-and-format-migration (auto)`, Focus Priority `trust-boundary-change`.",
+            "Citation audit: 12 checked, 0 dropped.",
+            "🛡️ Ring Classification: Ring 2 (Application / Service Logic) -> Review Level: Standard",
+            "- Ring Classification: Ring 2 -> Standard",
+            "Security gate: `SAFE_FOR_LOCAL_EXECUTION` (7 benign signals audited).",
+            "Pre-Execution Security Gate: `SAFE_FOR_LOCAL_EXECUTION`.",
+            "Packrat context: skipped (octo-org/widgets is not synced).",
+            "Tier 1a checks passed; local `dart analyze` skipped in the ephemeral checkout.",
+            "Local `tsc` and `eslint` skipped (no `node_modules` in ephemeral checkout).",
+            "Merged duplicate from `rev-a` and `rev-b`.",
+            "Verdict: Minor Revisions Needed",
+        ]
+        for line in leaked_lines:
+            with self.subTest(line=line):
+                bad = f"## Summary\nChanges look solid.\n\n{line}\n\n## Review Comments (Ordered by Severity)\nNone.\n"
+                violations = check_report(parse_report(bad))
+                rules = [v.rule for v in violations]
+                self.assertIn("summary-internal-metadata", rules)
+                meta_v = [v for v in violations if v.rule == "summary-internal-metadata"][0]
+                self.assertIn("## Review Metadata", meta_v.fix)
 
     def test_parse_verdict_uses_last_label(self):
         from lint_review import _parse_verdict
@@ -609,7 +625,7 @@ Verdict: Minor revisions needed.
     def _profile_report(body: str, extra: str = "") -> str:
         return f"""\
 ## Summary
-Verdict: Minor revisions needed.
+One minor finding.
 
 ## Review Comments (Ordered by Severity)
 
@@ -620,7 +636,11 @@ Verdict: Minor revisions needed.
 - **Evidence**: `Read` - example.py:10 returns early
 - **Body**: {body}
 - **Why**: It breaks.
-{extra}"""
+{extra}
+
+## Review Metadata
+- **Verdict**: Minor Revisions Needed
+"""
 
     @staticmethod
     def _sentences(count: int) -> str:
@@ -742,7 +762,7 @@ None.
     def test_why_deduplication_in_draft_comment(self):
         report_text = """\
 ## Summary
-Verdict: Minor revisions needed.
+One minor finding.
 
 ## Review Comments (Ordered by Severity)
 
@@ -757,6 +777,9 @@ Verdict: Minor revisions needed.
 ```python
 return _byte_len(text) <= max_bytes
 ```
+
+## Review Metadata
+- **Verdict**: Minor Revisions Needed
 """
         data = self._export(report_text)
         comment = data["findings"][0]["draft_comment"]
@@ -898,6 +921,7 @@ new()
 ## Playbook Feedback
 - Leaked feedback.
 """,
+            "## Summary\nFlags: `--panel`.\n\n## Review Comments (Ordered by Severity)\nNone.\n",
         ]
         emitted_rules: set[str] = set()
         for sample in all_rules_samples:
@@ -1058,7 +1082,7 @@ new()
     def test_comment_technical_terms_and_noun_phrases_pass(self):
         report_text = """\
 ## Summary
-Verdict: Minor revisions needed.
+One minor finding.
 
 ## Review Comments (Ordered by Severity)
 
@@ -1069,6 +1093,9 @@ Verdict: Minor revisions needed.
 - **Evidence**: `Read` - `foo.py:10`
 - **Body**: The dynamic test harness bridge strips leading underscore keys inside the system configuration validation pipeline.
 - **Why**: Callers receive renamed fields.
+
+## Review Metadata
+- **Verdict**: Minor Revisions Needed
 """
         self.assertEqual(check_report(parse_report(report_text)), [])
 
@@ -1080,7 +1107,7 @@ Verdict: Minor revisions needed.
         )  # 34 words, simple structure
         report_text = f"""\
 ## Summary
-Verdict: Minor revisions needed.
+One minor finding.
 
 ## Review Comments (Ordered by Severity)
 
@@ -1092,6 +1119,9 @@ Verdict: Minor revisions needed.
 - **Body**: `route()` drops underscore headers.
 - **Why**: Downstream workers miss metadata.
 - **Details**: {long_details}
+
+## Review Metadata
+- **Verdict**: Minor Revisions Needed
 """
         self.assertEqual(check_report(parse_report(report_text)), [])
 
@@ -1099,7 +1129,7 @@ Verdict: Minor revisions needed.
         long_code = "\n".join(f"    value_{i} = compute_step({i})" for i in range(30))
         report_text = f"""\
 ## Summary
-Verdict: Minor revisions needed.
+One minor finding.
 
 ## Review Comments (Ordered by Severity)
 
@@ -1114,11 +1144,18 @@ Verdict: Minor revisions needed.
 ```suggestion
 {long_code}
 ```
+
+## Review Metadata
+- **Verdict**: Minor Revisions Needed
 """
         self.assertEqual(check_report(parse_report(report_text)), [])
 
     @staticmethod
-    def _focus_report(focus_line: str, summary: str = "Verdict: Ready.") -> str:
+    def _focus_report(
+        focus_line: str,
+        summary: str = "Updates async widget dispatch.",
+        metadata: str = "- **Verdict**: Ready",
+    ) -> str:
         return f"""\
 ## Summary
 {summary}
@@ -1134,6 +1171,9 @@ Verdict: Minor revisions needed.
 - **Evidence**: `Read` - `handler.py:10`
 - **Body**: `fetch()` is called without `await`.
 - **Why**: The handler returns before the fetch completes.
+
+## Review Metadata
+{metadata}
 """
 
     def test_focus_field_valid_passes_and_exports(self):
@@ -1202,7 +1242,7 @@ Verdict: Minor revisions needed.
     def test_focus_themes_exported_in_review_summary(self):
         report_text = self._focus_report(
             "- **Focus**: `sync-to-async`",
-            summary="Flags: `--panel`, `--focus sync-to-async (auto)`. Verdict: Ready.",
+            metadata="- **Verdict**: Ready\n- **Flags**: `--panel`, `--focus sync-to-async (auto)`",
         )
         data = self._export(report_text)
         self.assertEqual(data["review_summary"]["focus_themes"], ["sync-to-async"])
@@ -1213,79 +1253,25 @@ Verdict: Minor revisions needed.
 
         self.assertEqual(
             _parse_flags(
-                "Flags: `--panel`, `--focus sync-to-async (auto)`, "
-                "`--focus adhoc:retry-storm`."
+                "- **Flags**: `--panel`, `--focus sync-to-async (auto)`, "
+                "`--focus adhoc:retry-storm`"
             ),
             ["--panel", "--focus"],
         )
 
-    def test_overview_strips_focus_flag_token(self):
-        from lint_review import _clean_overview
-
-        cases = {
-            "Refactors X. Flags: `--panel`, `--focus sync-to-async (auto)`.": "Refactors X.",
-            "Refactors X. Flags: `--focus adhoc:retry-storm`, "
-            "`--focus sync-to-async (auto)`. Verdict: Ready.": "Refactors X.",
-        }
-        for raw, expected in cases.items():
-            with self.subTest(raw=raw):
-                self.assertEqual(_clean_overview(raw), expected)
-
-    def test_clean_overview_strips_packrat_context_notes(self):
-        from lint_review import _clean_overview
-
-        cases = {
-            # Single-line multi-sentence paragraph with `--path . && packrat sync`
-            # in the middle keeps surrounding prose and strips Verdict.
-            "Updates widget state handling. "
-            "Packrat context: skipped (octo-org/widgets is not synced; run "
-            "`packrat repo add octo-org/widgets --path . && packrat sync` for "
-            "faster history lookups). "
-            "The fallback retry path remains untested. "
-            "Verdict: Minor Revisions Needed.": (
-                "Updates widget state handling. "
-                "The fallback retry path remains untested."
-            ),
-            # Leading Packrat context sentence followed by prose on the same line.
-            "Packrat context: skipped (octo-org/widgets is not synced; run "
-            "`packrat repo add octo-org/widgets --path . && packrat sync` for "
-            "faster history lookups). "
-            "Refactors the event dispatcher.": "Refactors the event dispatcher.",
-            # Ephemeral checkout `--github-only` variant and 0-chunk variant.
-            "Tightens schema checks. "
-            "Packrat context: skipped (octo-org/widgets is not synced; run "
-            "`packrat repo add octo-org/widgets --github-only && packrat sync --repo "
-            "octo-org/widgets --github-only` for faster history lookups). "
-            "Verdict: Ready.": "Tightens schema checks.",
-            "Cleans up CLI flags. "
-            "Packrat context: skipped (octo-org/packrat has 0 indexed chunks; run "
-            "`packrat sync --repo octo-org/packrat` for faster history lookups). "
-            "All existing callers pass explicit paths.": (
-                "Cleans up CLI flags. All existing callers pass explicit paths."
-            ),
-            # Unavailable variant both inline and as a standalone paragraph.
-            "Updates parser. "
-            "Packrat context: unavailable (syncing octo-org/widgets with `packrat` "
-            "speeds up historical review context). "
-            "Edge cases are covered.": "Updates parser. Edge cases are covered.",
-            "First paragraph.\n\n"
-            "Packrat context: unavailable (syncing octo-org/widgets with `packrat` "
-            "speeds up historical review context).\n\n"
-            "Third paragraph. Verdict: Ready.": "First paragraph.\n\nThird paragraph.",
-        }
-        for raw, expected in cases.items():
-            with self.subTest(raw=raw):
-                self.assertEqual(_clean_overview(raw), expected)
-
+    def test_review_metadata_keeps_packrat_and_flags_out_of_overview(self):
         report_text = self._focus_report(
             "- **Focus**: `sync-to-async`",
             summary=(
                 "Updates async widget dispatch. "
-                "Packrat context: skipped (octo-org/widgets is not synced; run "
+                "Timeout handling still needs a caller check."
+            ),
+            metadata=(
+                "- **Verdict**: Minor Revisions Needed\n"
+                "- **Flags**: `--panel`, `--focus sync-to-async (auto)`\n"
+                "- **Packrat context**: skipped (octo-org/widgets is not synced; run "
                 "`packrat repo add octo-org/widgets --path . && packrat sync` for "
-                "faster history lookups). "
-                "Timeout handling still needs a caller check. "
-                "Verdict: Minor Revisions Needed."
+                "faster history lookups)."
             ),
         )
         exported = self._export(report_text)
@@ -1295,6 +1281,8 @@ Verdict: Minor revisions needed.
             "Timeout handling still needs a caller check.",
         )
         self.assertEqual(exported["review_summary"]["verdict"], "COMMENT")
+        self.assertEqual(exported["review_summary"]["flags"], ["--panel", "--focus"])
+        self.assertEqual(exported["review_summary"]["focus_themes"], ["sync-to-async"])
 
     def test_playbook_feedback_section_fails_lint(self):
         leaked = self._focus_report("- **Focus**: `sync-to-async`") + (
@@ -1349,7 +1337,7 @@ Failure modes checked: 1, 2
 
         report_text = self._focus_report(
             "- **Focus**: `adhoc:retry-storm`",
-            summary="Flags: `--focus adhoc:retry-storm`. Verdict: Ready.",
+            metadata="- **Verdict**: Ready\n- **Flags**: `--focus adhoc:retry-storm`",
         )
         payload = self._export(report_text)
         normalized = diff_parser.normalize_findings_payload(payload)
@@ -1407,7 +1395,7 @@ class TestGroundingCli(unittest.TestCase, _TempWorkspaceMixin):
 
             report_text = """\
 ## Summary
-Verdict: Minor revisions needed.
+Checks lookup return value handling.
 
 ## Review Comments (Ordered by Severity)
 
@@ -1427,6 +1415,9 @@ Verdict: Minor revisions needed.
 - **Evidence**: `Read` - `calc.py:2` calls "raw = fetch_value(x)"
 - **Why**: Confirms whether the None guard is needed (`medium`).
 - **To settle**: Inspect `fetch_value` callers.
+
+## Review Metadata
+- **Verdict**: Minor Revisions Needed
 """
             report_path = root / "report.md"
             report_path.write_text(report_text, encoding="utf-8")
@@ -1485,7 +1476,7 @@ Verdict: Minor revisions needed.
 
                 report_text = """\
 ## Summary
-Verdict: Critical blockers.
+Deletion seam findings across five files.
 
 ## Review Comments (Ordered by Severity)
 
@@ -1528,6 +1519,9 @@ Verdict: Critical blockers.
 - **Evidence**: `Deduction` - empty marker file deleted
 - **Body**: Packaging still expects the empty marker file.
 - **Why**: Discovery skips the directory.
+
+## Review Metadata
+- **Verdict**: Critical Blockers
 """
                 report_path = root / "report.md"
                 report_path.write_text(report_text, encoding="utf-8")
@@ -1558,7 +1552,7 @@ Verdict: Critical blockers.
             )
             report_text = """\
 ## Summary
-Verdict: Minor revisions needed.
+Retry limit diverges across modules.
 
 ## Review Comments (Ordered by Severity)
 
@@ -1569,6 +1563,9 @@ Verdict: Minor revisions needed.
 - **Evidence**: `Read` - "limit = 5" (a.py:2) contradicts "MAX_LIMIT = 3" (b.py:1), and "def retry(): ... return limit + extra_check()"
 - **Body**: `a.py` sets limit to 5 while `b.py` still enforces 3.
 - **Why**: Callers disagree on the retry ceiling.
+
+## Review Metadata
+- **Verdict**: Minor Revisions Needed
 """
             report_path = root / "report.md"
             report_path.write_text(report_text, encoding="utf-8")
@@ -1597,7 +1594,7 @@ Verdict: Minor revisions needed.
             )
             report_text = """\
 ## Summary
-Verdict: Minor revisions needed.
+Checks threshold anchor placement.
 
 ## Review Comments (Ordered by Severity)
 
@@ -1608,6 +1605,9 @@ Verdict: Minor revisions needed.
 - **Evidence**: `Read` - `mod.py:15` has "line_15 = 999"
 - **Body**: Line 15 changes the threshold without updating callers.
 - **Why**: Callers send invalid payloads.
+
+## Review Metadata
+- **Verdict**: Minor Revisions Needed
 """
             report_path = root / "report.md"
             report_path.write_text(report_text, encoding="utf-8")
@@ -1785,7 +1785,9 @@ class TestWorkerModeCli(unittest.TestCase, _TempWorkspaceMixin):
                 "# Sync to Async\n\n## Failure modes\n\n1. Unawaited call.\n2. Cancelled timer.\n3. Reentrant lock.\n",
                 encoding="utf-8",
             )
-            base_body = CLEAN_REPORT.replace("Flags: `--verify`.", "Flags: `--panel`.")
+            base_body = CLEAN_REPORT.replace(
+                "- **Flags**: `--verify`", "- **Flags**: `--panel`"
+            )
             catalog_draft = base_body + (
                 "\n## Playbook Feedback\n"
                 "Failure modes checked: 1-2, 3\n"
@@ -2148,7 +2150,6 @@ class TestUsageErrorsAndHelp(unittest.TestCase, _TempWorkspaceMixin):
         nit_report = (
             "## Summary\n"
             "One medium readability note.\n\n"
-            "Verdict: Minor Revisions Needed\n\n"
             "## Review Comments\n"
             "### M1. Clarify timeout helper name\n"
             "- **File**: `app.py`\n"
@@ -2164,7 +2165,9 @@ class TestUsageErrorsAndHelp(unittest.TestCase, _TempWorkspaceMixin):
             "## Checked and Found Clean\n"
             "None.\n\n"
             "## Recommendations\n"
-            "- Merge after optional rename.\n"
+            "- Merge after optional rename.\n\n"
+            "## Review Metadata\n"
+            "- **Verdict**: Minor Revisions Needed\n"
         )
         with tempfile.TemporaryDirectory() as tmp:
             rep_path = pathlib.Path(tmp) / "nit.md"

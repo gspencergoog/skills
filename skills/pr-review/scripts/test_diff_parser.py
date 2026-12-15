@@ -420,7 +420,6 @@ class TestDiffParser(unittest.TestCase):
         report_text = """\
 ## Summary
 Reviewed 2 files. Overall structure is solid.
-Citation audit: 2 checked, 0 dropped. Flags: `--max`.
 
 ## Structural Assessment
 - **Implementer**: Clean design
@@ -451,6 +450,11 @@ await client.send();
 
 ## Checked and Found Clean
 - Memory leak in buffer: Executed - valgrind clean
+
+## Review Metadata
+- **Verdict**: Critical Blockers
+- **Citation audit**: 2 checked, 0 dropped.
+- **Flags**: `--max`
 """
         report = parse_report(report_text)
         with tempfile.TemporaryDirectory() as tmp:
@@ -483,27 +487,25 @@ await client.send();
                 "Reviewed 2 files. Overall structure is solid.",
             )
 
-    def test_clean_overview_strips_complex_flags_lines(self):
+    def test_clean_overview_preserves_prose_and_strips_file_links(self):
         from diff_parser import _clean_overview_text
 
         raw = (
             "Core routing is sound.\n\n"
-            "Citation audit: 0 checked, 0 dropped.\n"
-            "Flags: Standard (Ring 2: Application / Service Logic); "
-            "`Focus: resource-lifecycle` (folded into `rev-a`).\n"
-            "Verdict: Minor Revisions Needed"
+            "Updates [`prepareRef`](file:///tmp/pr-review-bfp9czs1/scripts/gen.mjs#L10-L20) "
+            "in [gen.mjs](file:///tmp/pr-review-bfp9czs1/scripts/gen.mjs)."
         )
-        self.assertEqual(_clean_overview_text(raw), "Core routing is sound.")
+        self.assertEqual(
+            _clean_overview_text(raw),
+            "Core routing is sound.\n\nUpdates `prepareRef` in `gen.mjs`.",
+        )
 
-    def test_normalize_findings_payload_strips_ring_security_gate_and_file_links(self):
+    def test_normalize_findings_payload_strips_file_links(self):
         raw = {
             "review_summary": {
                 "overview": (
-                    "🛡️ Ring Classification: Ring 3 (Shared Libraries & Public Contracts) -> "
-                    "Review Level: Panel (`--panel`)\n\n"
                     "Updates [`prepareRef`](file:///tmp/pr-review-bfp9czs1/scripts/gen.mjs#L10-L20) "
-                    "in [gen.mjs](file:///tmp/pr-review-bfp9czs1/scripts/gen.mjs).\n\n"
-                    "Pre-Execution Security Gate: `SAFE_FOR_LOCAL_EXECUTION`."
+                    "in [gen.mjs](file:///tmp/pr-review-bfp9czs1/scripts/gen.mjs)."
                 ),
                 "verdict": "APPROVE",
             },

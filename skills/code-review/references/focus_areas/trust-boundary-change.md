@@ -22,6 +22,10 @@ Theme id: `trust-boundary-change`. Lane for merges: B.
    Look at: `catch` blocks, default switch arms, and nil/empty checks around permission evaluators. Settles it: trace the return value when the check throws or receives missing config; `Deduction`.
 6. A parser, encoder, or path-resolution differential between a sanitizer and its downstream sink lets allowed input break out of an attribute or change resource type (for example, WHATWG `new URL()` preserving `"` in non-special `data:` schemes before HTML attribute interpolation, or a loader interpreting a relative URL as a local filesystem path).
    Look at: every downstream parser, HTML formatter, URL resolver, or file/HTTP dispatcher receiving a sanitized string. Settles it: trace or execute the exact downstream sink with boundary characters (`"`, `\`, `#`, relative paths, non-special schemes); `Executed` or `Read`.
+7. Load-time validation of security annotations disagrees with runtime enforcement (for example, validating raw schemas before `$ref` expansion, dropping combinator branches such as `allOf` or mixed `object`/`array` unions, or host overrides skipping pre-annotated child nodes).
+   Look at: catalog and schema validators, combinator mergers, and policy override helpers. Settles it: trace an annotation reached via `$ref`, `allOf`/`oneOf`/`anyOf`, or a host override from load time to the runtime filter; `Read` or `Deduction`.
+8. A rewriting sanitizer (such as a media proxy hook) runs twice on the same value when nested and direct filter branches overlap, causing rewritten outputs to fail the allowlist on the second pass.
+   Look at: recursive sanitizers that handle both direct annotations and container children (`element`, `shape`, `catchall`). Settles it: trace a rewritten URL through every branch of the sanitizer and check whether any value is passed to the policy twice; `Deduction`.
 
 ## Hypothesis templates
 
@@ -30,3 +34,5 @@ Theme id: `trust-boundary-change`. Lane for merges: B.
 - "(Server-side handlers) Handler `<handler>` checks authentication but does not verify that `<resource_id>` belongs to the requesting principal."
 - "When `<auth_or_policy_call>` fails at `<file:line>`, the fallback branch grants access instead of denying it."
 - "Input allowed by `<sanitizer>` is parsed differently by `<downstream_sink>` at `<file:line>`, causing attribute breakout, scheme reinterpretation, or local file access."
+- "Security metadata reached via `$ref` or combinators (`allOf`/`oneOf`/`anyOf`) is accepted by `<load_validator>` at `<file:line>` without runtime enforcement in `<runtime_filter>`."
+- "A value rewritten by `<sanitizer>` is passed through `<policy_fn>` a second time at `<file:line>`, breaking proxy or rewritten URLs."
