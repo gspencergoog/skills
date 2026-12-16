@@ -219,12 +219,34 @@ class TestSchemaDocs(unittest.TestCase):
             encoding="utf-8"
         )
         code_routes = {
-            r.rstrip("/")
-            for r in re.findall(r'"(/api/v1/[a-z0-9_/-]+)"', server_src)
+            r.rstrip("/") for r in re.findall(r'"(/api/v1/[a-z0-9_/-]+)"', server_src)
         }
         self.assertTrue(code_routes)
         for route in sorted(code_routes):
             self.assertIn(route, api_doc, f"http_api_v1.md missing route {route}")
+
+    def test_http_api_v1_doc_matches_wire_contract(self) -> None:
+        """Checks that http_api_v1.md matches key wire formats and error codes in http_server.py."""
+        api_doc = (SKILL_DIR / "references" / "http_api_v1.md").read_text(
+            encoding="utf-8"
+        )
+        server_src = (SKILL_DIR / "scripts" / "http_server.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("kid=<kid>,ts=<ts>,sig=<hex>", api_doc)
+        self.assertNotIn("v1:<kid>:<epoch_s>", api_doc)
+        self.assertIn('"github_login":', api_doc)
+        self.assertIn('"query":', api_doc)
+        self.assertIn('"kinds":', api_doc)
+        error_codes = set(
+            re.findall(r'_ApiError\(\s*\d+,\s*"([a-z0-9_]+)"', server_src)
+        )
+        error_codes.update(re.findall(r'"code":\s*"([a-z0-9_]+)"', server_src))
+        self.assertTrue(error_codes)
+        for code in sorted(error_codes):
+            self.assertIn(
+                f"`{code}`", api_doc, f"http_api_v1.md missing error code {code}"
+            )
 
 
 if __name__ == "__main__":
