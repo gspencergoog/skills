@@ -15,6 +15,8 @@ from db_migrations import (
 )
 from db_schema import PERSONAL_TABLES, REPO_GIT_TABLES, REPO_GITHUB_TABLES
 from db_store import PackratStore
+from models import SYMBOL_KINDS
+from personal_store import PersonalStore
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 SCHEMA_DOC = SKILL_DIR / "references" / "schema_and_recipes.md"
@@ -75,7 +77,9 @@ def _table_rows(text: str) -> dict[str, tuple[str, str]]:
     return rows
 
 
-def _documented_columns(pk_cell: str, cols_cell: str) -> set[str]:
+def _documented_columns(
+    pk_cell: str, cols_cell: str, *, strip_value_tokens: bool = True
+) -> set[str]:
     """Extracts the column identifiers documented in a table row."""
     idents = set(IDENT_RE.findall(cols_cell))
     tuple_pk = re.match(r"^`\(([a-z0-9_, ]+)\)`", pk_cell)
@@ -83,6 +87,8 @@ def _documented_columns(pk_cell: str, cols_cell: str) -> set[str]:
         idents |= {c.strip() for c in tuple_pk.group(1).split(",")}
     else:
         idents |= set(IDENT_RE.findall(pk_cell))
+    if not strip_value_tokens:
+        return idents
     return {i for i in idents if i not in VALUE_TOKENS}
 
 
@@ -247,6 +253,55 @@ class TestSchemaDocs(unittest.TestCase):
             self.assertIn(
                 f"`{code}`", api_doc, f"http_api_v1.md missing error code {code}"
             )
+
+    def test_personal_sqlite_tables_documented_accurately(self) -> None:
+        """Checks that personal.sqlite tables and columns in schema_and_recipes.md match PersonalStore."""
+        pstore = PersonalStore(self.tmp / "personal.sqlite")
+        try:
+            actual: dict[str, set[str]] = {}
+            for (name,) in pstore.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            ):
+                actual[name] = {
+                    r[1] for r in pstore.conn.execute(f"PRAGMA table_info({name})")
+                }
+        finally:
+            pstore.close()
+        doc_rows: dict[str, tuple[str, str]] = {}
+        in_personal = False
+        for line in self.schema_text.splitlines():
+            if line.startswith("| Personal Table | Primary Key |"):
+                in_personal = True
+                continue
+            if not line.startswith("|"):
+                in_personal = False
+                continue
+            m = TABLE_ROW_RE.match(line)
+            if in_personal and m:
+                doc_rows[m.group(1)] = (m.group(2), m.group(3))
+        self.assertEqual(sorted(doc_rows), sorted(actual))
+        for table, actual_cols in actual.items():
+            pk, cols = doc_rows[table]
+            documented = _documented_columns(pk, cols, strip_value_tokens=False)
+            with self.subTest(table=table):
+                self.assertEqual(sorted(documented), sorted(actual_cols))
+
+    def test_symbol_kinds_documented_accurately(self) -> None:
+        """Checks that SKILL.md and PROTOCOL.md match models.SYMBOL_KINDS."""
+        skill_text = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+        proto_text = (SKILL_DIR / "scripts" / "parsers" / "PROTOCOL.md").read_text(
+            encoding="utf-8"
+        )
+        m_skill = re.search(r"Supported kinds are ([^.]+)\.", skill_text)
+        self.assertIsNotNone(m_skill)
+        assert m_skill is not None
+        skill_kinds = set(IDENT_RE.findall(m_skill.group(1)))
+        self.assertEqual(sorted(skill_kinds), sorted(SYMBOL_KINDS))
+        proto_section = proto_text.split("## Canonical `SYMBOL_KINDS`", 1)[1].split(
+            "\n## ", 1
+        )[0]
+        proto_kinds = set(IDENT_RE.findall(proto_section))
+        self.assertEqual(sorted(proto_kinds), sorted(SYMBOL_KINDS))
 
 
 if __name__ == "__main__":

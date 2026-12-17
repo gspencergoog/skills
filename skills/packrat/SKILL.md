@@ -32,7 +32,7 @@ The name comes from packrat middens: nests where packrats hoard material for tho
 | Refreshing local repository state at zero or minimal GitHub API rate-limit cost | `packrat sync` |
 | Keeping live PR state, checks, reviews, and notifications current in the background | `packrat serve` (installed by `packrat auto-sync on`) |
 | Reading live PR state or historical context from another tool (`/monitor`, `code-review`, `plan`, `pr-reviewer-recommendation`) | `packrat reader` JSON batches (or the SQLite reader views in [references/reader_contract.md](references/reader_contract.md) when local), plus `packrat watch`, `packrat changes`, and `packrat refresh` |
-| Querying a shared multi-user HTTP v1 `packrat` server or combining local and remote mirrors | `--mode {local,remote,auto}`, `--remote`, `--remote-url`, `packrat sql --with-remote`, `packrat auth link`, and `~/.config/packrat/config.json` |
+| Querying a shared multi-user HTTP v1 `packrat` server or combining local and remote mirrors | `--route {local,remote,auto}`, `--remote`, `--remote-url`, `packrat sql --with-remote`, `packrat auth link`, and `~/.config/packrat/config.json` |
 | Exporting or merging portable `repos.sqlite` snapshots across users or machines | `packrat export [--remote]` and `packrat import` |
 
 ## Core CLI Commands
@@ -149,8 +149,8 @@ python3 <skill-dir>/scripts/packrat.py install-cli
 
    ```bash
    python3 <skill-dir>/scripts/packrat.py sql \
-     --with-remote remote_prs="SELECT item_key, author, state FROM v_pull_requests WHERE repo = 'octo-org/widgets' LIMIT 50" \
-     "SELECT r.item_key, r.author, r.state FROM remote_prs r ORDER BY r.item_key;"
+     --with-remote remote_prs="SELECT repo, number, author, state FROM v_pull_requests WHERE repo = 'octo-org/widgets' LIMIT 50" \
+     "SELECT r.repo, r.number, r.author, r.state FROM remote_prs r ORDER BY r.number;"
    ```
 
    To see the knowledge base as it was at a past moment, for example when backtesting a review agent on an old PR, pass `--as-of <ISO-8601 UTC>` to `search` or `sql`. Rows created later are hidden and state columns that changed later are `NULL` or derived from timestamps; `sql` points every `kb.*` name at a filtered view, so the same queries and `v_*` views work. `--as-of` is local-only. Titles and bodies still hold their latest edit (`edited_after_as_of` flags them), and code symbols and doc sections are hidden. See [Point-in-Time Queries](references/schema_and_recipes.md#point-in-time-queries---as-of) for the per-table rules.
@@ -297,7 +297,7 @@ python3 <skill-dir>/scripts/packrat.py install-cli
       --repo octo-org/widgets --allow-older
     ```
 
-    Full syntax: `packrat [--db <dest-sqlite-path>] import <src-sqlite-path> [--repo <owner>/<name> ...] [--path <local-checkout-dir>] [--allow-older] [--dry-run] [--progress {auto,plain,off}] [-q|--quiet] [--json]`. By default, `import` merges every `mirror` repository in `<src-sqlite-path>`. Repeatable or comma-separated `--repo` flags match `owner/name`, a source alias, or an unambiguous short name. Naming an `items` or unknown repository exits `2`, as do source schemas outside versions `11` through `18`.
+    Full syntax: `packrat [--db <dest-sqlite-path>] import <src-sqlite-path> [--repo <owner>/<name> ...] [--path <local-checkout-dir>] [--allow-older] [--clone-now] [--dry-run] [--progress {auto,plain,off}] [-q|--quiet] [--json]`. By default, `import` merges every `mirror` repository in `<src-sqlite-path>`. Repeatable or comma-separated `--repo` flags match `owner/name`, a source alias, or an unambiguous short name. Naming an `items` or unknown repository exits `2`, as do source schemas outside versions `11` through `18`.
 
     Dispositions are `added` (new `mirror` row), `promoted` (in-place `items` promotion keeping `repo_id`, leases, and viewer sets), `replaced`, and `skipped_older` (exit `0`). Aborted batches also report `failed` and `not_attempted`. Mirrors compare `FreshnessKey(done_backfills, sync_watermark, has_git_index)`: completed issue, PR, and discussion backfills, newest server-side item watermark (never the local poll clock), then `has_git_index`. Pass `--allow-older` to replace older or equal targets, including the local git index.
 
@@ -330,7 +330,7 @@ python3 <skill-dir>/scripts/packrat.py install-cli
 
     `packrat` indexes source files with four AST parsers and a regex fallback (`regex@1`). `py-ast` parses `.py` with stdlib `ast`, and `treesitter` parses `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.kt`, `.c`, `.cc`, `.cpp`, `.h`, and `.hpp`. `dart-analyzer` parses `.dart` with an AOT `package:analyzer` binary, and `swift-syntax` parses `.swift` with a release `SwiftSyntax` binary.
 
-    Each parser populates `code_symbols` with the symbol kind, parent, `qualified_name`, `visibility`, `signature`, and `docstring`. Supported kinds are `class`, `struct`, `interface`, `enum`, `enum_value`, `mixin`, `extension`, `extension_type`, `protocol`, `actor`, `type_alias`, `function`, `method`, `constructor`, `getter`, `setter`, `property`, `field`, `constant`, `variable`, and `namespace`. In Python files, nested `def` and `class` declarations inside functions or methods are omitted so only module-level and class-body symbols enter the table.
+    Each parser populates `code_symbols` with the symbol kind, parent, `qualified_name`, `visibility`, `signature`, and `docstring`. Supported kinds are `class`, `mixin`, `enum`, `enum_value`, `extension`, `extension_type`, `interface`, `protocol`, `struct`, `object`, `namespace`, `typedef`, `function`, `method`, `constructor`, `getter`, `setter`, `field`, and `variable`. In Python files, nested `def` and `class` declarations inside functions or methods are omitted so only module-level and class-body symbols enter the table.
 
     To build all four native binaries on one machine, run `packrat parsers build --all-platforms` on an Apple Silicon Mac. The Mac needs the `swift.org` toolchain and the Swift Static Linux SDK (`x86_64-swift-linux-musl`). That command compiles `packrat-dart-darwin-arm64`, `packrat-dart-linux-x86_64`, `packrat-swift-darwin-arm64`, and `packrat-swift-linux-x86_64`, warms the `treesitter` `uv` environment, and updates both `stamp.json` files.
 

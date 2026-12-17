@@ -94,7 +94,7 @@ Tools that read live data (`/monitor` and the watchdog) open `repos.sqlite` read
 
 Every exported `repos` row has `local_path = NULL` and `git_url = NULL`. Rows with git history export as `git_source = 'managed'`, so the recipient creates its own bare clone on the next sync (or right after import with `--clone-now`). Binding a local checkout with `packrat repo set-path <owner>/<name> <checkout>` switches that row back to `path` and resumes incremental `git diff-tree` indexing from `last_indexed_sha`.
 
-`packrat import <src-sqlite-path> [--repo ...] [--path ...] [--allow-older] [--clone-now] [--dry-run]` checks the source, schema (`11`..`15`), `--repo`, `--path`, alias collisions, and free disk (`2x` selected data) before `sync.lock`. Under `sync.lock`, it attaches the source read-only (`?mode=ro` as `src_db`) and merges each `mirror` repository inside `BEGIN IMMEDIATE`. Each repository checks `PRAGMA foreign_key_check` and `chunks_fts` `integrity-check` before `COMMIT`, runs `PRAGMA wal_checkpoint(PASSIVE)` afterward, and ends the batch with `PRAGMA wal_checkpoint(TRUNCATE)`. Failures roll back only the active repository, while `--dry-run` inspects an existing destination via `?mode=ro` (or treats missing paths as empty).
+`packrat import <src-sqlite-path> [--repo ...] [--path ...] [--allow-older] [--clone-now] [--dry-run]` checks the source, schema (`11`..`18`), `--repo`, `--path`, alias collisions, and free disk (`2x` selected data) before `sync.lock`. Under `sync.lock`, it attaches the source read-only (`?mode=ro` as `src_db`) and merges each `mirror` repository inside `BEGIN IMMEDIATE`. Each repository checks `PRAGMA foreign_key_check` and `chunks_fts` `integrity-check` before `COMMIT`, runs `PRAGMA wal_checkpoint(PASSIVE)` afterward, and ends the batch with `PRAGMA wal_checkpoint(TRUNCATE)`. Failures roll back only the active repository, while `--dry-run` inspects an existing destination via `?mode=ro` (or treats missing paths as empty).
 
 Destination matching resolves `full_name` and `repo_aliases` case-insensitively (split matches exit `2`). Missing repositories are `added`, and local `items` stubs become `mirror` in place (`promoted`, keeping `dest_repo_id`, `watches`, and `viewer_sets`). Existing `mirror` rows compare `FreshnessKey(done_backfills, sync_watermark, has_git_index)`: completed issue/PR/discussion backfills (`0..3`), newest UTC item watermark (or `last_full_sweep_at`, never `last_events_check_at`), then `has_git_index`. Newer sources are `replaced`, while older or equal sources return `skipped_older` (exit `0`) unless `--allow-older` is set.
 
@@ -137,7 +137,7 @@ When running `packrat sql "<query>"` (or `duckdb -batch -dark-mode -init ~/.loca
 
 ## Point-in-Time Queries (`--as-of`)
 
-`packrat search --as-of <ts>` and `packrat sql --as-of <ts>` show the knowledge base as it looked at an ISO-8601 time, read as UTC when it has no offset (`2026-01-31`, `2026-01-31T12:00:00Z`). Use it to replay history without leaking later events, for example when backtesting a review agent on old pull requests. Without the flag nothing changes. `--as-of` reads only the local database; it exits `2` if no local database exists, or with `--remote`, `--remote-url`, `--mode remote`, or `--with-remote`.
+`packrat search --as-of <ts>` and `packrat sql --as-of <ts>` show the knowledge base as it looked at an ISO-8601 time, read as UTC when it has no offset (`2026-01-31`, `2026-01-31T12:00:00Z`). Use it to replay history without leaking later events, for example when backtesting a review agent on old pull requests. Without the flag nothing changes. `--as-of` reads only the local database; it exits `2` if no local database exists, or with `--remote`, `--remote-url`, `--route remote`, `--mode remote`, or `--with-remote`.
 
 `sql` attaches `repos.sqlite` as `kb_src` and defines every `kb.<table>` as a view of `kb_src.<table>` at the cutoff, so `kb.*` queries and every `v_*` view run unchanged. `search` applies the chunk rule below to both FTS5 and vector candidates, and `--state` matches the state at the cutoff.
 
@@ -584,9 +584,9 @@ Multi-user servers store per-caller state in a separate `personal.sqlite` file a
 | Personal Table | Primary Key | Columns |
 | :--- | :--- | :--- |
 | `user_identities` | `owner_id` | `github_login`, `login_verified`, `notifications_last_modified`, `notifications_poll_interval_s`, `last_active_at`, `updated_at` |
-| `user_viewer_sets` | `(viewer_login, set_name, item_key)` | `first_seen_at`, `last_seen_at` |
+| `user_viewer_sets` | `(viewer_login, set_name, repo_full_name, item_number)` | `first_seen_at`, `last_seen_at` |
 | `user_viewer_set_sync` | `(viewer_login, set_name)` | `synced_at` |
-| `user_watches` | `(owner_id, consumer, consumer_id, item_key)` | `freshness_s`, `lease_expires_at` |
+| `user_watches` | `(owner_id, consumer, consumer_id, repo_full_name, item_number)` | `freshness_s`, `lease_expires_at` |
 | `user_notifications` | `(owner_id, thread_id)` | `reason`, `subject_type`, `item_key`, `updated_at`, `unread`, `seen_at` |
-| `user_refresh_requests` | `(owner_id, item_key)` | `requested_at` |
+| `user_refresh_requests` | `(owner_id, repo_full_name, item_number)` | `requested_at` |
 | `user_changes` | `seq` | `item_key`, `kind`, `fields`, `viewer_login`, `owner_id`, `at` |
