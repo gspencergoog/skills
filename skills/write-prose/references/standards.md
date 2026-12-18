@@ -29,6 +29,8 @@ ______________________________________________________________________
 To maintain technical clarity and prevent UI rendering breakage:
 
 - Enclose variable names, function names, CLI flags, and file paths in backticks: `` `my_function()` ``, `` `--verbose` ``, `` `src/main.ts` ``.
+- Leave auto-linkified references bare (without backticks) so they render as clickable links: URLs (`https://...`), internal shortlinks (`go/...`, `cl/...`, `b/...`), depot paths (`google3/...`), and mentions (`@user`, `user@`), unless showing literal syntax to type.
+- In Google Docs or executive drafts, write plain prose numbers, percentages, latencies, dates, regions, and service names as regular text rather than inline code spans so they do not render in monospace.
 
 - Always specify a language specifier for code blocks (`python`, `bash`, `json`, `markdown`).
 
@@ -65,7 +67,7 @@ ______________________________________________________________________
 
 To support cognitive accessibility and reduce mental load:
 
-- Avoid metaphors, idioms, hyperbole, and abstract expressions; use clear, literal language.
+- Avoid metaphors, idioms, hyperbole, and abstract expressions; use clear, literal language. For simple or beginner explanations, define unfamiliar terms directly in plain words instead of inventing physical analogies (such as locked boxes, post offices, or libraries).
 - Limit paragraphs to 2–4 sentences focusing on a single idea.
 - Present multi-step instructions as numbered lists (`1.`, `2.`, `3.`) with one action per step.
 - Put the most important action or decision first to keep critical paths short.
@@ -109,6 +111,32 @@ Even a short sentence made of common words becomes hard to read when its syntax 
 ### 5.3 Epistemic modality protection
 
 Never strip or penalize epistemic modal hedges (`may`, `might`, `could`, `should`, `would`) such as `"The request may have failed"` or `"The lock might be held by another worker"`. In engineering root-cause analysis and RFCs, modal verbs distinguish unverified hypotheses from confirmed facts. `analyze_prose.py` explicitly exempts epistemic hedges from passive-voice and complexity penalties.
+
+### 5.4 Natural language first (no code-symbol dumping)
+
+Do not replace a plain-English explanation with a chain of file paths, line numbers, function names, and raw error enums. A reader who has not memorized the codebase should understand the behavior even if they skip every code pointer.
+
+- Explain what the system does in plain words first, naming components by their role (`"the control plane"`, `"the config generator"`, `"the load balancer"`).
+- Add 1 to 2 parenthetical code pointers only when anchoring a key entry point or edit location (for example, `"the config generator (`route_generator.go`) drops unmatched proto files"`).
+- Move bulk file inventories, line-by-line call traces, and raw log excerpts to a bottom table or a collapsible `<details>` block.
+
+### 5.5 Causal rigor, direct answers & source discipline
+
+- Answer direct questions plainly on sentence 1 (`"Yes, ..."`, `"No, ..."`, or the direct verdict). When the factual answer is `"No"`, say `"No"` plainly instead of stretching a tangential keyword match to sound like a `"Yes"`; state the exact scope of related items separately.
+- Separate distinct validation and failure layers (such as static build-time checks, control-plane admission checks, and runtime probes). Never group failures from different layers and claim a single check catches all of them.
+- State the plain-English `"why"` in causal chains (`input -> why -> effect`) instead of jumping from cause to symptom.
+- Keep facts, names, and behaviors from distinct sources, files, or commits separate. Do not merge details from source B into a parenthetical attached to source A, and verify raw source text rather than trusting compacted summaries.
+
+### 5.6 Neutral bug & issue triage
+
+When triaging bugs, alerts, test failures, or review findings, focus on impact and failure mechanism instead of subjective labels or raw telemetry dumps.
+
+- Do not dismiss findings with opinion words such as `unimportant`, `trivial`, `irrelevant`, `harmless`, `benign`, `non-issue`, `safe to ignore`, or `not a real bug`.
+- Use a 3-step neutral triage structure:
+  1. State environment-matched impact on sentence 1: live user or traffic impact for production issues, or release-blocking, regression, or shared-environment impact for pre-prod and test failures (skip robotic `"no production impact"` boilerplate on test failures unless asked about production).
+  2. State the core failure mechanism, trigger condition, and measured frequency. Keep at most 1 to 2 headline impact numbers in prose and move supporting metric breakdowns (`p50`/`p95`/`p99`, QPS, CPU, timestamps, raw logs) to `<details>`.
+  3. State the concrete next step and priority.
+- Keep neutral triage separate from design decisions: when comparing options or cutting scope, still mark a clear `(Recommended)` choice and state deferrals plainly.
 
 ______________________________________________________________________
 

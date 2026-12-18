@@ -35,11 +35,12 @@ This skill is the central source of truth for clear, plain, accessible, and natu
 Determine the target audience and document format:
 
 1. **Pull requests / commits**: Engineering peers $\rightarrow$ Focus on "Why" over "How", factual tone, no fluff.
-2. **Inline code review comments**: PR authors $\rightarrow$ State the defect and consequence in 1–3 short sentences ($\le 80$ words) without restating the diff.
-3. **API documentation / docstrings**: API consumers $\rightarrow$ Third-person singular verbs, concise summaries, clear parameter prose.
-4. **User guides / tutorials**: End users $\rightarrow$ Direct second-person ("you"), short critical paths, explicit step-by-step instructions.
-5. **Architecture / design RFCs**: Team leads & stakeholders $\rightarrow$ Clear tradeoffs, decision-first layout, plain language.
-6. **Prompts & system instructions**: AI agents / LLMs $\rightarrow$ Imperative tone, XML tags, positive directives, assume high baseline knowledge (name concepts without explaining them).
+2. **Inline code review comments & replies**: PR/CL authors and reviewers $\rightarrow$ Comments state the defect and consequence concisely (usually 1–3 short sentences, $\le 80$ words). Replies use `"Done."` for exact fixes, or state what changed and what differs (without a bare `"Done."`) for adjusted or partial fixes. Scale answers and pushback to the question's complexity (1–2 sentences for simple points, up to one short paragraph for tradeoffs; never multi-paragraph essays).
+3. **Bug & issue triage**: Triage owners and oncall $\rightarrow$ Neutral, fact-based 3-step summary (environment-matched impact, failure mechanism and frequency, concrete next step); telemetry breakdowns in `<details>`.
+4. **API documentation / docstrings**: API consumers $\rightarrow$ Third-person singular verbs, concise summaries, clear parameter prose.
+5. **User guides / tutorials**: End users $\rightarrow$ Direct second-person ("you"), short critical paths, explicit step-by-step instructions.
+6. **Architecture / design RFCs**: Team leads & stakeholders $\rightarrow$ Clear tradeoffs, decision-first layout, plain language.
+7. **Prompts & system instructions**: AI agents / LLMs $\rightarrow$ Imperative tone, XML tags, positive directives, assume high baseline knowledge (name concepts without explaining them).
 
 Evaluate reader knowledge and conceptual boundaries:
 
@@ -87,6 +88,9 @@ Execute this mandatory two-pass procedure before finalizing output:
    - Break up 4+ consecutive noun clusters, and use one consistent action verb per concept across the document.
    - Keep sentence cognitive complexity low ($\text{PCC} \le 5$): avoid center-embedded clauses between subject and verb, long subject-verb distances ($\text{DD}_{\text{SV}} > 6$), pre-verbal delays ($> 8$ words), and stacked negations.
    - Preserve epistemic modality hedges (`may`, `might`, `could`) when stating engineering uncertainty or root-cause hypotheses.
+   - Lead with plain natural language before code symbols; use 1–2 parenthetical code pointers where helpful and move bulk file lists or call traces to a bottom table or `<details>` ([references/standards.md](references/standards.md#54-natural-language-first-no-code-symbol-dumping)).
+   - Answer direct questions plainly (`"Yes"`, `"No"`, or the direct verdict) on sentence 1 without stretching tangential matches, keep validation stages separate, and never merge facts from distinct sources into one clause ([references/standards.md](references/standards.md#55-causal-rigor-direct-answers--source-discipline)).
+   - In bug and issue triage, replace dismissive labels (`unimportant`, `trivial`, `irrelevant`, `harmless`, `benign`, `safe to ignore`) with environment-matched impact, mechanism, and next steps ([references/standards.md](references/standards.md#56-neutral-bug--issue-triage)).
    - Eliminate copula substitutions (`serves as`), dangling `-ing` commentary (`, highlighting...`), negative parallelism (`not only... but also`), and false ranges ([references/standards.md](references/standards.md#64-sentence-structure--tone-anti-ai-isms)).
    - Remove all em-dash (`—`) characters ([references/standards.md](references/standards.md#65-formatting-punctuation--integrity-anti-ai-isms)). Replace them with commas, parentheses, colons, or separate sentences.
    - Eliminate overuse of inline-header lists in both unordered (`- **Title**: body`) and numbered (`1. **Title**: body`) lists ([references/standards.md](references/standards.md#65-formatting-punctuation--integrity-anti-ai-isms)). Use plain prose paragraphs or unbolded list items unless defining a glossary or parameter list.

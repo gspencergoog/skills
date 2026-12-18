@@ -10,6 +10,8 @@ ______________________________________________________________________
 | :------------------------- | :-------------------------------------------- | :--------------------------- | :--------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Peer Engineers**         | PR descriptions, commit logs, code reviews    | Factual / Impersonal         | Past-tense for changes (*"Added"*, *"Fixed"*); Present for logic intent (*"Why"* over *"How"*).                                    | Summary $\rightarrow$ Logic Changes $\rightarrow$ Impact $\rightarrow$ Testing Steps.            | Omit prompt milestone names, phase labels, chat history, subagent IDs, local machine paths.                                                  |
 | **Inline Review Comments** | PR diff hunk comments, review dashboards      | Direct / Peer-to-peer        | Present tense for defect and consequence; 1–3 short sentences ($\le 80$ words total, $\le 30$ words/sentence, $\text{PCC} \le 5$). | Defect + Consequence $\rightarrow$ Drop-in `suggestion` block.                                   | Never restate what the diff lines already say; omit bold title headers, `**Impact**:` labels, and internal `Evidence` / `To Settle` fields. |
+| **Review Replies**         | Replying to human reviewers on PRs or CLs     | Direct / Colleague           | `"Done."` for exact fixes; state what changed and what differs (without a bare `"Done."`) for adjusted or partial fixes; scale answers and pushback to complexity (1–2 sentences for simple points, up to one short paragraph or a brief flat list for tradeoffs or multi-part questions; link out or use `<details>` if longer). | Exact fix (`"Done."`), what changed and differs, or proportional answer.                        | Never recite the diff or repeat the reviewer's comment; avoid multi-paragraph essays.                                                       |
+| **Bug & Issue Triage**     | Issue updates, alert triage, test failures    | Neutral / Fact-based         | Present/past factual verbs; no dismissive labels (`trivial`, `harmless`, `benign`, `unimportant`).                                  | Environment-matched impact $\rightarrow$ Mechanism & frequency $\rightarrow$ Priority & next step; telemetry in `<details>`. | Omit robotic `"no prod impact"` on pre-prod/CI failures unless asked; omit raw metric dumps from prose.                                      |
 | **API Consumers**          | Library docs, docstrings, SDK references      | Third-person neutral         | 3rd-person singular present (*"Calculates..."*, *"Retries..."*); Booleans start with *"Whether..."*.                               | 1-Sentence Summary $\rightarrow$ Parameter Prose $\rightarrow$ Usage Code Sample.                | Omit internal task phases, prompt framing, refactoring milestone labels, agent logs.                                                         |
 | **End Users / Devs**       | Tutorials, user guides, setup docs            | Direct second-person ("you") | Imperative action verbs (*"Open"*, *"Configure"*); 1 action per step.                                                              | Prerequisites $\rightarrow$ Numbered Steps $\rightarrow$ Expected Result.                        | Omit internal project planning terminology, turn references, execution steps.                                                                |
 | **Leadership / RFCs**      | System designs, RFCs, technical proposals     | Objective / Analytical       | Present tense; decision-first layout.                                                                                              | Executive Summary $\rightarrow$ Proposal $\rightarrow$ Trade-offs Table $\rightarrow$ Migration. | Omit prompt execution phases, step-by-step agent troubleshooting.                                                                            |
@@ -130,3 +132,18 @@ ______________________________________________________________________
       if (!isRetryable(error) || attempt >= config.maxRetries) rethrow;
 ```
 ````
+
+______________________________________________________________________
+
+### Example G: Review replies (exact fix, partial fix, and answer)
+
+```text
+# Exact fix (did exactly what the reviewer requested):
+Done.
+
+# Partial or adjusted fix (state what changed and what differs, without a bare "Done."):
+Updated `maxRetries` to 3; kept the legacy `maxAttempts` alias on `HttpClientConfig` until v2 callers migrate.
+
+# Answering a question or pushing back (1-2 plain sentences):
+I kept the retry gate inside `send()` so callers cannot bypass the 4xx check when using custom transports. Added a unit test for 400 responses.
+```
